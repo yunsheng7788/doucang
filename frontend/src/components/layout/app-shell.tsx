@@ -18,6 +18,7 @@ const LikedView = lazy(() => import("@/components/liked/liked-view").then((modul
 const CollectedView = lazy(() => import("@/components/collected/collected-view").then((module) => ({ default: module.CollectedView })));
 const FriendsStatusView = lazy(() => import("@/components/friends/friends-status-view").then((module) => ({ default: module.FriendsStatusView })));
 const NoticesView = lazy(() => import("@/components/notices/notices-view").then((module) => ({ default: module.NoticesView })));
+const CaptureView = lazy(() => import("@/components/capture/capture-view").then((module) => ({ default: module.CaptureView })));
 const AutomationView = lazy(() => import("@/components/automation/automation-view").then((module) => ({ default: module.AutomationView })));
 
 
@@ -45,6 +46,7 @@ const VIEWS = [
   { id: "friends-status", scroll: false },
   { id: "notices", scroll: false },
   { id: "automation", scroll: true },
+  { id: "capture", scroll: true },
   { id: "settings", scroll: true },
 ] as const;
 
@@ -185,6 +187,14 @@ function renderView(view: string) {
         <motion.div key="automation" {...variants} transition={transition} className="p-4">
           <LazyView>
             <AutomationView />
+          </LazyView>
+        </motion.div>
+      );
+    case "capture":
+      return (
+        <motion.div key="capture" {...variants} transition={transition} className="p-6">
+          <LazyView>
+            <CaptureView />
           </LazyView>
         </motion.div>
       );

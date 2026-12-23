@@ -1001,6 +1001,15 @@ def download_comment_audio(audio_url, backup_url, author, cid, subdir=None):
 
 _audio_jobs = {}  # job_id -> {status, found, downloaded, failed, dir, message}
 
+# ---------- 内置语音条抓包代理 ----------
+try:
+    import capture_proxy as _capture_proxy
+    capture_manager = _capture_proxy.CaptureManager(
+        ROOT, lambda: get_config().get("download_dir") or str(DL_DIR))
+except Exception as _e:  # 模块缺失时不影响主功能
+    capture_manager = None
+    _capture_import_error = str(_e)
+
 def extract_all_comment_audio(aweme_id, cookie, job_id):
     """翻页拉全部一级+子评论，批量下载语音条原声到子文件夹。"""
     job = _audio_jobs[job_id]
@@ -1339,7 +1348,7 @@ def remove_failed(aweme_id):
 
 
 # ---------- better-douyin 界面契约（contracts.ts 形状） ----------
-APP_VERSION = "1.1.1"
+APP_VERSION = "1.1.2"
 
 def _first_url(obj):
     if isinstance(obj, dict):
@@ -2055,6 +2064,10 @@ class Handler(BaseHTTPRequestHandler):
                 if not job:
                     return self.fail(ValueError("提取任务不存在"))
                 return self.send_json({"success": True, **job})
+            if path == "/api/app/capture/status":
+                if capture_manager is None:
+                    return self.fail(ValueError("抓包模块不可用：" + _capture_import_error))
+                return self.send_json({"success": True, **capture_manager.status()})
             if path == "/api/app/tasks":
                 return self.send_json({"success": True, "tasks": task_list()})
             if path == "/api/app/history":
@@ -2327,6 +2340,20 @@ class Handler(BaseHTTPRequestHandler):
                           if result["has_comment_audio_field"]
                           else "第一页未检测到 comment_audio 字段，网页接口可能未下发语音条"))
                 return self.send_json({"success": True, "message": msg, **result})
+            if path == "/api/app/capture/start":
+                if capture_manager is None:
+                    return self.fail(ValueError("抓包模块不可用：" + _capture_import_error))
+                st = capture_manager.start(body.get("port") or 8899,
+                                           body.get("mitm", True))
+                return self.send_json({"success": True,
+                                       "message": "抓包已启动，手机 WiFi 代理填 "
+                                                  f"{st['lan_ip']} 端口 {st['port']}", **st})
+            if path == "/api/app/capture/stop":
+                if capture_manager is None:
+                    return self.fail(ValueError("抓包模块不可用：" + _capture_import_error))
+                st = capture_manager.stop()
+                return self.send_json({"success": True,
+                                       "message": "抓包已关闭，记得把手机 WiFi 代理改回关闭", **st})
             if path == "/api/app/tasks/cancel":
                 tid = str(body.get("task_id") or "")
                 cancelled_tasks.add(tid)

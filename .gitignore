@@ -11,3 +11,6 @@ dist-exe/
 build/
 __pycache__/
 *.pyc
+
+# 抓包 CA 私钥，绝不入库
+capture-ca/

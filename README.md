@@ -49,6 +49,19 @@ AI 评论/私信、自动化监控、MCP 已禁用。
 - 旁边的原始数据按钮导出评论接口原始 JSON（脱敏），确认网页接口是否下发
   comment_audio；若未下发，界面会明确提示需手机端抓包，不假装有
 
+## 内置语音条抓包（v1.1.2）
+- 网页接口不下发 comment_audio，语音条只能从手机 App 流量里拿：
+  左侧「语音抓包」页一键启动内置代理（默认端口 8899），手机连同一 WiFi、
+  WiFi 代理填页面显示的电脑 IP:端口，Safari 打开 http://IP:端口/cert
+  下载安装 CA 证书并开启完全信任（iOS：设置→通用→关于本机→证书信任设置）
+- 打开抖音 App 进带语音条的视频评论区播放语音条，软件只解密抖音相关域名、
+  扫描 comment_audio 原声地址并自动下载到下载目录「语音条抓包」子文件夹；
+  其余流量盲转发不解密、不保存
+- 安全：仅抓自己设备的流量；代理仅局域网、默认关闭，用完关闭抓包并把手机
+  WiFi 代理改回关闭；CA 私钥只存本机 capture-ca/ 目录，不进仓库、不要外发
+- 若抖音 App 对评论域名做证书锁定，页面会列出解密失败的域名并提示；
+  那时改走安卓模拟器 + 开源模块保存语音条的路线
+
 ## 路线图
 - v1.2 创作者订阅监控：关注作者新作品提醒/自动下载
 - v1.3 本地媒体库：本地文件整理、搜索、标签与播放列表
@@ -65,6 +78,7 @@ AI 评论/私信、自动化监控、MCP 已禁用。
 - `dist/` 前端构建产物（已构建好，开箱可运行；改界面后重新构建覆盖）
 - `server.py` Python 标准库后端：抖音签名接口、下载、配置、媒体代理、托管 dist
 - `signing/` a_bogus / x_bogus / websign 签名（来自 jiji262/douyin-downloader，MIT，见目录内 LICENSE）
+- `capture_proxy.py` 内置抓包代理（需 cryptography 生成证书，打包时已含）
 - `desktop.py` + `build.bat` 桌面 exe 打包（pywebview）
 - `config.json` / `library.json` / `failed_downloads.json` / `downloads/`
   运行时生成（Cookie 只存本机，别外发；多账号 Cookie 都在 config.json 里）
