@@ -1,6 +1,7 @@
 // 个人维护版桥接层：核心功能走本地后端（server.py），AI/自动化/MCP/私信已禁用。
 // 原界面来自 better-douyin 公开壳（非商用许可，个人使用）。
 
+import { APP_VERSION, GITHUB_URL } from "@/lib/app-config";
 import type {
   AccountInfo,
   AiInteractionConfig,
@@ -535,12 +536,43 @@ export async function getAppVersion(): Promise<string> {
   return "maintained-1.0";
 }
 
+function cmpVersion(a: string, b: string): number {
+  const pa = a.replace(/^v/, "").split(".").map(Number);
+  const pb = b.replace(/^v/, "").split(".").map(Number);
+  for (let i = 0; i < 3; i++) { if ((pa[i]||0) !== (pb[i]||0)) return (pa[i]||0) - (pb[i]||0); }
+  return 0;
+}
+
 export async function checkUpdate(): Promise<{ success: boolean; has_update: boolean; version?: string; current_version?: string; notes?: string; message?: string; html_url?: string; download_url?: string; asset_name?: string; asset_size?: number; portable?: boolean; install_mode?: string; manual_only?: boolean; check_source?: string }> {
-  return { success: true, has_update: false, version: "maintained-1.0", current_version: "maintained-1.0", notes: "个人维护版，无自动更新。", message: "已是当前版本", html_url: "", download_url: "", asset_name: "", asset_size: 0, portable: true, install_mode: "manual", manual_only: true, check_source: "local" };
+  const releasesUrl = `${GITHUB_URL}/releases/latest`;
+  try {
+    const repo = GITHUB_URL.replace("https://github.com/", "");
+    const resp = await fetch(`https://api.github.com/repos/${repo}/releases/latest`);
+    if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+    const rel = await resp.json();
+    const latest = String(rel.tag_name || "").replace(/^v/, "");
+    const asset = (rel.assets || []).find((a: any) => /\.exe$/i.test(a.name));
+    const has = cmpVersion(latest, APP_VERSION) > 0;
+    return { success: true, has_update: has, version: latest, current_version: APP_VERSION,
+      notes: String(rel.body || ""), message: has ? `发现新版本 v${latest}` : "已是最新版本",
+      html_url: rel.html_url || releasesUrl, download_url: asset?.browser_download_url || "",
+      asset_name: asset?.name || "", asset_size: asset?.size || 0,
+      portable: true, install_mode: "manual", manual_only: !asset, check_source: "github" };
+  } catch {
+    // 私有仓库未登录时 API 不可读：降级为打开 Release 页面手动下载
+    return { success: true, has_update: false, version: APP_VERSION, current_version: APP_VERSION,
+      notes: "点「打开 Release 页面」查看并下载最新 DouCang.exe（私有仓库需在浏览器登录 GitHub）。",
+      message: "无法自动检查（私有仓库），可手动查看最新版", html_url: releasesUrl,
+      download_url: "", asset_name: "", asset_size: 0, portable: true,
+      install_mode: "manual", manual_only: true, check_source: "github-manual" };
+  }
 }
 
 export async function downloadUpdate() {
-  return { success: false, message: "个人维护版无自动更新。", restart_required: false };
+  const info = await checkUpdate();
+  const url = info.download_url || info.html_url;
+  if (url) { await openExternalUrl(url); return { success: true, message: "已打开下载，下载新 DouCang.exe 替换旧的即可（config.json 不用动）", restart_required: false }; }
+  return { success: false, message: "没有可下载的更新", restart_required: false };
 }
 
 export async function restartApp(): Promise<void> {
