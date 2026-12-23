@@ -14,6 +14,9 @@ export type SettingsField =
   | "folder_name_template"
   | "auto_create_folder"
   | "ssl_verify"
+  | "save_cover"
+  | "save_caption"
+  | "clipboard_watch"
   | "ai_interaction";
 
 export type SavingFields = Partial<Record<SettingsField, boolean>>;

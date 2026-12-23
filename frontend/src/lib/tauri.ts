@@ -128,10 +128,12 @@ function pollTasks() {
       let active = false;
       for (const t of data.tasks || []) {
         const id = String(t.task_id);
-        if (t.status === "downloading" || t.status === "paused") {
+        if (t.status === "downloading" || t.status === "paused" || t.status === "pending") {
           active = true;
           emit("download-progress", { task_id: id, desc: t.desc, display_name: t.display_name,
-            progress: t.progress, status: t.status });
+            progress: t.progress, status: t.status,
+            queue_position: t.queue_position, queue_total: t.queue_total,
+            file_path: t.file_path });
         } else if (!finishedTasks.has(id)) {
           finishedTasks.add(id);
           if (t.status === "completed") {
@@ -477,7 +479,10 @@ export function mediaProxyUrl(url: string | null | undefined, _mediaType = "imag
 }
 
 export function localFileAssetUrl(path: string | null | undefined): string {
-  return path || demoCover;
+  if (!path) return demoCover;
+  if (/^(https?:|data:|blob:)/i.test(path)) return path;
+  if (path.startsWith("/local-file") || path.startsWith("/media-proxy")) return path;
+  return `/local-file?path=${encodeURIComponent(path)}`;
 }
 
 export function isBrowserBridgeRuntime() {
@@ -712,6 +717,23 @@ export async function parseUrl(url: string): Promise<VideoInfo> {
 
 export async function parseLink(link: string): Promise<LinkParseResponse> {
   return postJson<LinkParseResponse>("/api/app/parse", { text: link });
+}
+
+export interface ParseBatchResponse {
+  success: boolean;
+  videos: VideoInfo[];
+  count: number;
+  total_links: number;
+  failures: Array<{ link: string; error: string }>;
+  message: string;
+}
+
+export async function parseBatchLinks(text: string): Promise<ParseBatchResponse> {
+  return postJson<ParseBatchResponse>("/api/app/parse-batch", { text });
+}
+
+export async function reorderDownloadTask(taskId: string, direction: -1 | 1): Promise<ApiResponse> {
+  return postJson<ApiResponse>("/api/app/tasks/reorder", { task_id: taskId, direction });
 }
 
 export async function setVideoLiked(awemeId: string, liked: boolean): Promise<VideoRelationResponse> {
@@ -1159,7 +1181,8 @@ export async function openDownloadDirectory(path?: string): Promise<void> {
 }
 
 export async function openFileLocation(path?: string): Promise<void> {
-  await postJson("/api/app/open-path", { path: path || "" });
+  const data = await postJson<ApiResponse>("/api/app/open-path", { path: path || "", reveal: true });
+  if (!data.success) throw new Error(data.message || "定位失败，文件可能已经不存在");
 }
 
 export async function openExternalUrl(url: string): Promise<void> {

@@ -111,6 +111,9 @@ export function SettingsView() {
   const [folderNameTemplate, setFolderNameTemplate] = useState("{author}");
   const [autoCreateFolder, setAutoCreateFolder] = useState(true);
   const [sslVerify, setSslVerify] = useState(true);
+  const [saveCover, setSaveCover] = useState(false);
+  const [saveCaption, setSaveCaption] = useState(false);
+  const [clipboardWatch, setClipboardWatch] = useState(false);
   const [updateProxy, setUpdateProxy] = useState("");
   const [aiEnabled, setAiEnabled] = useState(false);
   const [aiProvider, setAiProvider] = useState("openai_compatible");
@@ -163,6 +166,9 @@ export function SettingsView() {
     folderNameTemplate: "{author}",
     autoCreateFolder: true,
     sslVerify: true,
+    saveCover: false,
+    saveCaption: false,
+    clipboardWatch: false,
     updateProxy: "",
     aiEnabled: false,
     aiProvider: "openai_compatible",
@@ -243,6 +249,9 @@ export function SettingsView() {
         const nextFolderNameTemplate = config.folder_name_template || "{author}";
         const nextAutoCreateFolder = config.auto_create_folder ?? true;
         const nextSslVerify = config.ssl_verify ?? true;
+        const nextSaveCover = config.save_cover ?? false;
+        const nextSaveCaption = config.save_caption ?? false;
+        const nextClipboardWatch = config.clipboard_watch ?? false;
         const nextUpdateProxy = config.proxy || "";
         const nextAi = config.ai_interaction || {
           enabled: false,
@@ -295,6 +304,9 @@ export function SettingsView() {
         setFolderNameTemplate(nextFolderNameTemplate);
         setAutoCreateFolder(nextAutoCreateFolder);
         setSslVerify(nextSslVerify);
+        setSaveCover(nextSaveCover);
+        setSaveCaption(nextSaveCaption);
+        setClipboardWatch(nextClipboardWatch);
         setUpdateProxy(nextUpdateProxy);
         setAiEnabled(Boolean(nextAi.enabled));
         setAiProvider(nextAi.provider || "openai_compatible");
@@ -340,6 +352,9 @@ export function SettingsView() {
           folderNameTemplate: nextFolderNameTemplate,
           autoCreateFolder: nextAutoCreateFolder,
           sslVerify: nextSslVerify,
+          saveCover: nextSaveCover,
+          saveCaption: nextSaveCaption,
+          clipboardWatch: nextClipboardWatch,
           updateProxy: nextUpdateProxy,
           aiEnabled: Boolean(nextAi.enabled),
           aiProvider: nextAi.provider || "openai_compatible",
@@ -721,6 +736,25 @@ export function SettingsView() {
     );
     if (saved) savedSettingsRef.current.sslVerify = value;
     else setSslVerify(previousValue);
+  };
+
+  const handleDownloadExtraChange = async (
+    field: "save_cover" | "save_caption" | "clipboard_watch",
+    value: boolean
+  ) => {
+    const setters = { save_cover: setSaveCover, save_caption: setSaveCaption, clipboard_watch: setClipboardWatch };
+    const savedKeys = { save_cover: "saveCover", save_caption: "saveCaption", clipboard_watch: "clipboardWatch" } as const;
+    const labels = {
+      save_cover: value ? "下载时将同时保存封面图" : "已关闭封面图导出",
+      save_caption: value ? "下载时将同时保存文案 txt" : "已关闭文案导出",
+      clipboard_watch: value ? "剪贴板监听已开启（桌面版）" : "剪贴板监听已关闭",
+    };
+    const previousValue = savedSettingsRef.current[savedKeys[field]];
+    setters[field](value);
+    if (value === previousValue || savingFields[field]) return;
+    const saved = await saveSetting(field, { [field]: value }, labels[field]);
+    if (saved) savedSettingsRef.current[savedKeys[field]] = value;
+    else setters[field](previousValue);
   };
 
   const validateAiConnectionConfig = (requireApiKey = false) => {
@@ -1127,7 +1161,7 @@ export function SettingsView() {
                   {loginStatus === "idle" && (<CookieInputSection cookieValue={cookieValue} setCookieValue={setCookieValue} cookieInputStatus={cookieInputStatus} savingCookie={savingCookie} loginMessage={loginMessage} handleValidateCookie={handleValidateCookie} handleSaveCookie={handleSaveCookie} />)}
                 </div>
               )}
-              {activeTab === "download" && (<SettingsDownloadTab downloadPath={downloadPath} setDownloadPath={setDownloadPath} downloadQuality={downloadQuality} downloadLivePhotoVideo={downloadLivePhotoVideo} downloadLivePhotoImage={downloadLivePhotoImage} maxConcurrent={maxConcurrent} filenameTemplate={filenameTemplate} setFilenameTemplate={setFilenameTemplate} folderNameTemplate={folderNameTemplate} setFolderNameTemplate={setFolderNameTemplate} autoCreateFolder={autoCreateFolder} sslVerify={sslVerify} choosingDirectory={choosingDirectory} savingFields={savingFields} fieldStatus={fieldStatus} handleChooseDirectory={handleChooseDirectory} handleQualityChange={handleQualityChange} handleLivePhotoContentChange={handleLivePhotoContentChange} handleMaxConcurrentChange={handleMaxConcurrentChange} handleAutoCreateFolderChange={handleAutoCreateFolderChange} handleSslVerifyChange={handleSslVerifyChange} saveFilenameTemplate={saveFilenameTemplate} saveFolderNameTemplate={saveFolderNameTemplate} appendFilenameToken={appendFilenameToken} appendFolderToken={appendFolderToken} />)}
+              {activeTab === "download" && (<SettingsDownloadTab downloadPath={downloadPath} setDownloadPath={setDownloadPath} downloadQuality={downloadQuality} downloadLivePhotoVideo={downloadLivePhotoVideo} downloadLivePhotoImage={downloadLivePhotoImage} maxConcurrent={maxConcurrent} filenameTemplate={filenameTemplate} setFilenameTemplate={setFilenameTemplate} folderNameTemplate={folderNameTemplate} setFolderNameTemplate={setFolderNameTemplate} autoCreateFolder={autoCreateFolder} sslVerify={sslVerify} saveCover={saveCover} saveCaption={saveCaption} clipboardWatch={clipboardWatch} choosingDirectory={choosingDirectory} savingFields={savingFields} fieldStatus={fieldStatus} handleChooseDirectory={handleChooseDirectory} handleQualityChange={handleQualityChange} handleLivePhotoContentChange={handleLivePhotoContentChange} handleMaxConcurrentChange={handleMaxConcurrentChange} handleAutoCreateFolderChange={handleAutoCreateFolderChange} handleSslVerifyChange={handleSslVerifyChange} handleDownloadExtraChange={handleDownloadExtraChange} saveFilenameTemplate={saveFilenameTemplate} saveFolderNameTemplate={saveFolderNameTemplate} appendFilenameToken={appendFilenameToken} appendFolderToken={appendFolderToken} />)}
               {activeTab === "preferences" && (<SettingsAppearanceTab theme={theme} fontSize={fontSize} savingFields={savingFields} fieldStatus={fieldStatus} handleThemeChange={handleThemeChange} handleFontSizeChange={handleFontSizeChange} />)}
               {activeTab === "ai" && (
                 <SettingsAiTab

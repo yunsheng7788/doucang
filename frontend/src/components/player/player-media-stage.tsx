@@ -22,6 +22,7 @@ interface PlayerMediaStageProps {
   loadState: "loading" | "ready" | "error";
   showLoadStatus: boolean;
   navigationNotice: string;
+  errorDetail?: string;
 
   // Refs
   setVideoElementRef: (node: HTMLVideoElement | null) => void;
@@ -74,6 +75,7 @@ export function PlayerMediaStage({
   loadState,
   showLoadStatus,
   navigationNotice,
+  errorDetail,
 
   setVideoElementRef,
   surfaceHitRef,
@@ -207,6 +209,7 @@ export function PlayerMediaStage({
         hasCurrentMedia={Boolean(currentMedia)}
         isVideoLikeMedia={currentMedia ? isVideoLikeMedia(currentMedia) : false}
         navigationNotice={navigationNotice}
+        errorDetail={errorDetail}
         onRetry={retryCurrentMedia}
       />
     </div>

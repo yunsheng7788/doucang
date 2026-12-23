@@ -63,6 +63,8 @@ interface DownloadProgressPayload {
   current_video_status?: string;
   worker_slot?: number;
   message?: string;
+  queue_position?: number;
+  queue_total?: number;
 }
 
 interface DownloadLogPayload {
@@ -127,6 +129,7 @@ function normalizeDownloadStatus(status: string) {
   const value = String(status || "").toLowerCase();
   if (value === "completed") return "completed" as const;
   if (value === "paused") return "paused" as const;
+  if (value === "pending") return "pending" as const;
   if (value === "cancelled" || value === "canceled") return "cancelled" as const;
   if (value === "failed" || value === "error") return "error" as const;
   return "downloading" as const;
@@ -288,6 +291,10 @@ export function useSocket() {
             savePath: d.save_path,
             filePath: d.file_path,
             mediaType: d.media_type,
+            queuePosition: d.queue_position,
+            queueTotal: d.queue_total,
+            ...(d.progress !== undefined && !hasCurrentVideoPayload
+              ? { progress: toPercent(d.progress) } : {}),
           };
           const speed = normalizeSpeedBps(d);
           if (speed !== undefined && !hasCurrentVideoPayload) {

@@ -8,6 +8,7 @@ import {
   SelectItem,
 } from "@/components/ui/select";
 import {
+  ClipboardPaste,
   FileText,
   FileImage,
   FolderOpen,
@@ -39,6 +40,9 @@ interface SettingsDownloadTabProps {
   setFolderNameTemplate: (value: string) => void;
   autoCreateFolder: boolean;
   sslVerify: boolean;
+  saveCover: boolean;
+  saveCaption: boolean;
+  clipboardWatch: boolean;
   choosingDirectory: boolean;
   savingFields: SavingFields;
   fieldStatus: (field: SettingsField) => SettingStatus | undefined;
@@ -48,6 +52,7 @@ interface SettingsDownloadTabProps {
   handleMaxConcurrentChange: (value: string) => void;
   handleAutoCreateFolderChange: (value: boolean) => void;
   handleSslVerifyChange: (value: boolean) => void;
+  handleDownloadExtraChange: (field: "save_cover" | "save_caption" | "clipboard_watch", value: boolean) => void;
   saveFilenameTemplate: (value: string) => void;
   saveFolderNameTemplate: (value: string) => void;
   appendFilenameToken: (token: string) => void;
@@ -67,6 +72,9 @@ export function SettingsDownloadTab({
   setFolderNameTemplate,
   autoCreateFolder,
   sslVerify,
+  saveCover,
+  saveCaption,
+  clipboardWatch,
   choosingDirectory,
   savingFields,
   fieldStatus,
@@ -76,6 +84,7 @@ export function SettingsDownloadTab({
   handleMaxConcurrentChange,
   handleAutoCreateFolderChange,
   handleSslVerifyChange,
+  handleDownloadExtraChange,
   saveFilenameTemplate,
   saveFolderNameTemplate,
   appendFilenameToken,
@@ -273,6 +282,58 @@ export function SettingsDownloadTab({
           {renderLivePhotoToggle("video", "视频", downloadLivePhotoVideo)}
           {renderLivePhotoToggle("image", "图片", downloadLivePhotoImage)}
         </div>
+      </SettingGroup>
+
+      <SettingGroup icon={FileImage} label="封面与文案导出" status={fieldStatus("save_cover") || fieldStatus("save_caption")}>
+        <div className="grid grid-cols-2 gap-2">
+          {([
+            ["save_cover", "同时保存封面图", saveCover],
+            ["save_caption", "同时保存文案 txt", saveCaption],
+          ] as const).map(([field, label, checked]) => (
+            <button
+              key={field}
+              type="button"
+              onClick={() => void handleDownloadExtraChange(field, !checked)}
+              disabled={savingFields[field]}
+              className={cn(
+                "flex h-8 items-center justify-between rounded-[8px] border px-2.5 transition-[background-color,border-color,opacity]",
+                checked ? "border-accent/25 bg-accent/5" : "border-border bg-white/[0.01]",
+                savingFields[field] && "opacity-70"
+              )}
+            >
+              <span className="text-[0.76rem] font-semibold text-text">{label}</span>
+              <span className={cn("relative h-4.5 w-8.5 shrink-0 rounded-full transition-colors", checked ? "bg-accent" : "bg-white/[0.12]")}>
+                <span className={cn("absolute left-0 top-0.5 h-3.5 w-3.5 rounded-full bg-white transition-transform", checked ? "translate-x-4.5" : "translate-x-0.5")} />
+              </span>
+            </button>
+          ))}
+        </div>
+        <p className="mt-1.5 text-[0.68rem] leading-relaxed text-text-muted">
+          与视频同名保存：封面为 .jpg，文案为 .txt（含作者与作品链接）。
+        </p>
+      </SettingGroup>
+
+      <SettingGroup icon={ClipboardPaste} label="剪贴板监听（桌面版）" status={fieldStatus("clipboard_watch")}>
+        <button
+          type="button"
+          onClick={() => void handleDownloadExtraChange("clipboard_watch", !clipboardWatch)}
+          disabled={savingFields.clipboard_watch}
+          className={cn(
+            "flex min-h-9 w-full items-center justify-between rounded-[8px] border px-2.5 py-2 transition-[background-color,border-color,opacity]",
+            clipboardWatch ? "border-accent/25 bg-accent/5" : "border-border bg-white/[0.01]",
+            savingFields.clipboard_watch && "opacity-70"
+          )}
+        >
+          <span className="min-w-0 pr-3 text-left text-[0.76rem] font-semibold text-text">
+            {clipboardWatch ? "已开启：复制抖音链接时提示一键下载" : "关闭（默认）"}
+          </span>
+          <span className={cn("relative h-4.5 w-8.5 shrink-0 rounded-full transition-colors", clipboardWatch ? "bg-accent" : "bg-white/[0.12]")}>
+            <span className={cn("absolute left-0 top-0.5 h-3.5 w-3.5 rounded-full bg-white transition-transform", clipboardWatch ? "translate-x-4.5" : "translate-x-0.5")} />
+          </span>
+        </button>
+        <p className="mt-1.5 text-[0.68rem] leading-relaxed text-text-muted">
+          仅桌面版生效，只在本机读取剪贴板识别抖音链接，不上传、不保存。
+        </p>
       </SettingGroup>
 
       <SettingGroup icon={ShieldCheck} label="SSL 证书校验" status={fieldStatus("ssl_verify")}>

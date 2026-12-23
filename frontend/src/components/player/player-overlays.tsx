@@ -30,6 +30,7 @@ interface MediaOverlaysProps {
   hasCurrentMedia: boolean;
   isVideoLikeMedia: boolean;
   navigationNotice: string;
+  errorDetail?: string;
   onRetry: (event?: React.MouseEvent) => void;
 }
 
@@ -40,17 +41,18 @@ export function MediaOverlays({
   hasCurrentMedia,
   isVideoLikeMedia,
   navigationNotice,
+  errorDetail,
   onRetry,
 }: MediaOverlaysProps) {
   return (
     <>
       {loadState === "loading" && showLoadStatus && hasCurrentMedia && isVideoLikeMedia && (
-        <PlayerStatus title="正在加载媒体..." message="正在通过本地代理拉取播放地址" />
+        <PlayerStatus title="正在加载媒体..." message="正在通过本地代理拉取播放地址（失败会自动换备用地址/降档）" />
       )}
       {loadState === "error" && hasCurrentMedia && (
         <PlayerStatus
           title="媒体加载失败"
-          message="可以重试，或打开详情复制原始媒体链接。"
+          message={errorDetail || "可以重试，或打开详情复制原始媒体链接。"}
           state="error"
           onRetry={onRetry}
         />

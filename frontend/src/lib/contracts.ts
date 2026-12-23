@@ -22,6 +22,9 @@ export interface AppConfig {
   auto_create_folder: boolean;
   folder_name_template: string;
   save_metadata: boolean;
+  save_cover?: boolean;
+  save_caption?: boolean;
+  clipboard_watch?: boolean;
   proxy: string | null;
   ssl_verify?: boolean;
   cookie: string;
@@ -320,6 +323,7 @@ export interface VideoInfo {
   has_live_photo?: boolean;
   is_liked?: boolean;
   is_collected?: boolean;
+  already_downloaded?: boolean;
   is_image: boolean;
   media_type: string;
   raw_media_type?: string | number | null;

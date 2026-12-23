@@ -455,7 +455,7 @@ function qualityRank(option: VideoQualityOption): number {
 
 function qualityGroupKey(option: VideoQualityOption): string {
   const height = option.height || parseQualityLabelHeight(option.label);
-  if (height > 0) return `height:${height}`;
+  if (height > 0) return `height:${height}:${option.codec || ""}`;
 
   const label = option.label.trim().toLowerCase();
   if (label) return `label:${label}`;

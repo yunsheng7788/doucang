@@ -7,7 +7,9 @@ import {
   ChevronRight,
   Clock3,
   Download,
+  FileText,
   FileVideo,
+  Layers,
   Link2,
   Loader2,
   RefreshCw,
@@ -33,7 +35,7 @@ import {
   removeRecentParsedLink,
   type RecentParsedLink,
 } from "@/lib/recent-searches";
-import { mediaProxyUrl, type UserInfo, type VideoInfo } from "@/lib/tauri";
+import { mediaProxyUrl, parseBatchLinks, type UserInfo, type VideoInfo } from "@/lib/tauri";
 import { videoAuthorToUserInfo } from "@/lib/video-author";
 import { cn, formatNumber } from "@/lib/utils";
 
@@ -59,6 +61,12 @@ export function LinkView() {
   const [detailVideo, setDetailVideo] = useState<VideoInfo | null>(null);
   const [playerIndex, setPlayerIndex] = useState<number | null>(null);
   const [authorLoadingId, setAuthorLoadingId] = useState<string | null>(null);
+  const [batchText, setBatchText] = useState("");
+  const [batchVideos, setBatchVideos] = useState<VideoInfo[]>([]);
+  const [batchInfo, setBatchInfo] = useState("");
+  const [batchFailures, setBatchFailures] = useState<Array<{ link: string; error: string }>>([]);
+  const [batchParsing, setBatchParsing] = useState(false);
+  const [batchPlayerIndex, setBatchPlayerIndex] = useState<number | null>(null);
 
   const totalHistoryPages = Math.max(1, Math.ceil(history.length / HISTORY_PAGE_SIZE));
   const safeHistoryPage = Math.min(historyPage, totalHistoryPages);
@@ -125,6 +133,36 @@ export function LinkView() {
         setHistoryPage(1);
       },
     });
+  };
+
+  const handleBatchParse = async (andDownload: boolean) => {
+    const text = batchText.trim();
+    if (!text || batchParsing) return;
+    setBatchParsing(true);
+    setBatchInfo("");
+    try {
+      const result = await parseBatchLinks(text);
+      setBatchVideos(result.videos || []);
+      setBatchFailures(result.failures || []);
+      const downloaded = (result.videos || []).filter((v) => v.already_downloaded).length;
+      setBatchInfo(
+        result.message + (downloaded ? `，其中 ${downloaded} 个已下载过（下载时自动跳过）` : "")
+      );
+      if (andDownload && result.videos?.length) {
+        await downloadBatch(result.videos, "批量导入");
+      }
+    } catch (error) {
+      setBatchInfo(error instanceof Error ? error.message : "批量解析失败");
+    } finally {
+      setBatchParsing(false);
+    }
+  };
+
+  const handleImportTxt = async (file: File | null) => {
+    if (!file) return;
+    const text = await file.text();
+    setBatchText((prev) => (prev ? `${prev}\n${text}` : text));
+    setBatchInfo(`已导入 ${file.name}，点「批量解析」提取全部抖音链接`);
   };
 
   const openPlayer = (video: VideoInfo) => {
@@ -227,6 +265,92 @@ export function LinkView() {
             <InlineStatus tone="danger" className="mt-3">
               {error}
             </InlineStatus>
+          )}
+        </section>
+
+        <section className="rounded-[20px] bg-surface-solid/78 p-5 shadow-[0_18px_52px_rgba(0,0,0,0.16),inset_0_0_0_1px_rgba(255,255,255,0.04)]">
+          <div className="mb-3 flex items-center justify-between gap-3 flex-wrap">
+            <div className="flex items-center gap-2">
+              <Layers className="h-4 w-4 text-accent" />
+              <h3 className="text-[0.95rem] font-semibold text-text">批量导入链接</h3>
+              <Badge variant="outline">一次最多 50 条</Badge>
+              {batchVideos.length > 0 && <Badge variant="secondary">{batchVideos.length} 个作品</Badge>}
+            </div>
+            <label className="inline-flex cursor-pointer items-center gap-1.5 rounded-[10px] border border-border px-3 py-1.5 text-[0.78rem] text-text-secondary transition-colors hover:text-text">
+              <FileText className="h-3.5 w-3.5" />
+              导入 txt
+              <input
+                type="file"
+                accept=".txt,text/plain"
+                className="hidden"
+                onChange={(event) => {
+                  void handleImportTxt(event.target.files?.[0] || null);
+                  event.target.value = "";
+                }}
+              />
+            </label>
+          </div>
+          <textarea
+            value={batchText}
+            onChange={(event) => setBatchText(event.target.value)}
+            rows={4}
+            placeholder="把多条分享文案/链接整段粘贴进来（每行一条或混排都可以），自动提取全部抖音链接"
+            className="w-full resize-y rounded-[12px] border border-border bg-background-soft/70 px-3 py-2.5 text-[0.82rem] leading-relaxed text-text outline-none transition-colors placeholder:text-text-muted focus:border-accent/50"
+          />
+          <div className="mt-3 flex items-center gap-2 flex-wrap">
+            <Button onClick={() => void handleBatchParse(false)} disabled={batchParsing || !batchText.trim()}>
+              {batchParsing ? <Loader2 className="h-4 w-4 animate-spin" /> : <Layers className="h-4 w-4" />}
+              {batchParsing ? "批量解析中" : "批量解析"}
+            </Button>
+            <Button variant="outline" onClick={() => void handleBatchParse(true)} disabled={batchParsing || !batchText.trim()}>
+              <Download className="h-4 w-4" />
+              解析并全部下载
+            </Button>
+            {batchVideos.length > 0 && (
+              <Button variant="outline" onClick={() => void downloadBatch(batchVideos, "批量导入")}>
+                <Download className="h-4 w-4" />
+                下载已解析的 {batchVideos.length} 个
+              </Button>
+            )}
+            {batchText && (
+              <Button variant="ghost" onClick={() => { setBatchText(""); setBatchVideos([]); setBatchInfo(""); setBatchFailures([]); }}>
+                清空
+              </Button>
+            )}
+          </div>
+          {batchInfo && (
+            <InlineStatus tone={batchFailures.length ? "warning" : "info"} className="mt-3">
+              {batchInfo}
+            </InlineStatus>
+          )}
+          {batchFailures.length > 0 && (
+            <div className="mt-2 max-h-28 overflow-y-auto rounded-[10px] bg-background-soft/60 px-3 py-2 text-[0.72rem] leading-relaxed text-text-muted">
+              {batchFailures.map((failure, index) => (
+                <div key={index} className="truncate">
+                  失败：{failure.link} — {failure.error}
+                </div>
+              ))}
+            </div>
+          )}
+          {batchVideos.length > 0 && (
+            <div className={`${VIDEO_CARD_GRID_CLASS} mt-4`}>
+              {batchVideos.map((video, index) => (
+                <div key={video.aweme_id || index} className="relative">
+                  {video.already_downloaded && (
+                    <Badge variant="success" className="absolute left-2 top-2 z-10">已下载</Badge>
+                  )}
+                  <VideoCard
+                    video={video}
+                    index={index}
+                    onSelect={() => setBatchPlayerIndex(index)}
+                    onDetail={setDetailVideo}
+                    onDownload={(item) => void downloadVideo(item)}
+                    onAuthor={(item) => void openAuthor(item)}
+                    authorLoading={authorLoadingId === video.aweme_id}
+                  />
+                </div>
+              ))}
+            </div>
           )}
         </section>
 
@@ -348,6 +472,23 @@ export function LinkView() {
         }}
         onAuthor={(video) => {
           setPlayerIndex(null);
+          void openAuthor(video);
+        }}
+      />
+
+      <FullscreenPlayer
+        key={batchPlayerIndex ?? "batch-closed"}
+        videos={batchVideos}
+        initialIndex={batchPlayerIndex ?? 0}
+        open={batchPlayerIndex !== null}
+        onClose={() => setBatchPlayerIndex(null)}
+        onDownload={(video) => downloadVideo(video)}
+        onShowDetail={(video) => {
+          setBatchPlayerIndex(null);
+          setDetailVideo(video);
+        }}
+        onAuthor={(video) => {
+          setBatchPlayerIndex(null);
           void openAuthor(video);
         }}
       />

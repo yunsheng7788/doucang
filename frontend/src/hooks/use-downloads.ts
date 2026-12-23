@@ -12,6 +12,7 @@ import {
   openFileLocation,
   pauseDownload,
   removeDownloadTask,
+  reorderDownloadTask,
   resumeDownload,
   startDownload,
 } from "@/lib/tauri";
@@ -273,6 +274,22 @@ export function useDownloads() {
     [addLog]
   );
 
+  const reorderTask = useCallback(
+    async (taskId: string, direction: -1 | 1) => {
+      try {
+        const result = await reorderDownloadTask(taskId, direction);
+        if (!result.success) throw new Error(result.message || "调整队列失败");
+        const tasks = await getDownloadTasks();
+        tasks.map(normalizeBackendTask).filter(Boolean).forEach((task) => {
+          updateTask(task as DownloadTask);
+        });
+      } catch (error) {
+        addLog(error instanceof Error ? error.message : "调整队列失败", "warning");
+      }
+    },
+    [addLog, updateTask]
+  );
+
   const syncTasks = useCallback(async () => {
     try {
       const tasks = await getDownloadTasks();
@@ -295,6 +312,7 @@ export function useDownloads() {
     clearCompleted,
     openDownloadsDirectory,
     openTaskLocation,
+    reorderTask,
     syncTasks,
   };
 }
@@ -305,6 +323,7 @@ function normalizeStatus(status: unknown): DownloadStatus {
   if (value === "completed") return "completed";
   if (value === "failed" || value === "error") return "error";
   if (value === "paused") return "paused";
+  if (value === "pending") return "pending";
   if (value === "cancelled" || value === "canceled") return "cancelled";
   return "pending";
 }
@@ -332,6 +351,9 @@ function normalizeBackendTask(value: unknown): (Partial<DownloadTask> & { id: st
     speed: 0,
     status: normalizeStatus(task.status),
     savePath: String(task.save_path || task.savePath || "").trim(),
+    filePath: String(task.file_path || task.filePath || "").trim() || undefined,
+    queuePosition: Number(task.queue_position ?? task.queuePosition ?? 0) || undefined,
+    queueTotal: Number(task.queue_total ?? task.queueTotal ?? 0) || undefined,
     mediaType: String(task.media_type || task.mediaType || "").trim(),
     mediaCount: totalFiles,
     fileTotal: totalFiles,

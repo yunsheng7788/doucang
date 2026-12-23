@@ -28,6 +28,10 @@ lock = threading.Lock()
 tasks = {}  # id -> {status, progress, title, error}
 cancelled_tasks = set()
 paused_tasks = set()
+_dl_queue = []          # 待下载 aweme_id 顺序（队列排序的对象）
+_dl_jobs = {}           # aweme_id -> (item, cookie, prepare)
+_dl_active = 0          # 正在下载数（受 max_concurrent 限制）
+_dl_queue_lock = threading.Lock()
 FAILED_FILE = ROOT / "failed_downloads.json"
 qr_sessions = {}  # session_id -> {token, cookies(dict), status, message, created}
 _resp_cache = {}  # key -> (expire_ts, value) 接口短时缓存，避免重复翻页/切页重拉
@@ -247,6 +251,25 @@ def resolve_link(text):
                 break
     raise ValueError("短链没解析出作品 ID，换成浏览器里打开后的完整链接（douyin.com/video/数字）再试")
 
+def extract_links(text):
+    """从整段文本提取全部抖音链接（分享文案混排/多行/txt 导入），去重保序。"""
+    text = str(text or "")
+    found = []
+    for m in re.finditer(r"https?://[^\s，。；、）】\"'<>]+", text):
+        url = m.group(0).rstrip("/.,，。；;")
+        host = urllib.parse.urlparse(url).hostname or ""
+        if "douyin.com" in host or "iesdouyin.com" in host:
+            found.append(url)
+    for m in re.finditer(r"(?:v\.douyin\.com|www\.douyin\.com)/[^\s，。；、）】\"'<>]+", text):
+        url = "https://" + m.group(0).rstrip("/.,，。；;")
+        if url not in found:
+            found.append(url)
+    seen, out = set(), []
+    for u in found:
+        if u not in seen:
+            seen.add(u); out.append(u)
+    return out
+
 _anon_cookie = ""
 
 def anonymous_cookie():
@@ -279,18 +302,38 @@ def no_watermark(url):
                .replace("watermark=1", "watermark=0")
                .replace("/playwm/", "/play/"))
 
+def ordered_media_urls(urls):
+    """同一档位的多个播放地址排序：www.douyin.com/aweme/v1/play/ 优先。
+
+    实测（2026-12-23 云端推荐流）：url_list[0]/[1] 的 douyinvod.com 直链
+    带签名参数，服务端直接 403；url_list 末尾的 douyin.com/aweme/v1/play/
+    地址 Range 请求返回 206 可正常播放/下载。旧代码只取 urls[0] 并丢弃
+    其余地址，是「媒体加载失败」的根因。全部保留作降级链。"""
+    seen, play_api, others = set(), [], []
+    for u in urls or []:
+        u = no_watermark(str(u or "").strip())
+        if not u or u in seen:
+            continue
+        seen.add(u)
+        if "/aweme/v1/play/" in u:
+            play_api.append(u)
+        else:
+            others.append(u)
+    return play_api + others
+
 def candidates_from_aweme(aweme):
-    """从作品 JSON 提取全部清晰度候选，最高档在前。"""
+    """从作品 JSON 提取全部清晰度候选，最高档在前；每档保留全部备用地址。"""
     video = aweme.get("video") or {}
     out = []
     for br in video.get("bit_rate") or []:
         pa = br.get("play_addr") or {}
-        urls = pa.get("url_list") or []
+        urls = ordered_media_urls(pa.get("url_list") or [])
         if not urls:
             continue
         out.append({
-            "url": no_watermark(urls[0]),
-            "watermarked": ("playwm" in urls[0] or "watermark=1" in urls[0]),
+            "url": urls[0],
+            "urls": urls,
+            "watermarked": all("playwm" in u or "watermark=1" in u for u in urls),
             "is_dash": False,
             "width": pa.get("width") or br.get("width") or 0,
             "height": pa.get("height") or br.get("height") or 0,
@@ -301,12 +344,12 @@ def candidates_from_aweme(aweme):
             "is_h265": bool(br.get("is_h265")),
         })
     if not out:
-        for key in ("play_addr", "play_addr_h264", "download_addr", "dash_addr"):
+        for key in ("play_addr_h264", "play_addr", "download_addr", "dash_addr"):
             pa = video.get(key) or {}
-            urls = pa.get("url_list") or []
+            urls = ordered_media_urls(pa.get("url_list") or [])
             if urls:
-                out.append({"url": no_watermark(urls[0]),
-                            "watermarked": ("playwm" in urls[0] or "watermark=1" in urls[0]),
+                out.append({"url": urls[0], "urls": urls,
+                            "watermarked": all("playwm" in u or "watermark=1" in u for u in urls),
                             "is_dash": key == "dash_addr",
                             "width": pa.get("width") or video.get("width") or 0,
                             "height": pa.get("height") or video.get("height") or 0,
@@ -361,6 +404,16 @@ def select_candidate(cands, preference="auto"):
                                         c.get("data_size") or 0))
     return best_any or A[0]
 
+
+def playback_candidate(cands):
+    """在线播放选流：优先 H264 最高档（WebView2/Chromium 对 H265 支持
+    依赖系统解码器，常黑屏/报错）；没有 H264 才用最高档。下载不受影响。"""
+    if not cands:
+        return None
+    h264 = [c for c in cands if not c.get("is_h265") and not c.get("is_dash")]
+    pool = h264 or [c for c in cands if not c.get("is_dash")] or cands
+    return max(pool, key=lambda c: (_cand_rank(c), c.get("bit_rate") or 0,
+                                    c.get("data_size") or 0))
 
 def summarize(aweme):
     author = aweme.get("author") or {}
@@ -839,11 +892,85 @@ def safe_name(s, limit=60):
     s = re.sub(r'[\\/:*?"<>|\r\n]+', "_", s or "").strip()
     return s[:limit] or "video"
 
+def downloaded_aweme_ids():
+    """已下载且文件仍存在的 aweme_id 集合（重复下载检测）。"""
+    ids = set()
+    for rec in get_library():
+        files = rec.get("files") or []
+        if rec.get("aweme_id") and any(os.path.exists(f) for f in files):
+            ids.add(str(rec["aweme_id"]))
+    return ids
+
+def _max_concurrent():
+    try:
+        return max(1, min(10, int(get_config().get("max_concurrent") or 3)))
+    except Exception:
+        return 3
+
+def enqueue_download(item, cookie, prepare=None, front=False):
+    """入队下载：超过并发上限的排队等待，队列顺序可在界面上移/下移。"""
+    aid = str(item["aweme_id"])
+    cancelled_tasks.discard(aid)
+    paused_tasks.discard(aid)
+    with _dl_queue_lock:
+        _dl_jobs[aid] = (item, cookie, prepare)
+        if aid not in _dl_queue and tasks.get(aid, {}).get("status") != "downloading":
+            if front:
+                _dl_queue.insert(0, aid)
+            else:
+                _dl_queue.append(aid)
+        tasks[aid] = {"status": "pending", "progress": 0,
+                      "title": item.get("title", ""), "error": "", "item": item,
+                      "created_at": time.time()}
+    _pump_queue()
+    return aid
+
+def _pump_queue():
+    global _dl_active
+    while True:
+        with _dl_queue_lock:
+            if _dl_active >= _max_concurrent() or not _dl_queue:
+                return
+            aid = _dl_queue.pop(0)
+            job = _dl_jobs.pop(aid, None)
+            if not job or aid in cancelled_tasks:
+                continue
+            _dl_active += 1
+        item, cookie, prepare = job
+        def _run(it=item, ck=cookie, prep=prepare):
+            global _dl_active
+            try:
+                if prep:
+                    try:
+                        it = prep(it) or it
+                    except Exception:
+                        pass
+                download_item(it, ck)
+            except Exception:
+                pass
+            finally:
+                with _dl_queue_lock:
+                    _dl_active -= 1
+                _pump_queue()
+        threading.Thread(target=_run, daemon=True).start()
+
+def reorder_queue(task_id, direction):
+    """队列上移/下移（direction=-1/+1），返回新队列顺序。"""
+    with _dl_queue_lock:
+        if task_id not in _dl_queue:
+            raise ValueError("任务不在等待队列中（已开始下载或已完成）")
+        i = _dl_queue.index(task_id)
+        j = i + (1 if direction > 0 else -1)
+        if 0 <= j < len(_dl_queue):
+            _dl_queue[i], _dl_queue[j] = _dl_queue[j], _dl_queue[i]
+        return list(_dl_queue)
+
 def download_item(item, cookie):
     """item: summarize() 结果。流式下载最高档，不转码。"""
     aweme_id = item["aweme_id"]
     tasks[aweme_id] = {"status": "downloading", "progress": 0, "title": item["title"],
-                       "error": "", "item": item}
+                       "error": "", "item": item,
+                       "created_at": tasks.get(aweme_id, {}).get("created_at") or time.time()}
     try:
         cfg = get_config()
         out_dir = Path(cfg.get("download_dir") or DL_DIR)
@@ -851,6 +978,12 @@ def download_item(item, cookie):
         author_dir = out_dir / safe_name(item.get("author") or "未知作者", 30)
         author_dir.mkdir(exist_ok=True)
         files = []
+        # 重复下载检测：库里已有且文件存在则跳过（不重复占带宽）
+        if aweme_id in downloaded_aweme_ids() and not item.get("force_redownload"):
+            rec = next((x for x in get_library() if str(x.get("aweme_id")) == aweme_id), {})
+            tasks[aweme_id].update(status="done", progress=100, skipped=True,
+                                   file_path=(rec.get("files") or [""])[0])
+            return rec
         if item.get("is_image_post"):
             for i, url in enumerate(item["images"], 1):
                 fp = author_dir / f"{safe_name(item['title'])}_{aweme_id}_{i}.jpg"
@@ -868,15 +1001,35 @@ def download_item(item, cookie):
                 tasks[aweme_id].update(status="done", progress=100)
                 files.append(str(fp))
             else:
-                _stream(best["url"], fp, cookie, aweme_id)
+                _stream(best.get("urls") or [best["url"]], fp, cookie, aweme_id)
                 files.append(str(fp))
+        # 封面/文案导出（设置开关，默认关）：与视频同名 .jpg / .txt
+        if cfg.get("save_cover") and item.get("cover") and files:
+            try:
+                cover_fp = Path(files[0]).with_suffix(".jpg")
+                if not cover_fp.exists():
+                    _stream([item["cover"]], cover_fp, cookie, aweme_id,
+                            track_progress=False)
+            except Exception:
+                pass
+        if cfg.get("save_caption") and files:
+            try:
+                cap_fp = Path(files[0]).with_suffix(".txt")
+                lines = [item.get("desc") or item.get("title") or "",
+                         f"作者：{item.get('author') or ''}",
+                         f"作品ID：{aweme_id}",
+                         f"链接：https://www.douyin.com/video/{aweme_id}"]
+                cap_fp.write_text("\n".join(lines), encoding="utf-8")
+            except Exception:
+                pass
         rec = {k: item.get(k) for k in ("aweme_id", "title", "author", "cover", "duration")}
         rec.update({"files": files, "downloaded_at": int(time.time()),
                     "quality": (f"{item['best']['width']}x{item['best']['height']}"
                                 if item.get("best") else "图集"),
                     "size": sum(os.path.getsize(f) for f in files if os.path.exists(f))})
         add_library(rec)
-        tasks[aweme_id].update(status="done", progress=100)
+        tasks[aweme_id].update(status="done", progress=100,
+                               file_path=files[0] if files else "")
         remove_failed(aweme_id)
         return rec
     except Exception as e:
@@ -887,7 +1040,22 @@ def download_item(item, cookie):
             record_failed(item, str(e))
         raise
 
-def _stream(url, fp, cookie, task_id):
+def _stream(urls, fp, cookie, task_id, track_progress=True):
+    """流式下载，支持 .part 断点续传；多地址按序降级（首地址 403 换下一个）。"""
+    if isinstance(urls, str):
+        urls = [urls]
+    errors = []
+    for url in urls:
+        try:
+            _stream_one(url, fp, cookie, task_id, track_progress)
+            return
+        except ValueError:
+            raise  # 取消不降级
+        except Exception as e:
+            errors.append(f"{urllib.parse.urlparse(url).hostname}: {e}")
+    raise ValueError("全部下载地址失败（" + "；".join(errors) + "）")
+
+def _stream_one(url, fp, cookie, task_id, track_progress=True):
     headers = {"User-Agent": UA, "Referer": "https://www.douyin.com/"}
     if cookie:
         headers["Cookie"] = cookie
@@ -919,7 +1087,7 @@ def _stream(url, fp, cookie, task_id):
                     break
                 f.write(chunk)
                 done += len(chunk)
-                if total:
+                if total and track_progress and task_id in tasks:
                     tasks[task_id]["progress"] = round(done * 100 / total)
     tmp.replace(fp)
 
@@ -941,7 +1109,7 @@ def remove_failed(aweme_id):
 
 
 # ---------- better-douyin 界面契约（contracts.ts 形状） ----------
-APP_VERSION = "1.0.2"
+APP_VERSION = "1.1.0"
 
 def _first_url(obj):
     if isinstance(obj, dict):
@@ -967,39 +1135,58 @@ def author_info(raw):
     }
 
 def video_info(item):
-    """summarize() -> contracts.ts VideoInfo。play_addr 为无水印最高档。"""
-    best = item.get("best") or {}
+    """summarize() -> contracts.ts VideoInfo。
+
+    播放地址（preview/play）选 H264 最高档保证 WebView2 能播；
+    download_addr 保留最高画质档；每档 play_addr_candidates 带全部备用
+    地址（play 接口优先），播放失败时前端按候选链降级重试。"""
     cands = item.get("candidates") or []
+    best = item.get("best") or (cands[0] if cands else {})
+    play = playback_candidate(cands) or best
+    h264 = playback_candidate([c for c in cands if not c.get("is_h265")]) or play
     stats = item.get("statistics") or {}
     music = item.get("music") or {}
     cover = item.get("cover") or ""
     images = item.get("images") or []
+    # 播放候选链：H264 档位从高到低的全部地址，再接其余档位
+    chain = []
+    for c in sorted(cands, key=lambda c: (bool(c.get("is_h265")),
+                                          -min(c.get("width") or 0, c.get("height") or 0),
+                                          -(c.get("bit_rate") or 0))):
+        for u in c.get("urls") or [c["url"]]:
+            if u not in chain:
+                chain.append(u)
     return {
         "aweme_id": item["aweme_id"], "desc": item.get("desc") or item.get("title") or "",
         "create_time": item.get("create_time") or 0,
         "author": author_info(item.get("author_raw") or
                               {"nickname": item.get("author"), "sec_uid": item.get("sec_uid")}),
         "video": {
-            "preview_addr": best.get("url"), "play_addr": best.get("url") or "",
-            "play_addr_candidates": [c["url"] for c in cands],
+            "preview_addr": play.get("url"), "play_addr": play.get("url") or "",
+            "play_addr_candidates": chain,
             "dash_addr": None, "audio_addr": None,
-            "play_addr_h264": best.get("url"), "play_addr_lowbr": cands[-1]["url"] if cands else None,
+            "play_addr_h264": h264.get("url"),
+            "play_addr_h264_candidates": h264.get("urls") or ([h264["url"]] if h264 else []),
+            "play_addr_lowbr": cands[-1]["url"] if cands else None,
             "download_addr": best.get("url"),
             "cover": cover, "dynamic_cover": cover, "origin_cover": cover,
-            "width": best.get("width") or 0, "height": best.get("height") or 0,
+            "width": play.get("width") or 0, "height": play.get("height") or 0,
             "duration": item.get("duration") or 0, "duration_unit": "seconds",
-            "ratio": f"{min(best.get('width') or 0, best.get('height') or 0)}p" if best else "",
-            "gear_name": best.get("gear") or "",
-            "selected_bit_rate": best.get("bit_rate") or 0,
-            "quality_label": (f"{best.get('width')}x{best.get('height')} "
-                              f"{best.get('gear') or ''}").strip() if best else "",
+            "ratio": f"{min(play.get('width') or 0, play.get('height') or 0)}p" if play else "",
+            "gear_name": play.get("gear") or "",
+            "selected_bit_rate": play.get("bit_rate") or 0,
+            "quality_label": (f"{play.get('width')}x{play.get('height')} "
+                              f"{'H.265' if play.get('is_h265') else 'H.264'}").strip() if play else "",
+            "download_quality_label": (f"{best.get('width')}x{best.get('height')} "
+                                       f"{best.get('gear') or ''}").strip() if best else "",
             "bit_rate": [{
                 "gear_name": c.get("gear") or "", "bit_rate": c.get("bit_rate") or 0,
                 "quality_type": c.get("quality_type") or 0, "is_h265": bool(c.get("is_h265")),
                 "data_size": c.get("data_size") or 0, "width": c.get("width") or 0,
                 "height": c.get("height") or 0, "play_addr": c["url"],
-                "play_addr_h264": c["url"], "play_addr_candidates": [c["url"]],
-                "play_addr_h264_candidates": [c["url"]],
+                "play_addr_candidates": c.get("urls") or [c["url"]],
+                "play_addr_h264": None if c.get("is_h265") else c["url"],
+                "play_addr_h264_candidates": [] if c.get("is_h265") else (c.get("urls") or [c["url"]]),
             } for c in cands],
         },
         "statistics": {
@@ -1008,7 +1195,7 @@ def video_info(item):
             "collect_count": stats.get("collect_count") or 0, "forward_count": stats.get("forward_count") or 0,
         },
         "media_urls": [{"type": "image", "url": u} for u in images] or
-                      ([{"type": "video", "url": best["url"]}] if best else []),
+                      ([{"type": "video", "url": play["url"]}] if play else []),
         "image_urls": images or None, "images": images or None,
         "live_photo_urls": None, "live_photos": None, "has_live_photo": False,
         "is_liked": bool(item.get("is_liked")), "is_collected": False,
@@ -1017,6 +1204,7 @@ def video_info(item):
         "raw_media_type": "image" if item.get("is_image_post") else "video",
         "status": None, "bgm_url": _first_url(music.get("play_url")) or None,
         "cover_url": cover,
+        "already_downloaded": item["aweme_id"] in downloaded_aweme_ids(),
         "music": ({"title": music.get("title") or "", "author": music.get("author") or "",
                    "play_url": _first_url(music.get("play_url")),
                    "cover": _first_url(music.get("cover")), "duration": music.get("duration") or 0}
@@ -1032,12 +1220,16 @@ def item_from_video_info(v):
     cands = []
     for br in video.get("bit_rate") or []:
         if br.get("play_addr"):
-            cands.append({"url": no_watermark(br["play_addr"]), "width": br.get("width") or 0,
+            urls = ordered_media_urls([br["play_addr"]] +
+                                      list(br.get("play_addr_candidates") or []))
+            cands.append({"url": urls[0], "urls": urls, "width": br.get("width") or 0,
                           "height": br.get("height") or 0, "bit_rate": br.get("bit_rate") or 0,
                           "gear": br.get("gear_name") or "", "quality_type": br.get("quality_type") or 0,
                           "data_size": br.get("data_size") or 0, "is_h265": bool(br.get("is_h265"))})
-    if not cands and video.get("play_addr"):
-        cands.append({"url": no_watermark(video["play_addr"]), "width": video.get("width") or 0,
+    if not cands and (video.get("download_addr") or video.get("play_addr")):
+        urls = ordered_media_urls([video.get("download_addr") or video["play_addr"]] +
+                                  list(video.get("play_addr_candidates") or []))
+        cands.append({"url": urls[0], "urls": urls, "width": video.get("width") or 0,
                       "height": video.get("height") or 0, "bit_rate": 0, "gear": "",
                       "quality_type": 0, "data_size": 0, "is_h265": False})
     cands.sort(key=lambda c: (min(c["width"], c["height"]), c["bit_rate"]), reverse=True)
@@ -1060,6 +1252,9 @@ def app_config():
         "download_live_photo_video": True, "download_live_photo_image": True,
         "auto_create_folder": True, "folder_name_template": "{author}",
         "save_metadata": True, "proxy": cfg.get("proxy"), "ssl_verify": True,
+        "save_cover": bool(cfg.get("save_cover")),
+        "save_caption": bool(cfg.get("save_caption")),
+        "clipboard_watch": bool(cfg.get("clipboard_watch")),
         "cookie": current_cookie(cfg), "cookie_set": bool(current_cookie(cfg)),
         "accounts": public_accounts(cfg),
         "current_sec_uid": current_sec_uid(cfg),
@@ -1104,41 +1299,104 @@ def save_app_config(body):
     dl = body.get("download_path") or body.get("download_dir")
     if dl:
         cfg["download_dir"] = str(dl).strip()
-    for k in ("filename_template", "max_concurrent", "download_quality", "proxy", "theme"):
+    for k in ("filename_template", "max_concurrent", "download_quality", "proxy", "theme",
+              "save_cover", "save_caption", "clipboard_watch"):
         if k in body:
             cfg[k] = body[k]
     if body.get("current_sec_uid"):
         cfg["current_sec_uid"] = body["current_sec_uid"]
         _sync_legacy(cfg)
     save_json(CONFIG_FILE, cfg)
+    _pump_queue()  # 并发数调大时立刻放行排队任务
     return cfg
 
 def task_list():
+    with _dl_queue_lock:
+        queue = list(_dl_queue)
+    def sort_key(entry):
+        aid, t = entry
+        if t.get("status") == "downloading":
+            return (0, t.get("created_at") or 0)
+        if aid in queue:
+            return (1, queue.index(aid))
+        return (2, -(t.get("created_at") or 0))
     out = []
-    for aid, t in tasks.items():
+    for aid, t in sorted(tasks.items(), key=sort_key):
         status = {"downloading": "downloading", "done": "completed", "paused": "paused",
+                  "pending": "pending",
                   "error": "failed", "cancelled": "cancelled"}.get(t.get("status"), t.get("status"))
         out.append({"id": aid, "task_id": aid, "aweme_id": aid, "desc": t.get("title", ""),
                     "display_name": t.get("title", ""), "progress": t.get("progress", 0),
                     "status": status, "error": t.get("error", ""),
                     "message": t.get("error", ""), "total": 1,
+                    "queue_position": queue.index(aid) + 1 if aid in queue else 0,
+                    "queue_total": len(queue),
+                    "skipped": bool(t.get("skipped")),
+                    "file_path": t.get("file_path", ""),
                     "completed": 1 if status == "completed" else 0})
     return out
 
+_MEDIA_EXTS = {".mp4": "video", ".mov": "video", ".mkv": "video", ".webm": "video",
+               ".jpg": "image", ".jpeg": "image", ".png": "image", ".webp": "image",
+               ".mp3": "audio", ".m4a": "audio"}
+
 def history_items():
-    out = []
+    """本地文件列表：library 记录展开全部文件 + 扫描下载目录补齐未记录文件。"""
+    out, seen_paths = [], set()
     for rec in get_library():
-        files = rec.get("files") or []
-        out.append({"id": rec.get("aweme_id", ""), "aweme_id": rec.get("aweme_id", ""),
-                    "filename": os.path.basename(files[0]) if files else "",
-                    "title": rec.get("title", ""), "path": files[0] if files else "",
-                    "file_path": files[0] if files else "", "author": rec.get("author", ""),
-                    "desc": rec.get("title", ""), "size": rec.get("size", 0),
-                    "file_size": rec.get("size", 0),
-                    "timestamp": (rec.get("downloaded_at") or 0) * 1000,
-                    "create_time": rec.get("downloaded_at") or 0,
-                    "file_type": "video", "media_type": "video",
-                    "cover": rec.get("cover") or "", "author_id": ""})
+        files = [f for f in (rec.get("files") or []) if f]
+        for i, f in enumerate(files):
+            seen_paths.add(os.path.normpath(f))
+            ext = os.path.splitext(f)[1].lower()
+            out.append({"id": rec.get("aweme_id", "") if i == 0 else f"{rec.get('aweme_id','')}:{i}",
+                        "aweme_id": rec.get("aweme_id", ""),
+                        "filename": os.path.basename(f),
+                        "title": rec.get("title", ""), "path": f, "file_path": f,
+                        "author": rec.get("author", ""), "desc": rec.get("title", ""),
+                        "size": os.path.getsize(f) if os.path.exists(f) else (rec.get("size", 0) if i == 0 else 0),
+                        "file_size": os.path.getsize(f) if os.path.exists(f) else 0,
+                        "timestamp": rec.get("downloaded_at") or 0,
+                        "create_time": rec.get("downloaded_at") or 0,
+                        "file_type": _MEDIA_EXTS.get(ext, "video"),
+                        "media_type": _MEDIA_EXTS.get(ext, "video"),
+                        "cover": rec.get("cover") or "", "author_id": "",
+                        "exists": os.path.exists(f)})
+    # 扫描下载目录（手动放进去/旧版本下载的文件也能在软件里播放定位）
+    cfg = get_config()
+    roots = {str(DL_DIR), str(cfg.get("download_dir") or DL_DIR)}
+    scanned = []
+    for root in roots:
+        try:
+            for dirpath, _dirs, names in os.walk(root):
+                for name in names:
+                    ext = os.path.splitext(name)[1].lower()
+                    if ext not in _MEDIA_EXTS:
+                        continue
+                    f = os.path.join(dirpath, name)
+                    if os.path.normpath(f) in seen_paths:
+                        continue
+                    seen_paths.add(os.path.normpath(f))
+                    scanned.append(f)
+        except OSError:
+            continue
+    scanned.sort(key=lambda f: os.path.getmtime(f) if os.path.exists(f) else 0,
+                 reverse=True)
+    for f in scanned[:1000]:
+        name = os.path.basename(f)
+        m = re.search(r"_(\d{10,})\.[^.]+$", name)
+        author = os.path.basename(os.path.dirname(f))
+        out.append({"id": m.group(1) if m else f, "aweme_id": m.group(1) if m else "",
+                    "filename": name, "title": os.path.splitext(name)[0],
+                    "path": f, "file_path": f,
+                    "author": author if author not in ("downloads", "") else "",
+                    "desc": os.path.splitext(name)[0],
+                    "size": os.path.getsize(f), "file_size": os.path.getsize(f),
+                    "timestamp": int(os.path.getmtime(f)),
+                    "create_time": int(os.path.getmtime(f)),
+                    "file_type": _MEDIA_EXTS[os.path.splitext(f)[1].lower()],
+                    "media_type": _MEDIA_EXTS[os.path.splitext(f)[1].lower()],
+                    "cover": "", "author_id": "", "exists": True})
+    out.sort(key=lambda x: x.get("timestamp") or 0, reverse=True)
     return out
 
 # ---------- 扫码登录（原版 login_window 轮询逻辑的 Web 等价实现） ----------
@@ -1301,7 +1559,11 @@ class Handler(BaseHTTPRequestHandler):
                 self.end_headers()
                 self.wfile.write(data)
                 return
-        headers = {"User-Agent": UA, "Referer": "https://www.douyin.com/"}
+        headers = {"User-Agent": UA, "Referer": "https://www.douyin.com/",
+                   "Accept-Encoding": "identity"}
+        cookie = current_cookie(get_config())
+        if cookie:
+            headers["Cookie"] = cookie
         if is_range:
             headers["Range"] = self.headers["Range"]
         req = urllib.request.Request(url, headers=headers)
@@ -1328,19 +1590,100 @@ class Handler(BaseHTTPRequestHandler):
                 for h in ("Content-Type", "Content-Length", "Content-Range", "Accept-Ranges"):
                     if r.headers.get(h):
                         self.send_header(h, r.headers[h])
+                if not r.headers.get("Accept-Ranges"):
+                    self.send_header("Accept-Ranges", "bytes")
                 if not length:
                     self.send_header("Connection", "close")
                 self.end_headers()
-                while True:
-                    chunk = r.read(1024 * 128)
-                    if not chunk:
-                        break
-                    self.wfile.write(chunk)
+                try:
+                    while True:
+                        chunk = r.read(1024 * 128)
+                        if not chunk:
+                            break
+                        self.wfile.write(chunk)
+                except (BrokenPipeError, ConnectionResetError):
+                    pass  # 播放器拖动进度条会主动断开，正常
+        except urllib.error.HTTPError as e:
+            host = urllib.parse.urlparse(url).hostname or ""
+            hint = ("（CDN 直链被拒，前端会自动换备用地址/降档重试）"
+                    if e.code in (403, 404) else "")
+            try:
+                self.send_json({"success": False,
+                                "message": f"媒体代理失败：上游 {host} 返回 HTTP {e.code}{hint}"},
+                               502)
+            except Exception:
+                pass
         except Exception as e:
             try:
                 self.send_json({"success": False, "message": f"媒体代理失败：{e}"}, 502)
             except Exception:
                 pass
+
+    def local_file(self, query):
+        """内置播放本地文件：Range 分段流，拖动进度条秒响应。
+        只允许下载目录内或 library 记录过的文件，防任意路径读取。"""
+        raw = (query.get("path") or [""])[0]
+        target = Path(raw).expanduser()
+        try:
+            target = target.resolve()
+        except Exception:
+            target = Path(raw)
+        cfg = get_config()
+        roots = [DL_DIR.resolve()]
+        try:
+            roots.append(Path(cfg.get("download_dir") or DL_DIR).resolve())
+        except Exception:
+            pass
+        in_root = any(str(target).startswith(str(r) + os.sep) or target == r
+                      for r in roots)
+        in_library = any(os.path.normpath(f) == os.path.normpath(str(target))
+                         for rec in get_library() for f in (rec.get("files") or []))
+        if not (in_root or in_library):
+            return self.send_json({"success": False,
+                                   "message": "只允许播放下载目录内的文件"}, 403)
+        if not target.is_file():
+            return self.send_json({"success": False,
+                                   "message": f"文件不存在：{target}"}, 404)
+        size = target.stat().st_size
+        ctype = mimetypes.guess_type(str(target))[0] or "application/octet-stream"
+        start, end, status = 0, size - 1, 200
+        range_header = self.headers.get("Range") or ""
+        m = re.match(r"bytes=(\d*)-(\d*)", range_header)
+        if m and (m.group(1) or m.group(2)):
+            if m.group(1):
+                start = int(m.group(1))
+                end = int(m.group(2)) if m.group(2) else size - 1
+            else:  # suffix range
+                start = max(0, size - int(m.group(2)))
+            end = min(end, size - 1)
+            if start > end:
+                self.send_response(416)
+                self.send_header("Content-Range", f"bytes */{size}")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            status = 206
+        length = end - start + 1
+        self.send_response(status)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(length))
+        self.send_header("Accept-Ranges", "bytes")
+        if status == 206:
+            self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
+        self.send_header("Content-Disposition", "inline")
+        self.end_headers()
+        try:
+            with open(target, "rb") as f:
+                f.seek(start)
+                remaining = length
+                while remaining > 0:
+                    chunk = f.read(min(1024 * 256, remaining))
+                    if not chunk:
+                        break
+                    self.wfile.write(chunk)
+                    remaining -= len(chunk)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
 
     def do_GET(self):
         parsed = urllib.parse.urlparse(self.path)
@@ -1348,6 +1691,8 @@ class Handler(BaseHTTPRequestHandler):
         try:
             if path == "/media-proxy":
                 return self.media_proxy(query)
+            if path == "/local-file":
+                return self.local_file(query)
             if path == "/api/health":
                 return self.send_json({"success": True, "service": "better-douyin-maintained",
                                        "version": APP_VERSION, "mode": "real-backend"})
@@ -1511,6 +1856,37 @@ class Handler(BaseHTTPRequestHandler):
                 aid = resolve_link(body.get("text") or body.get("link") or body.get("url") or "")
                 item = fetch_detail(aid, cookie)
                 return self.send_json({"success": True, "type": "video", "video": video_info(item)})
+            if path == "/api/app/parse-batch":
+                links = extract_links(body.get("text") or "")
+                if not links:
+                    return self.fail(ValueError("没提取到抖音链接，粘贴分享文案或每行一条链接再试"))
+                links = links[:50]
+                downloaded = downloaded_aweme_ids()
+                def _parse_one(link):
+                    try:
+                        aid = resolve_link(link)
+                        item = fetch_detail(aid, cookie)
+                        return {"link": link, "video": video_info(item),
+                                "already_downloaded": aid in downloaded}
+                    except Exception as e:
+                        return {"link": link, "error": str(e)}
+                with ThreadPoolExecutor(max_workers=4) as ex:
+                    results = list(ex.map(_parse_one, links))
+                videos, seen_ids, failures = [], set(), []
+                for r in results:
+                    if r.get("video"):
+                        vid = r["video"]["aweme_id"]
+                        if vid in seen_ids:
+                            continue
+                        seen_ids.add(vid)
+                        videos.append(r["video"])
+                    else:
+                        failures.append({"link": r["link"], "error": r.get("error", "")})
+                return self.send_json({"success": bool(videos), "videos": videos,
+                                       "count": len(videos), "total_links": len(links),
+                                       "failures": failures,
+                                       "message": f"提取 {len(links)} 条链接，解析成功 {len(videos)} 个"
+                                                  + (f"，失败 {len(failures)} 条" if failures else "")})
             if path == "/api/app/accounts/add":
                 new_cookie = str(body.get("cookie") or "").strip()
                 if "sessionid" not in parse_cookie(new_cookie):
@@ -1591,23 +1967,41 @@ class Handler(BaseHTTPRequestHandler):
                         break
                 if not items:
                     return self.fail(ValueError("该作者没有可下载的作品，或接口被风控"))
-                for item in items:
-                    cancelled_tasks.discard(item["aweme_id"])
-                    threading.Thread(target=lambda it=item: _bg_download(it, cookie),
-                                     daemon=True).start()
+                downloaded = downloaded_aweme_ids()
+                queued = [it for it in items if str(it["aweme_id"]) not in downloaded]
+                for item in queued:
+                    enqueue_download(item, cookie)
+                skipped = len(items) - len(queued)
                 return self.send_json({"success": True,
-                                       "message": f"已开始下载 {nickname or '作者'} 的 {len(items)} 个作品",
-                                       "task_id": items[0]["aweme_id"],
-                                       "total_videos": len(items), "nickname": nickname})
+                                       "message": f"已加入下载队列 {len(queued)} 个作品"
+                                                  + (f"，跳过已下载 {skipped} 个" if skipped else ""),
+                                       "task_id": (queued or items)[0]["aweme_id"],
+                                       "total_videos": len(queued), "skipped": skipped,
+                                       "nickname": nickname})
             if path == "/api/app/tasks/pause":
                 tid = str(body.get("task_id") or "")
-                if tid not in tasks or tasks[tid].get("status") not in ("downloading", "paused"):
+                if tid not in tasks or tasks[tid].get("status") not in ("downloading", "paused", "pending"):
                     return self.fail(ValueError("任务不在下载中，无法暂停"))
+                with _dl_queue_lock:
+                    if tid in _dl_queue:
+                        _dl_queue.remove(tid)  # 排队任务暂停=移出队列，恢复时重新入队
                 paused_tasks.add(tid)
                 tasks[tid]["status"] = "paused"
                 return self.send_json({"success": True, "message": "已暂停"})
+            if path == "/api/app/tasks/reorder":
+                tid = str(body.get("task_id") or "")
+                direction = int(body.get("direction") or 0)
+                queue = reorder_queue(tid, direction)
+                return self.send_json({"success": True, "message": "队列顺序已调整",
+                                       "queue": queue})
             if path == "/api/app/tasks/resume":
                 tid = str(body.get("task_id") or "")
+                if tid in paused_tasks and tasks.get(tid, {}).get("status") == "paused" \
+                        and tid in _dl_jobs:
+                    # 排队时暂停的任务：重新入队到队首
+                    item, ck, prep = _dl_jobs[tid]
+                    enqueue_download(item, ck, prepare=prep, front=True)
+                    return self.send_json({"success": True, "message": "已恢复并排到队首"})
                 if tid in paused_tasks:
                     paused_tasks.discard(tid)
                     if tid in tasks:
@@ -1618,8 +2012,7 @@ class Handler(BaseHTTPRequestHandler):
                 item = (tasks.get(tid) or {}).get("item") or (rec or {}).get("item")
                 if not item:
                     return self.fail(ValueError("任务不存在，无法恢复"))
-                cancelled_tasks.discard(tid)
-                threading.Thread(target=lambda: _bg_download(item, cookie), daemon=True).start()
+                enqueue_download(item, cookie, front=True)
                 return self.send_json({"success": True, "message": "已重新开始下载（断点续传）"})
             if path == "/api/app/failed-downloads/retry":
                 ids = body.get("ids") or ([body["aweme_id"]] if body.get("aweme_id") else None)
@@ -1631,15 +2024,10 @@ class Handler(BaseHTTPRequestHandler):
                     item = rec.get("item")
                     if not item:
                         continue
-                    cancelled_tasks.discard(item["aweme_id"])
-                    paused_tasks.discard(item["aweme_id"])
-                    def _retry(it=item):
-                        try:  # 原版：下载前刷新详情，水印源重解析（后台做，不阻塞接口）
-                            it = fetch_detail(it["aweme_id"], cookie)
-                        except Exception:
-                            pass
-                        _bg_download(it, cookie)
-                    threading.Thread(target=_retry, daemon=True).start()
+                    item = dict(item, force_redownload=True)
+                    # 原版：下载前刷新详情，水印源重解析（队列 worker 里做）
+                    enqueue_download(item, cookie,
+                                     prepare=lambda it: fetch_detail(it["aweme_id"], cookie))
                 return self.send_json({"success": True,
                                        "message": f"已重试 {len(targets)} 个失败下载",
                                        "count": len(targets)})
@@ -1655,18 +2043,37 @@ class Handler(BaseHTTPRequestHandler):
                 videos = body.get("videos") or ([body["video"]] if body.get("video") else [])
                 if not videos:
                     return self.fail(ValueError("没有要下载的作品"))
+                downloaded = downloaded_aweme_ids()
+                queued, skipped = [], 0
                 for v in videos:
                     item = item_from_video_info(v)
-                    cancelled_tasks.discard(item["aweme_id"])
-                    threading.Thread(target=lambda it=item: _bg_download(it, cookie),
-                                     daemon=True).start()
-                return self.send_json({"success": True, "message": "已开始下载",
-                                       "task_id": str(videos[0].get("aweme_id") or ""),
-                                       "total_videos": len(videos)})
+                    if not item["aweme_id"]:
+                        continue
+                    if item["aweme_id"] in downloaded and not body.get("force"):
+                        skipped += 1
+                        continue
+                    if body.get("force"):
+                        item["force_redownload"] = True
+                    enqueue_download(item, cookie)
+                    queued.append(item["aweme_id"])
+                if not queued:
+                    return self.send_json({"success": True, "skipped": skipped,
+                                           "message": f"已跳过 {skipped} 个已下载作品（重复下载检测）",
+                                           "task_id": str(videos[0].get("aweme_id") or ""),
+                                           "total_videos": 0})
+                return self.send_json({"success": True, "skipped": skipped,
+                                       "message": f"已加入下载队列 {len(queued)} 个"
+                                                  + (f"，跳过已下载 {skipped} 个" if skipped else ""),
+                                       "task_id": queued[0],
+                                       "total_videos": len(queued)})
             if path == "/api/app/tasks/cancel":
                 tid = str(body.get("task_id") or "")
                 cancelled_tasks.add(tid)
                 paused_tasks.discard(tid)
+                with _dl_queue_lock:
+                    if tid in _dl_queue:
+                        _dl_queue.remove(tid)
+                    _dl_jobs.pop(tid, None)
                 if tid in tasks:
                     tasks[tid].update(status="cancelled", error="已取消")
                 return self.send_json({"success": True, "message": "已取消"})
@@ -1674,6 +2081,10 @@ class Handler(BaseHTTPRequestHandler):
                 tid = str(body.get("task_id") or "")
                 tasks.pop(tid, None)
                 cancelled_tasks.discard(tid)
+                with _dl_queue_lock:
+                    if tid in _dl_queue:
+                        _dl_queue.remove(tid)
+                    _dl_jobs.pop(tid, None)
                 return self.send_json({"success": True, "message": "已移除"})
             if path == "/api/app/history/delete":
                 aid = str(body.get("id") or body.get("aweme_id") or "")
@@ -1692,16 +2103,35 @@ class Handler(BaseHTTPRequestHandler):
                 save_json(LIB_FILE, [])
                 return self.send_json({"success": True, "message": "已清空记录（文件保留）"})
             if path == "/api/app/open-path":
-                target = body.get("path") or cfg.get("download_dir") or str(DL_DIR)
-                opened = False
+                target = str(body.get("path") or cfg.get("download_dir") or DL_DIR)
+                reveal = bool(body.get("reveal"))
+                if reveal and not os.path.exists(target):
+                    return self.send_json({"success": False,
+                                           "message": f"文件不存在，无法定位：{target}"})
+                opened, message = False, ""
                 try:
                     if sys.platform.startswith("win"):
-                        os.startfile(target)  # noqa: S606 本地桌面打开目录
-                        opened = True
-                except Exception:
-                    opened = False
+                        if reveal and os.path.isfile(target):
+                            # 资源管理器打开并选中该文件（不是播放）
+                            import subprocess
+                            subprocess.Popen(["explorer", "/select,", os.path.normpath(target)])
+                            opened, message = True, "已在资源管理器中定位"
+                        else:
+                            os.startfile(target)  # noqa: S606 本地桌面打开目录
+                            opened, message = True, "已打开"
+                    elif sys.platform == "darwin":
+                        import subprocess
+                        subprocess.Popen(["open", "-R", target] if reveal else ["open", target])
+                        opened, message = True, "已定位"
+                    else:
+                        import subprocess
+                        folder = target if os.path.isdir(target) else os.path.dirname(target)
+                        subprocess.Popen(["xdg-open", folder])
+                        opened, message = True, "已打开所在目录"
+                except Exception as e:
+                    message = f"打开失败：{e}"
                 return self.send_json({"success": opened,
-                                       "message": "已打开" if opened else f"目录：{target}"})
+                                       "message": message or f"目录：{target}"})
             # ----- 旧版工具接口（兼容） -----
             if path == "/api/config":
                 if "cookie" in body:
@@ -1727,12 +2157,11 @@ class Handler(BaseHTTPRequestHandler):
                                                  int(body.get("count", 20))))
             if path == "/api/download":
                 item = body["item"]
-                threading.Thread(target=lambda: _bg_download(item, cookie), daemon=True).start()
+                enqueue_download(item, cookie)
                 return self.send_json({"ok": True, "aweme_id": item["aweme_id"]})
             if path == "/api/download_batch":
                 for item in body.get("items", []):
-                    threading.Thread(target=lambda it=item: _bg_download(it, cookie),
-                                     daemon=True).start()
+                    enqueue_download(item, cookie)
                 return self.send_json({"ok": True, "count": len(body.get("items", []))})
             if path == "/api/library/delete":
                 aid = body.get("aweme_id")

@@ -31,6 +31,37 @@ class Api:
     def get_update_progress(self):
         return dict(self._update_progress)
 
+    def get_clipboard_text(self):
+        """读系统剪贴板文本（仅 Windows，ctypes 直读 CF_UNICODETEXT）。
+        剪贴板监听开关打开时前端轮询；内容只在本机比对链接，不落盘。"""
+        if os.name != "nt":
+            return {"success": False, "text": "", "message": "仅桌面版支持"}
+        try:
+            import ctypes
+            user32 = ctypes.windll.user32
+            kernel32 = ctypes.windll.kernel32
+            CF_UNICODETEXT = 13
+            if not user32.IsClipboardFormatAvailable(CF_UNICODETEXT):
+                return {"success": True, "text": ""}
+            if not user32.OpenClipboard(None):
+                return {"success": False, "text": "", "message": "剪贴板被占用"}
+            try:
+                handle = user32.GetClipboardData(CF_UNICODETEXT)
+                if not handle:
+                    return {"success": True, "text": ""}
+                ptr = kernel32.GlobalLock(handle)
+                if not ptr:
+                    return {"success": True, "text": ""}
+                try:
+                    text = ctypes.wstring_at(ptr)
+                finally:
+                    kernel32.GlobalUnlock(handle)
+                return {"success": True, "text": text[:10000]}
+            finally:
+                user32.CloseClipboard()
+        except Exception as exc:
+            return {"success": False, "text": "", "message": str(exc)}
+
     def download_and_apply_update(self, download_url):
         """内置更新：下载新 DouCang.exe 到同目录，校验后写 updater.bat
         等本进程退出→覆盖旧 exe→重启新 exe→自删 bat。config.json 不动。

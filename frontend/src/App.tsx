@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef } from "react";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { Toaster } from "@/components/ui/toast";
+import { ClipboardWatch } from "@/components/common/clipboard-watch";
 import { AppShell } from "@/components/layout/app-shell";
 import { GlobalAlert, GlobalLoader, GlobalVerifyRecovery } from "@/components/layout/global-feedback";
 import { ContextMenu } from "@/components/layout/context-menu";
@@ -660,6 +661,7 @@ export default function App() {
       <GlobalVerifyRecovery />
       <GlobalLoader />
       <Toaster />
+      <ClipboardWatch />
       <ContextMenu />
     </TooltipProvider>
   );

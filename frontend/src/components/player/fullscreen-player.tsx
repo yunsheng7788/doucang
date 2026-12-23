@@ -165,6 +165,9 @@ export function FullscreenPlayer({
   const [muted, setMuted] = useState(readStoredPlayerMuted);
   const [playbackRate, setPlaybackRate] = useState(readStoredPlayerPlaybackRate);
   const [selectedQualityKey, setSelectedQualityKey] = useState("auto");
+  const [fallbackUrl, setFallbackUrl] = useState("");
+  const [mediaErrorDetail, setMediaErrorDetail] = useState("");
+  const triedUrlsRef = useRef<Set<string>>(new Set());
   const [openPanel, setOpenPanel] = useState<PlayerPanel | null>(null);
   const [currentTime, setCurrentTime] = useState(0);
   const [duration, setDuration] = useState(0);
@@ -242,7 +245,7 @@ export function FullscreenPlayer({
   const currentPlaybackUrl =
     currentMedia && currentMedia.type === "video" && activeQualityOption
       ? activeQualityOption.url
-      : currentMedia?.url || "";
+      : fallbackUrl || currentMedia?.url || "";
   const currentMediaSrc = currentMedia
     ? playerMediaProxyUrl(currentPlaybackUrl, getMediaProxyType(currentMedia), reloadKey)
     : "";
@@ -1002,6 +1005,9 @@ export function FullscreenPlayer({
     event?.stopPropagation();
     if (!auto && currentVideo?.aweme_id) {
       refreshedDetailIdsRef.current.delete(currentVideo.aweme_id);
+      triedUrlsRef.current = new Set();
+      setFallbackUrl("");
+      setMediaErrorDetail("");
     }
     clearLoadTimers();
     autoRetryCountRef.current = auto ? autoRetryCountRef.current : 0;
@@ -1025,6 +1031,30 @@ export function FullscreenPlayer({
     mediaSwitchingRef.current = false;
 
     const mediaErrorCode = videoRef.current?.error?.code || 0;
+    const errorNames: Record<number, string> = {
+      1: "播放被中断", 2: "网络错误（代理/CDN 拉取失败）",
+      3: "解码失败（编码不兼容，已自动降档）", 4: "地址不可用或格式不支持",
+    };
+    // 降级链：候选地址（H264 高→低、备用线路）逐个换，换完再刷新详情
+    if (currentMedia?.type === "video" && currentVideo?.aweme_id) {
+      triedUrlsRef.current.add(currentPlaybackUrl);
+      const candidates = Array.from(new Set([
+        ...(currentVideo.video?.play_addr_candidates || []),
+        ...qualityOptions.filter((o) => !o.isAuto).map((o) => o.url),
+        currentVideo.video?.play_addr_h264 || "",
+        currentVideo.video?.play_addr_lowbr || "",
+      ].filter(Boolean)));
+      const next = candidates.find((u) => !triedUrlsRef.current.has(u));
+      if (next) {
+        setMediaErrorDetail(`正在自动换备用地址重试（${errorNames[mediaErrorCode] || "加载失败"}）…`);
+        setSelectedQualityKey("auto");
+        setFallbackUrl(next);
+        setLoadState("loading");
+        setShowLoadStatus(true);
+        setReloadKey((value) => value + 1);
+        return;
+      }
+    }
     const canAutoRetry =
       (typeof navigator === "undefined" || navigator.onLine !== false) &&
       (mediaErrorCode === 0 || mediaErrorCode === 2 || mediaErrorCode === 4) &&
@@ -1037,10 +1067,15 @@ export function FullscreenPlayer({
     }
     const refreshed = await refreshCurrentVideoDetail();
     if (refreshed) return;
+    setMediaErrorDetail(
+      `已尝试全部备用地址仍失败：${errorNames[mediaErrorCode] || "未知错误"}` +
+      (mediaErrorCode ? `（错误码 ${mediaErrorCode}）` : "") +
+      "。可点重试刷新播放地址，或先下载后在「我的下载」里内置播放。");
     setLoadState("error");
     setPlaying(false);
     setShowLoadStatus(true);
-  }, [clearLoadTimers, refreshCurrentVideoDetail, retryCurrentMedia, stopVideoProgressLoop]);
+  }, [clearLoadTimers, currentMedia?.type, currentPlaybackUrl, currentVideo,
+      qualityOptions, refreshCurrentVideoDetail, retryCurrentMedia, stopVideoProgressLoop]);
   const handleImageLoad = useCallback(() => {
     markMediaReady();
     releaseMediaSwitchSoon();
@@ -1242,6 +1277,9 @@ export function FullscreenPlayer({
   useEffect(() => {
     pendingQualitySeekRef.current = null;
     setSelectedQualityKey("auto");
+    setFallbackUrl("");
+    setMediaErrorDetail("");
+    triedUrlsRef.current = new Set();
   }, [currentMedia?.url, currentVideo?.aweme_id, mediaIndex]);
 
   useEffect(() => {
@@ -1499,6 +1537,7 @@ export function FullscreenPlayer({
             loadState={loadState}
             showLoadStatus={showLoadStatus}
             navigationNotice={navigationNotice}
+            errorDetail={mediaErrorDetail}
             setVideoElementRef={setVideoElementRef}
             surfaceHitRef={surfaceHitRef}
             handleSurfacePointerDown={handleSurfacePointerDown}

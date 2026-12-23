@@ -94,6 +94,9 @@ export interface DownloadTask {
   startTime?: number;
   finishedTime?: number;
   errorMessage?: string;
+  queuePosition?: number;
+  queueTotal?: number;
+  skipped?: boolean;
 }
 
 export interface LogEntry {
