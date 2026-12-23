@@ -1,0 +1,13 @@
+# 个人数据，绝不入库
+config.json
+library.json
+failed_downloads.json
+downloads/
+cookie.txt
+*.log
+# 构建产物
+frontend/node_modules/
+dist-exe/
+build/
+__pycache__/
+*.pyc

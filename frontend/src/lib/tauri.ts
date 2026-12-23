@@ -1,0 +1,1163 @@
+// 个人维护版桥接层：核心功能走本地后端（server.py），AI/自动化/MCP/私信已禁用。
+// 原界面来自 better-douyin 公开壳（非商用许可，个人使用）。
+
+import type {
+  AccountInfo,
+  AiInteractionConfig,
+  AiInteractionSuggestPayload,
+  AiInteractionSuggestResponse,
+  ApiResponse,
+  AppConfig,
+  AuthorInfo,
+  CollectedMixItem,
+  CollectedMixesResponse,
+  CollectedVideosResponse,
+  CommentDiggResponse,
+  CommentInfo,
+  CommentsResponse,
+  CookieStatus,
+  CreatorMonitorConfig,
+  CreatorMonitorSnapshot,
+  CreatorMonitorTarget,
+  DownloadFilesResult,
+  FollowResponse,
+  FollowingListResponse,
+  FriendChatStateResponse,
+  FriendMessageHistoryResponse,
+  FriendOnlineStatusResponse,
+  HistoryItem,
+  LikedAuthorsResponse,
+  LikedVideosResponse,
+  LinkParseResponse,
+  McpConnectionInfo,
+  McpLogEntry,
+  McpStatus,
+  MixVideosResponse,
+  NoticesResponse,
+  PublishCommentResponse,
+  RecommendedFeedType,
+  RecommendedResponse,
+  SearchUserResponse,
+  SendFriendMessageResponse,
+  ShareFriend,
+  ShareFriendsResponse,
+  UserDetailResponse,
+  UserInfo,
+  UserVideosResponse,
+  VideoDetailResponse,
+  VideoInfo,
+  VideoRelationResponse,
+} from "./contracts";
+
+export type * from "./contracts";
+
+export {
+  getErrorMessage,
+  normalizeHistoryItem,
+  normalizeLikedVideo,
+  normalizeUser,
+  normalizeVideo,
+  normalizeVideos,
+} from "./normalizers";
+
+type Listener = (payload: unknown) => void;
+type DemoTask = {
+  id: string;
+  task_id: string;
+  desc: string;
+  display_name: string;
+  progress: number;
+  status: string;
+  total: number;
+  completed: number;
+  message?: string;
+};
+
+type ImConnectionStatusResponse = {
+  success: boolean;
+  connected: boolean;
+  message?: string;
+  updated_at?: number;
+  updatedAt?: number;
+  listener_epoch?: number;
+  listenerEpoch?: number;
+};
+
+const demoCover = "/animated_icon.svg";
+const demoVideoUrl = "https://interactive-examples.mdn.mozilla.net/media/cc0-videos/flower.mp4";
+const now = Math.floor(Date.now() / 1000);
+const listeners = new Map<string, Set<Listener>>();
+
+
+const COOKIE_LOGIN_STATUS_EVENT = "cookie-login-status";
+
+// ---- 本地后端调用 ----
+async function api<T>(path: string, init?: RequestInit): Promise<T> {
+  const res = await fetch(path, {
+    headers: { "Content-Type": "application/json" },
+    ...init,
+  });
+  const data = (await res.json().catch(() => ({}))) as Record<string, unknown>;
+  if (!res.ok && data.success === undefined) {
+    throw new Error(String(data.message || data.error || `请求失败 HTTP ${res.status}`));
+  }
+  return data as T;
+}
+const postJson = <T,>(path: string, body: unknown) =>
+  api<T>(path, { method: "POST", body: JSON.stringify(body) });
+
+// 抖音游标超过 JS 安全整数，精确值只在桥接层缓存，界面传回的数字只作翻页信号
+const cursorCache: Record<string, string> = { liked: "0", collected: "0" };
+function exactCursorKey(key: string, signal: number): string {
+  if (!signal) cursorCache[key] = "0";
+  return cursorCache[key] || "0";
+}
+function exactCursor(kind: string, signal: number): string {
+  if (!signal) cursorCache[kind] = "0";
+  return cursorCache[kind] || "0";
+}
+
+let taskPoller: ReturnType<typeof setInterval> | null = null;
+const finishedTasks = new Set<string>();
+function pollTasks() {
+  if (taskPoller) return;
+  taskPoller = setInterval(async () => {
+    try {
+      const data = await api<{ tasks: Array<Record<string, unknown>> }>("/api/app/tasks");
+      let active = false;
+      for (const t of data.tasks || []) {
+        const id = String(t.task_id);
+        if (t.status === "downloading" || t.status === "paused") {
+          active = true;
+          emit("download-progress", { task_id: id, desc: t.desc, display_name: t.display_name,
+            progress: t.progress, status: t.status });
+        } else if (!finishedTasks.has(id)) {
+          finishedTasks.add(id);
+          if (t.status === "completed") {
+            emit("download-completed", { task_id: id, display_name: t.display_name,
+              message: `下载完成: ${t.display_name || id}` });
+          } else if (t.status === "failed") {
+            emit("download-failed", { task_id: id, error: String(t.error || "下载失败") });
+          } else if (t.status === "cancelled") {
+            emit("download-cancelled", { task_id: id, message: "下载已取消" });
+          }
+        }
+      }
+      if (!active && taskPoller) { clearInterval(taskPoller); taskPoller = null; }
+    } catch {
+      if (taskPoller) { clearInterval(taskPoller); taskPoller = null; }
+    }
+  }, 900);
+}
+
+export const CREATOR_MONITOR_MIN_INTERVAL_MINUTES = 10;
+export const CREATOR_MONITOR_MAX_INTERVAL_MINUTES = 24 * 60;
+export const CREATOR_MONITOR_DEFAULT_INTERVAL_MINUTES = 60;
+
+function clone<T>(value: T): T {
+  return JSON.parse(JSON.stringify(value)) as T;
+}
+
+function ok(message = "Demo shell response"): ApiResponse {
+  return { success: true, message };
+}
+
+const demoAuthor: AuthorInfo = {
+  uid: "demo_uid_001",
+  sec_uid: "demo_sec_uid_001",
+  nickname: "Demo Creator",
+  avatar_thumb: demoCover,
+  avatar_medium: demoCover,
+  signature: "Public shell demo account. Replace the mock bridge with your own authorized provider.",
+  follower_count: 12800,
+  following_count: 128,
+  aweme_count: 36,
+  favoriting_count: 12,
+  is_follow: false,
+  follow_status: 0,
+  verify_status: 0,
+  unique_id: "demo_creator",
+};
+
+const demoUser: UserInfo = {
+  uid: demoAuthor.uid,
+  sec_uid: demoAuthor.sec_uid,
+  nickname: demoAuthor.nickname,
+  avatar_thumb: demoCover,
+  avatar_medium: demoCover,
+  avatar_larger: demoCover,
+  signature: demoAuthor.signature,
+  follower_count: demoAuthor.follower_count,
+  following_count: demoAuthor.following_count,
+  total_favorited: 52000,
+  aweme_count: demoAuthor.aweme_count,
+  favoriting_count: demoAuthor.favoriting_count,
+  is_follow: false,
+  follow_status: 0,
+  verify_status: 0,
+  unique_id: demoAuthor.unique_id,
+  short_id: "10001",
+};
+
+function makeVideo(index: number): VideoInfo {
+  return {
+    aweme_id: `demo_video_${index}`,
+    desc: `开源壳 Demo 视频 ${index}: UI 可以完整运行，真实平台连接由私有适配器实现。`,
+    create_time: now - index * 3600,
+    author: { ...demoAuthor, nickname: index % 2 ? "Demo Creator" : "Open Shell" },
+    video: {
+      preview_addr: demoVideoUrl,
+      play_addr: demoVideoUrl,
+      play_addr_candidates: [demoVideoUrl],
+      dash_addr: null,
+      audio_addr: null,
+      play_addr_h264: demoVideoUrl,
+      play_addr_lowbr: demoVideoUrl,
+      download_addr: demoVideoUrl,
+      cover: demoCover,
+      dynamic_cover: demoCover,
+      origin_cover: demoCover,
+      width: 720,
+      height: 1280,
+      duration: 12,
+      duration_unit: "seconds",
+      ratio: "720p",
+      bit_rate: [
+        {
+          gear_name: "demo",
+          bit_rate: 900000,
+          quality_type: 1,
+          is_h265: false,
+          data_size: 1024 * 1024,
+          width: 720,
+          height: 1280,
+          play_addr: demoVideoUrl,
+          play_addr_h264: demoVideoUrl,
+          play_addr_candidates: [demoVideoUrl],
+          play_addr_h264_candidates: [demoVideoUrl],
+        },
+      ],
+    },
+    statistics: {
+      play_count: 10000 + index * 1200,
+      digg_count: 900 + index * 37,
+      comment_count: 40 + index,
+      share_count: 8 + index,
+      collect_count: 120 + index * 5,
+      forward_count: 0,
+    },
+    media_urls: [{ type: "video", url: demoVideoUrl }],
+    image_urls: null,
+    images: null,
+    live_photo_urls: null,
+    live_photos: null,
+    has_live_photo: false,
+    is_liked: false,
+    is_collected: false,
+    is_image: false,
+    media_type: "video",
+    raw_media_type: "video",
+    status: null,
+    bgm_url: null,
+    cover_url: demoCover,
+    music: {
+      title: "Demo BGM",
+      author: "Open Shell",
+      play_url: demoVideoUrl,
+      cover: demoCover,
+      duration: 12,
+    },
+  };
+}
+
+const demoVideos = Array.from({ length: 12 }, (_, index) => makeVideo(index + 1));
+const demoAccount: AccountInfo = {
+  sec_uid: demoUser.sec_uid,
+  uid: demoUser.uid,
+  user_id: demoUser.uid,
+  nickname: demoUser.nickname,
+  avatar_thumb: demoCover,
+  is_valid: true,
+};
+
+const defaultAi: AiInteractionConfig = {
+  enabled: false,
+  provider: "disabled",
+  api_base: "",
+  api_key: "",
+  api_key_set: false,
+  model: "",
+  system_prompt: "用自然、克制、友好的中文生成可编辑草稿。",
+  user_prompt: "",
+  provider_presets: [
+    { id: "openai_compatible", label: "OpenAI Compatible", api_base: "https://api.openai.com/v1", default_model: "gpt-4o-mini", format: "openai_chat" },
+    { id: "anthropic", label: "Anthropic", api_base: "https://api.anthropic.com/v1", default_model: "claude-haiku-4-5-20251001", format: "anthropic_messages" },
+    { id: "gemini", label: "Google Gemini", api_base: "https://generativelanguage.googleapis.com/v1beta", default_model: "gemini-2.5-flash", format: "gemini_generate_content" },
+  ],
+  auto_send_comments: false,
+  auto_send_private_messages: false,
+  auto_follow_back_on_new_follower: false,
+  auto_like: false,
+  auto_collect: false,
+  auto_send_delay_ms: 0,
+  auto_send_max_chars: 180,
+  auto_require_context: true,
+  auto_monitor_notices: false,
+  auto_monitor_friends: false,
+  auto_monitor_comments: false,
+  auto_monitor_feed: false,
+  auto_match_keywords: "",
+  auto_exclude_keywords: "",
+  auto_private_match_keywords: "",
+  auto_private_exclude_keywords: "",
+  auto_comment_match_keywords: "",
+  auto_comment_exclude_keywords: "",
+  auto_like_match_keywords: "",
+  auto_like_exclude_keywords: "",
+  auto_collect_match_keywords: "",
+  auto_collect_exclude_keywords: "",
+  auto_min_digg_count: 0,
+  auto_min_comment_count: 0,
+  auto_min_play_count: 0,
+  auto_scan_interval_seconds: 30,
+  auto_max_actions_per_run: 5,
+  auto_return_shared_media: false,
+  auto_return_shared_allow_images: true,
+  auto_return_shared_allow_videos: true,
+  auto_return_shared_max_size_mb: 20,
+  auto_return_shared_max_media_count: 9,
+};
+
+function demoCreatorTarget(): CreatorMonitorTarget {
+  return {
+    id: "demo_creator",
+    sec_uid: demoUser.sec_uid,
+    nickname: demoUser.nickname,
+    avatar_thumb: demoCover,
+    enabled: true,
+    baseline_initialized: true,
+    seen_aweme_ids: demoVideos.slice(0, 3).map((video) => video.aweme_id),
+    last_checked_at: now - 300,
+    last_new_at: now - 3600,
+    downloaded_count: 0,
+    last_error: "",
+  };
+}
+
+export function normalizeCreatorMonitorConfig(value: unknown): CreatorMonitorConfig {
+  const data = value && typeof value === "object" ? value as Partial<CreatorMonitorConfig> : {};
+  const interval = Number(data.interval_minutes ?? CREATOR_MONITOR_DEFAULT_INTERVAL_MINUTES);
+  const fetchCount = Number(data.fetch_count ?? 20);
+  const maxNewDownloads = Number(data.max_new_downloads_per_check ?? 5);
+  const targets = Array.isArray(data.targets)
+    ? data.targets.map((target, index) => ({ ...demoCreatorTarget(), ...target, id: String(target.id || `creator_${index}`) }))
+    : [];
+  return {
+    enabled: Boolean(data.enabled ?? false),
+    interval_minutes: Math.min(CREATOR_MONITOR_MAX_INTERVAL_MINUTES, Math.max(CREATOR_MONITOR_MIN_INTERVAL_MINUTES, Number.isFinite(interval) ? interval : CREATOR_MONITOR_DEFAULT_INTERVAL_MINUTES)),
+    fetch_count: Math.max(1, Math.min(50, Number.isFinite(fetchCount) ? fetchCount : 20)),
+    max_new_downloads_per_check: Math.max(1, Math.min(20, Number.isFinite(maxNewDownloads) ? maxNewDownloads : 5)),
+    targets,
+  };
+}
+
+function demoCreatorMonitorSnapshot(message = "Public shell creator monitor is simulated locally."): CreatorMonitorSnapshot {
+  const config = normalizeCreatorMonitorConfig(state.config.creator_monitor);
+  state.config.creator_monitor = config;
+  return {
+    success: true,
+    config,
+    status: {
+      running: false,
+      message,
+      last_run_at: now - 300,
+      next_run_at: now + config.interval_minutes * 60,
+      last_result: { public_shell: true, checked: config.targets.length, downloaded: 0 },
+    },
+    message,
+  };
+}
+
+const state: {
+  config: AppConfig;
+  tasks: DemoTask[];
+  history: HistoryItem[];
+  liked: Set<string>;
+  collected: Set<string>;
+  followed: Set<string>;
+} = {
+  config: {
+    download_path: "Demo Downloads",
+    download_dir: "Demo Downloads",
+    filename_template: "{author}_{title}",
+    max_concurrent: 3,
+    download_quality: "auto",
+    download_live_photo_video: true,
+    download_live_photo_image: true,
+    auto_create_folder: true,
+    folder_name_template: "{author}",
+    save_metadata: true,
+    proxy: null,
+    ssl_verify: true,
+    cookie: "",
+    accounts: [demoAccount],
+    current_sec_uid: demoAccount.sec_uid,
+    im_friend_sec_user_ids: [demoAccount.sec_uid],
+    im_friend_include_all_users: false,
+    im_friend_refresh_interval_seconds: 30,
+    ai_interaction: defaultAi,
+    creator_monitor: normalizeCreatorMonitorConfig(undefined),
+    mcp: {
+      enabled: false,
+      preferred_port: 39144,
+      allow_write_actions: false,
+      require_confirmation: true,
+      token: "demo-mcp-token",
+      token_set: false,
+      log_retention: 300,
+    },
+    theme: "dark",
+    language: "zh-CN",
+    cookie_set: true,
+  },
+  tasks: [],
+  history: [],
+  liked: new Set<string>(),
+  collected: new Set<string>(),
+  followed: new Set<string>(),
+};
+
+function emit(event: string, payload: unknown) {
+  listeners.get(event)?.forEach((listener) => listener(payload));
+  window.dispatchEvent(new CustomEvent(event, { detail: payload }));
+}
+
+function upsertTask(video: VideoInfo, status = "completed") {
+  const id = `demo_task_${video.aweme_id}`;
+  const task: DemoTask = {
+    id,
+    task_id: id,
+    desc: video.desc,
+    display_name: video.desc,
+    progress: 100,
+    status,
+    total: 1,
+    completed: 1,
+    message: "Demo shell does not download real media.",
+  };
+  state.tasks = [task, ...state.tasks.filter((item) => item.task_id !== id)].slice(0, 20);
+  const history: HistoryItem = {
+    id,
+    aweme_id: video.aweme_id,
+    filename: `${video.aweme_id}.mp4`,
+    title: video.desc,
+    path: `/demo/${video.aweme_id}.mp4`,
+    file_path: `/demo/${video.aweme_id}.mp4`,
+    author: video.author.nickname,
+    desc: video.desc,
+    size: 1024 * 1024,
+    file_size: 1024 * 1024,
+    timestamp: Date.now(),
+    create_time: video.create_time,
+    file_type: "video",
+    media_type: video.media_type,
+    cover: video.cover_url || demoCover,
+    author_id: video.author.sec_uid,
+  };
+  state.history = [history, ...state.history.filter((item) => item.id !== id)].slice(0, 50);
+  emit("download-completed", task);
+  return task;
+}
+
+export function mediaProxyUrl(url: string | null | undefined, _mediaType = "image", _extraParams: Record<string, string | undefined> = {}): string {
+  if (!url) return demoCover;
+  if (url.startsWith("/") || url.startsWith("data:") || url.startsWith("blob:")) return url;
+  return `/media-proxy?url=${encodeURIComponent(url)}`;
+}
+
+export function localFileAssetUrl(path: string | null | undefined): string {
+  return path || demoCover;
+}
+
+export function isBrowserBridgeRuntime() {
+  return true;
+}
+
+export function isTauriRuntime() {
+  return false;
+}
+
+export function shouldUseBrowserBridge() {
+  return true;
+}
+
+function unavailableBridgeCall<T>(command: string): Promise<T> {
+  return Promise.reject(new Error(`Public shell mock cannot invoke desktop command: ${command}`));
+}
+
+export function invoke<T>(command: string, _args?: Record<string, unknown>): Promise<T> {
+  return unavailableBridgeCall(command);
+}
+
+export function invokeLocal<T>(command: string, _args?: Record<string, unknown>): Promise<T> {
+  return unavailableBridgeCall(command);
+}
+
+export async function requestJson<T>(_path: string, _init?: RequestInit): Promise<T> {
+  throw new Error("Public shell mock does not call provider HTTP APIs.");
+}
+
+export function getBrowserSocket() {
+  return null;
+}
+
+export function toFiniteNumber(value: unknown) {
+  const number = Number(value);
+  return Number.isFinite(number) ? number : undefined;
+}
+
+export async function writeTextWithBrowserClipboard(text: string): Promise<boolean> {
+  return copyTextToClipboard(text);
+}
+
+export function configureMediaProxyBaseUrl(_baseUrl: string | null | undefined) {}
+
+export async function initClient(): Promise<{ success: boolean }> {
+  try {
+    const data = await api<{ success: boolean }>("/api/health");
+    return { success: Boolean(data.success) };
+  } catch {
+    return { success: false };
+  }
+}
+
+export async function getAppVersion(): Promise<string> {
+  return "maintained-1.0";
+}
+
+export async function checkUpdate(): Promise<{ success: boolean; has_update: boolean; version?: string; current_version?: string; notes?: string; message?: string; html_url?: string; download_url?: string; asset_name?: string; asset_size?: number; portable?: boolean; install_mode?: string; manual_only?: boolean; check_source?: string }> {
+  return { success: true, has_update: false, version: "maintained-1.0", current_version: "maintained-1.0", notes: "个人维护版，无自动更新。", message: "已是当前版本", html_url: "", download_url: "", asset_name: "", asset_size: 0, portable: true, install_mode: "manual", manual_only: true, check_source: "local" };
+}
+
+export async function downloadUpdate() {
+  return { success: false, message: "个人维护版无自动更新。", restart_required: false };
+}
+
+export async function restartApp(): Promise<void> {
+  window.location.reload();
+}
+
+export async function getConfig(): Promise<AppConfig> {
+  const data = await api<AppConfig>("/api/app/config");
+  state.config = { ...state.config, ...data,
+    ai_interaction: { ...defaultAi, enabled: false },
+    creator_monitor: normalizeCreatorMonitorConfig(data.creator_monitor) };
+  return clone(state.config);
+}
+
+export async function saveConfig(config: Partial<AppConfig>): Promise<{ success: boolean; message: string }> {
+  const data = await postJson<{ success: boolean; message: string }>("/api/app/config", config);
+  state.config = { ...state.config, ...config,
+    ai_interaction: { ...defaultAi, enabled: false } };
+  return { success: data.success, message: data.message || "已保存" };
+}
+
+export async function getCreatorMonitor(): Promise<CreatorMonitorSnapshot> {
+  return demoCreatorMonitorSnapshot();
+}
+
+export async function saveCreatorMonitor(config: CreatorMonitorConfig): Promise<CreatorMonitorSnapshot> {
+  state.config.creator_monitor = normalizeCreatorMonitorConfig(config);
+  return demoCreatorMonitorSnapshot("Demo creator monitor settings saved locally.");
+}
+
+export async function runCreatorMonitorNow(): Promise<CreatorMonitorSnapshot> {
+  return demoCreatorMonitorSnapshot("Demo creator monitor run completed without real downloads.");
+}
+
+function demoMcpStatus(): McpStatus {
+  const config = state.config.mcp;
+  const enabled = Boolean(config?.enabled);
+  return {
+    enabled,
+    running: false,
+    port: config?.preferred_port ?? null,
+    endpoint: null,
+    started_at: null,
+    last_error: enabled ? "The public shell does not run an MCP server." : null,
+    tool_count: 0,
+  };
+}
+
+export async function getMcpStatus(): Promise<McpStatus> {
+  return demoMcpStatus();
+}
+
+export async function getMcpLogs(_limit = 50): Promise<McpLogEntry[]> {
+  return [];
+}
+
+export async function clearMcpLogs(): Promise<void> {}
+
+export async function getMcpConnectionInfo(): Promise<McpConnectionInfo> {
+  const status = demoMcpStatus();
+  return {
+    endpoint: status.endpoint,
+    im_ws_endpoint: null,
+    token: "demo-mcp-token",
+    running: status.running,
+    port: status.port,
+  };
+}
+
+export async function regenerateMcpToken(): Promise<{ success: boolean; token: string }> {
+  return { success: true, token: "demo-mcp-token" };
+}
+
+export async function restartMcpServer(): Promise<McpStatus> {
+  return demoMcpStatus();
+}
+
+export async function suggestAiInteraction(payload: AiInteractionSuggestPayload): Promise<AiInteractionSuggestResponse> {
+  return { success: false, message: "AI 功能已禁用（个人维护版无 AI）", target: payload.target,
+    suggestions: [], draft: "", auto_send: false, warnings: ["AI 已禁用"] };
+}
+
+export async function selectDirectory(): Promise<string | null> {
+  const cfg = await getConfig().catch(() => state.config);
+  return cfg.download_path || null;
+}
+
+export async function searchUser(keyword: string): Promise<SearchUserResponse> {
+  return api<SearchUserResponse>(`/api/app/search-user?keyword=${encodeURIComponent(keyword)}`);
+}
+
+export async function getUserDetail(secUid?: string, _nickname?: string): Promise<UserDetailResponse> {
+  return api<UserDetailResponse>(`/api/app/user-detail?sec_uid=${encodeURIComponent(secUid || "")}`);
+}
+
+export async function getUserVideos(secUid: string, count: number, cursor: number): Promise<UserVideosResponse> {
+  const key = `user:${secUid}`;
+  const exact = exactCursorKey(key, cursor || 0);
+  const data = await api<UserVideosResponse & { cursor_str?: string }>(
+    `/api/app/user-videos?sec_uid=${encodeURIComponent(secUid)}&cursor=${encodeURIComponent(exact)}&count=${count || 20}`);
+  if (data.cursor_str) cursorCache[key] = data.cursor_str;
+  return data;
+}
+
+export async function getVideoDetail(awemeId: string): Promise<VideoDetailResponse> {
+  const data = await postJson<LinkParseResponse>("/api/app/parse",
+    { text: `https://www.douyin.com/video/${awemeId}` });
+  return { success: data.success, message: data.message, video: data.video };
+}
+
+export async function parseUrl(url: string): Promise<VideoInfo> {
+  const data = await postJson<LinkParseResponse>("/api/app/parse", { text: url });
+  if (!data.success || !data.video) throw new Error(data.message || "解析失败");
+  return data.video;
+}
+
+export async function parseLink(link: string): Promise<LinkParseResponse> {
+  return postJson<LinkParseResponse>("/api/app/parse", { text: link });
+}
+
+export async function setVideoLiked(awemeId: string, liked: boolean): Promise<VideoRelationResponse> {
+  if (liked) state.liked.add(awemeId); else state.liked.delete(awemeId);
+  return { ...ok(liked ? "Liked in demo state." : "Unliked in demo state."), aweme_id: awemeId, is_liked: liked };
+}
+
+export async function setVideoCollected(awemeId: string, collected: boolean): Promise<VideoRelationResponse> {
+  if (collected) state.collected.add(awemeId); else state.collected.delete(awemeId);
+  return { ...ok(collected ? "Collected in demo state." : "Removed from demo collection."), aweme_id: awemeId, is_collected: collected };
+}
+
+export async function setUserFollowed(userId: string, follow: boolean): Promise<FollowResponse> {
+  if (follow) state.followed.add(userId); else state.followed.delete(userId);
+  return { ...ok(follow ? "Followed in demo state." : "Unfollowed in demo state."), user_id: userId, is_follow: follow, follow_status: follow ? 1 : 0 };
+}
+
+export async function downloadVideo(video: VideoInfo): Promise<ApiResponse & { task_id?: string }> {
+  finishedTasks.delete(video.aweme_id);
+  const data = await postJson<ApiResponse & { task_id?: string }>("/api/app/download", { video });
+  if (data.success) pollTasks();
+  return data;
+}
+
+export async function downloadUserVideos(secUid?: string, nickname?: string, count?: number): Promise<{ success: boolean; message: string; task_id?: string; total_videos?: number; nickname?: string }> {
+  const data = await postJson<{ success: boolean; message: string; task_id?: string; total_videos?: number; nickname?: string }>(
+    "/api/app/download-user", { sec_uid: secUid || "", nickname: nickname || "", count: count || 0 });
+  if (data.success) pollTasks();
+  return data;
+}
+
+export async function downloadVideos(videos: VideoInfo[], _name?: string): Promise<{ success: boolean; message: string; task_id?: string; total_videos?: number; nickname?: string }> {
+  videos.forEach((v) => finishedTasks.delete(v.aweme_id));
+  const data = await postJson<{ success: boolean; message: string; task_id?: string; total_videos?: number }>(
+    "/api/app/download", { videos });
+  if (data.success) pollTasks();
+  return { ...data, nickname: videos[0]?.author?.nickname || "" };
+}
+
+export async function downloadLikedVideos(count = 20, _cursor = 0, _name?: string): Promise<{ success: boolean; message: string; task_id?: string; total_videos?: number; nickname?: string }> {
+  const liked = await getLikedVideos(count, "", 0);
+  if (!liked.success || !liked.data?.length) {
+    return { success: false, message: liked.message || "没有可下载的点赞视频", total_videos: 0 };
+  }
+  return downloadVideos(liked.data, "点赞视频");
+}
+
+export async function downloadLikedAuthors(_count?: number, _cursor?: number, _name?: string): Promise<{ success: boolean; message: string; task_id?: string; total_videos?: number; nickname?: string }> {
+  const res = await getLikedAuthors();
+  const authors = res.data || [];
+  if (!res.success || authors.length === 0) {
+    return { success: false, message: res.message || "没有可下载的点赞作者", total_videos: 0 };
+  }
+  let started = 0;
+  for (const author of authors) {
+    const r = await downloadUserVideos(author.sec_uid, author.nickname, author.aweme_count || 0)
+      .catch(() => null);
+    if (r?.success) started += 1;
+  }
+  return { success: started > 0, message: `已提交 ${started}/${authors.length} 个点赞作者的作品下载`,
+           total_videos: authors.reduce((n, a) => n + (a.aweme_count || 0), 0) };
+}
+
+export async function addDownloadTask(video: VideoInfo): Promise<string> {
+  const data = await downloadVideo(video);
+  return data.task_id || video.aweme_id;
+}
+
+export async function startDownload(_taskId: string): Promise<void> {
+  pollTasks();
+}
+
+export async function getDownloadTasks(): Promise<unknown[]> {
+  const data = await api<{ tasks: unknown[] }>("/api/app/tasks");
+  return data.tasks || [];
+}
+
+export async function cancelDownloadTask(taskId: string): Promise<ApiResponse> {
+  return postJson<ApiResponse>("/api/app/tasks/cancel", { task_id: taskId });
+}
+
+export async function removeDownloadTask(taskId: string): Promise<void> {
+  await postJson("/api/app/tasks/remove", { task_id: taskId });
+}
+
+export async function pauseDownload(taskId: string): Promise<ApiResponse> {
+  return postJson<ApiResponse>("/api/app/tasks/pause", { task_id: taskId });
+}
+
+export async function resumeDownload(taskId: string): Promise<ApiResponse> {
+  finishedTasks.delete(taskId);
+  const data = await postJson<ApiResponse>("/api/app/tasks/resume", { task_id: taskId });
+  if (data.success) pollTasks();
+  return data;
+}
+
+// ---- 失败下载三件套（原版 list/retry/remove_failed_downloads） ----
+export type FailedDownload = {
+  aweme_id: string; title: string; author: string; cover?: string | null;
+  error: string; failed_at: number;
+};
+export async function listFailedDownloads(): Promise<{ success: boolean; items: FailedDownload[]; count: number }> {
+  return api("/api/app/failed-downloads");
+}
+export async function retryFailedDownloads(ids?: string[]): Promise<ApiResponse & { count?: number }> {
+  (ids || []).forEach((id) => finishedTasks.delete(id));
+  const data = await postJson<ApiResponse & { count?: number }>(
+    "/api/app/failed-downloads/retry", ids ? { ids } : {});
+  if (data.success) pollTasks();
+  return data;
+}
+export async function removeFailedDownloads(ids?: string[]): Promise<ApiResponse> {
+  return postJson<ApiResponse>("/api/app/failed-downloads/remove", ids ? { ids } : {});
+}
+
+export async function getRecommended(cursor: number, count: number, feedType: RecommendedFeedType = "recommended"): Promise<RecommendedResponse> {
+  const data = await api<RecommendedResponse & { cursor_str?: string }>(
+    `/api/app/recommended?cursor=${cursor || 0}&count=${count || 20}`);
+  return { ...data, feed_type: feedType };
+}
+
+export async function getLikedVideos(...args: any[]): Promise<LikedVideosResponse> {
+  const count = Number(args[0]) || 20;
+  const signal = Number(args[2] ?? 0) || 0;
+  const cursor = exactCursor("liked", signal);
+  const data = await api<LikedVideosResponse & { cursor_str?: string }>(
+    `/api/app/liked?cursor=${encodeURIComponent(cursor)}&count=${count}`);
+  if (data.cursor_str) cursorCache.liked = data.cursor_str;
+  return data;
+}
+
+export async function getLikedAuthors(..._args: any[]): Promise<LikedAuthorsResponse> {
+  return api<LikedAuthorsResponse>("/api/app/liked-authors");
+}
+
+export async function getCollectedVideos(cursor: number, count: number): Promise<CollectedVideosResponse> {
+  const exact = exactCursor("collected", cursor || 0);
+  const data = await api<CollectedVideosResponse & { cursor_str?: string }>(
+    `/api/app/collected?cursor=${encodeURIComponent(exact)}&count=${count || 20}`);
+  if (data.cursor_str) cursorCache.collected = data.cursor_str;
+  return data;
+}
+
+export async function getCollectedMixes(cursor = 0, count = 20): Promise<CollectedMixesResponse> {
+  const exact = exactCursorKey("mixes", cursor || 0);
+  const data = await api<CollectedMixesResponse & { cursor_str?: string }>(
+    `/api/app/collected-mixes?cursor=${encodeURIComponent(exact)}&count=${count || 20}`);
+  if (data.cursor_str) cursorCache.mixes = data.cursor_str;
+  return data;
+}
+
+export async function getMixVideos(seriesId = "", cursor = 0, count = 20): Promise<MixVideosResponse> {
+  const key = `mix:${seriesId}`;
+  const exact = exactCursorKey(key, cursor || 0);
+  const data = await api<MixVideosResponse & { cursor_str?: string }>(
+    `/api/app/mix-videos?mix_id=${encodeURIComponent(seriesId)}&cursor=${encodeURIComponent(exact)}&count=${count || 20}`);
+  if (data.cursor_str) cursorCache[key] = data.cursor_str;
+  return data;
+}
+
+function demoComment(index: number): CommentInfo {
+  return {
+    cid: `demo_comment_${index}`,
+    text: `这是第 ${index} 条 Demo 评论。`,
+    create_time: now - index * 300,
+    user: { uid: `comment_user_${index}`, nickname: `评论用户 ${index}`, avatar_thumb: demoCover, sec_uid: `comment_sec_${index}` },
+    digg_count: index * 2,
+    user_digged: 0,
+    reply_comment_total: 0,
+    sub_comments: [],
+    status: 1,
+    ip_label: "Demo",
+  };
+}
+
+export async function getComments(awemeId?: string, count = 20, cursor = 0, insertIds = ""): Promise<CommentsResponse> {
+  const key = `comments:${awemeId || ""}`;
+  const exact = insertIds ? "0" : exactCursorKey(key, cursor || 0);
+  const data = await api<CommentsResponse & { cursor_str?: string }>(
+    `/api/app/comments?aweme_id=${encodeURIComponent(awemeId || "")}&cursor=${encodeURIComponent(exact)}&count=${count || 20}&insert_ids=${encodeURIComponent(insertIds || "")}`);
+  if (data.cursor_str && !insertIds) cursorCache[key] = data.cursor_str;
+  return data;
+}
+
+export async function getCommentReplies(awemeId?: string, cid?: string, count = 20, cursor = 0): Promise<CommentsResponse> {
+  const key = `replies:${cid || ""}`;
+  const exact = exactCursorKey(key, cursor || 0);
+  const data = await api<CommentsResponse & { cursor_str?: string }>(
+    `/api/app/comment-replies?aweme_id=${encodeURIComponent(awemeId || "")}&cid=${encodeURIComponent(cid || "")}&cursor=${encodeURIComponent(exact)}&count=${count || 20}`);
+  if (data.cursor_str) cursorCache[key] = data.cursor_str;
+  return data;
+}
+
+export async function setCommentLiked(_awemeId: string, cid: string, liked: boolean, ..._args: any[]): Promise<CommentDiggResponse> {
+  return { ...ok(), cid, user_digged: liked ? 1 : 0, digg_count: liked ? 1 : 0 };
+}
+
+export async function publishComment(_awemeId: string, _text: string, _replyId?: string, _replyToReplyId?: string): Promise<PublishCommentResponse> {
+  return { success: false, message: "发表评论未接通（只读+下载版）" };
+}
+
+export async function getFriendOnlineStatus(..._args: any[]): Promise<FriendOnlineStatusResponse> {
+  return { ...ok(), sec_user_ids: [demoUser.sec_uid], all_sec_user_ids: [demoUser.sec_uid], offset: 0, limit: 20, next_offset: 1, total_count: 1, has_more: false };
+}
+
+export async function getShareFriends(..._args: any[]): Promise<ShareFriendsResponse> {
+  const friend: ShareFriend = {
+    uid: "demo_friend",
+    sec_uid: "demo_friend_sec",
+    nickname: "Demo Friend",
+    avatar_thumb: demoCover,
+    avatar_medium: demoCover,
+    unique_id: "demo_friend",
+    follow_status: 1,
+    follower_status: 1,
+    conv_id: "demo_conversation",
+    conv_type: 1,
+    is_recent_share: true,
+    share_day_count: 1,
+    last_share_timestamp: now,
+  };
+  return { ...ok(), friends: [friend], count: 1, has_more: false };
+}
+
+export async function getFollowingList(options: { offset?: number; count?: number } = {}): Promise<FollowingListResponse> {
+  const offset = Number(options.offset || 0);
+  const count = Math.max(1, Number(options.count || 20));
+  const users = Array.from({ length: 6 }, (_, index) => ({
+    ...demoUser,
+    uid: `demo_following_${index + 1}`,
+    sec_uid: `demo_following_sec_${index + 1}`,
+    nickname: `Demo 关注 ${index + 1}`,
+    unique_id: `demo_following_${index + 1}`,
+    follower_status: index % 2,
+    live_status: 0,
+    secondary_text: "Public shell demo user",
+  }));
+  const page = users.slice(offset, offset + count);
+  return { ...ok(), users: page, count: page.length, offset, next_offset: offset + page.length, total: users.length, has_more: offset + page.length < users.length, myself_user_id: demoUser.uid };
+}
+
+export async function getImConnectionStatus(): Promise<ImConnectionStatusResponse> {
+  return { success: true, connected: false, message: "Public shell does not connect to real IM.", updated_at: Date.now(), listener_epoch: 0 };
+}
+
+export async function sendFriendMessage(_payload?: Record<string, unknown>): Promise<SendFriendMessageResponse> {
+  return { ...ok("Demo private message accepted locally."), client_message_id: `demo_msg_${Date.now()}`, conversation_id: "demo_conversation", pending_ack: false };
+}
+
+export async function sendFriendVideoShare(_payload?: Record<string, unknown>): Promise<SendFriendMessageResponse> {
+  return sendFriendMessage();
+}
+
+export async function sendFriendVideoMessage(_payload?: Record<string, unknown>): Promise<SendFriendMessageResponse> {
+  return sendFriendMessage();
+}
+
+export async function sendFriendImageMessage(_payload?: Record<string, unknown>): Promise<SendFriendMessageResponse> {
+  return sendFriendMessage();
+}
+
+export async function getFriendMessageHistory(..._args: any[]): Promise<FriendMessageHistoryResponse> {
+  return {
+    ...ok(),
+    messages: [
+      { conversation_id: "demo_conversation", sender_uid: "demo_friend", text: "这是 Demo 私信记录。", create_time: now - 600, message_type: 7 },
+      { conversation_id: "demo_conversation", sender_uid: demoUser.uid, text: "公有壳不会发送真实消息。", create_time: now - 300, message_type: 7 },
+    ],
+    next_cursor: 0,
+    has_more: false,
+  };
+}
+
+export async function getNotices(_payload?: Record<string, unknown>): Promise<NoticesResponse> {
+  return { success: true, message: "通知未接通", notices: [], count: 0, unread_count: 0, cursor: 0, has_more: false };
+}
+
+export async function getFriendChatState(..._args: any[]): Promise<FriendChatStateResponse> {
+  return { ...ok(), summaries: {}, unreadCounts: { demo_friend_sec: 1 } };
+}
+
+export async function saveFriendChatState(..._args: any[]): Promise<ApiResponse> {
+  return ok("Demo chat state saved.");
+}
+
+export async function verifyCookie(): Promise<CookieStatus> {
+  const data = await api<Record<string, unknown>>("/api/app/account");
+  return {
+    valid: Boolean(data.valid), user_name: (data.user_name as string) || null,
+    user_id: (data.user_id as string) || null, sec_uid: (data.sec_uid as string) || null,
+    avatar_thumb: null, avatar_medium: null, avatar_larger: null, expires_at: null,
+    need_login: Boolean(data.need_login), need_verify: false,
+    message: String(data.message || ""),
+  };
+}
+
+export function clearVerifyCookieCache() {}
+
+let qrPoller: ReturnType<typeof setInterval> | null = null;
+let qrSessionId = "";
+function stopQrPoller() {
+  if (qrPoller) { clearInterval(qrPoller); qrPoller = null; }
+}
+
+export async function cookieBrowserLogin(_timeout?: number, _browser?: string, cookie?: string): Promise<{ success: boolean; message: string }> {
+  if (cookie) {
+    const added = await addAccount(cookie);
+    return { success: added.success, message: added.message };
+  }
+  // 桌面版：弹出抖音网页登录窗口扫码（原版同款路线），passport 接口直连已被加签名门槛
+  const pyApi = (window as any).pywebview?.api;
+  if (pyApi?.open_douyin_login) {
+    emit(COOKIE_LOGIN_STATUS_EVENT, { event: "pending",
+      message: "已弹出抖音登录窗口，请扫码登录，成功后自动保存" });
+    try {
+      const res = await pyApi.open_douyin_login();
+      emit(COOKIE_LOGIN_STATUS_EVENT, res?.success
+        ? { event: "success", message: res.message, cookie_set: true,
+            nickname: res.nickname, sec_uid: res.sec_uid }
+        : { event: "error", message: res?.message || "登录失败" });
+      return { success: Boolean(res?.success), message: res?.message || "" };
+    } catch (e) {
+      const message = e instanceof Error ? e.message : "登录窗口打开失败";
+      emit(COOKIE_LOGIN_STATUS_EVENT, { event: "error", message });
+      return { success: false, message };
+    }
+  }
+  stopQrPoller();
+  const data = await postJson<{ success: boolean; session_id?: string; qrcode?: string; message: string }>(
+    "/api/app/login/qr/start", {});
+  if (!data.success || !data.session_id) {
+    emit(COOKIE_LOGIN_STATUS_EVENT, { event: "error", message: data.message || "获取二维码失败" });
+    return { success: false, message: data.message || "获取二维码失败" };
+  }
+  qrSessionId = data.session_id;
+  emit(COOKIE_LOGIN_STATUS_EVENT, { event: "pending", message: "请用抖音 App 扫码登录",
+    qrcode: data.qrcode || "" });
+  qrPoller = setInterval(async () => {
+    try {
+      const st = await api<{ status: string; message: string; cookie_set?: boolean; nickname?: string; sec_uid?: string }>(
+        `/api/app/login/qr/status?session_id=${encodeURIComponent(qrSessionId)}`);
+      if (st.status === "success") {
+        stopQrPoller();
+        emit(COOKIE_LOGIN_STATUS_EVENT, { event: "success", message: st.message,
+          cookie_set: true, nickname: st.nickname, sec_uid: st.sec_uid });
+      } else if (st.status === "error" || st.status === "cancelled") {
+        stopQrPoller();
+        emit(COOKIE_LOGIN_STATUS_EVENT, { event: st.status, message: st.message });
+      } else {
+        emit(COOKIE_LOGIN_STATUS_EVENT, { event: "pending", message: st.message,
+          qrcode: data.qrcode || "" });
+      }
+    } catch (e) {
+      stopQrPoller();
+      emit(COOKIE_LOGIN_STATUS_EVENT, { event: "error",
+        message: e instanceof Error ? e.message : "扫码登录轮询失败" });
+    }
+  }, 1000);
+  return { success: true, message: "请用抖音 App 扫码登录" };
+}
+
+export async function cancelCookieBrowserLogin(): Promise<{ success: boolean; message: string }> {
+  const pyApi = (window as any).pywebview?.api;
+  if (pyApi?.cancel_douyin_login) {
+    await pyApi.cancel_douyin_login().catch(() => {});
+  }
+  stopQrPoller();
+  if (qrSessionId) {
+    await postJson("/api/app/login/qr/cancel", { session_id: qrSessionId }).catch(() => {});
+    qrSessionId = "";
+  }
+  return { success: true, message: "已取消登录" };
+}
+
+export async function logoutCookie(): Promise<{ success: boolean; message: string }> {
+  return postJson("/api/app/logout", {});
+}
+
+export async function getAccounts(..._args: any[]): Promise<{ success: boolean; accounts: AccountInfo[]; current_sec_uid: string }> {
+  return api("/api/app/accounts");
+}
+
+export async function refreshAccountProfile(secUid: string): Promise<{
+  success: boolean;
+  message?: string;
+  account?: AccountInfo;
+  current_sec_uid?: string;
+}> {
+  return postJson("/api/app/accounts/refresh", { sec_uid: secUid });
+}
+
+export async function switchAccount(secUid: string, _cookie?: string): Promise<{ success: boolean; message: string; nickname?: string; sec_uid?: string }> {
+  cursorCache.liked = "0";
+  cursorCache.collected = "0";
+  cursorCache.mixes = "0";
+  return postJson("/api/app/accounts/switch", { sec_uid: secUid });
+}
+
+export async function deleteAccount(secUid?: string): Promise<{ success: boolean; message: string }> {
+  return postJson("/api/app/accounts/delete", { sec_uid: secUid || "" });
+}
+
+export async function addAccount(cookie?: string): Promise<{ success: boolean; message: string; nickname?: string; sec_uid?: string; avatar_thumb?: string; blocked?: boolean }> {
+  return postJson("/api/app/accounts/add", { cookie: cookie || "" });
+}
+
+export type VerifyBrowserResponse = { success: boolean; message: string; verify_url?: string };
+
+export async function openVerifyBrowser(targetUrl?: string): Promise<VerifyBrowserResponse> {
+  return { success: true, message: "Public shell does not open a real verification browser.", verify_url: targetUrl };
+}
+
+export async function getHistory(_options?: Record<string, unknown>): Promise<HistoryItem[]> {
+  const data = await api<{ items: HistoryItem[] }>("/api/app/history");
+  return data.items || [];
+}
+
+export async function listDownloadFiles(_options?: Record<string, unknown>): Promise<DownloadFilesResult> {
+  const items = await getHistory();
+  return { items, total: items.length, totalSize: items.reduce((sum, item) => sum + item.size, 0), latest: items[0] || null };
+}
+
+export async function listDownloadFilesPage(_options?: Record<string, unknown>): Promise<DownloadFilesResult & { page?: number; page_size?: number }> {
+  return { ...(await listDownloadFiles()), page: 1, page_size: 50 };
+}
+
+export async function clearHistory(): Promise<void> {
+  await postJson("/api/app/history/clear", {});
+}
+
+export async function deleteHistory(id: string): Promise<void> {
+  await postJson("/api/app/history/delete", { id, delete_files: false });
+}
+
+export async function addHistory(entry: Omit<HistoryItem, "id">): Promise<void> {
+  state.history = [{ ...entry, id: `demo_history_${Date.now()}` }, ...state.history];
+}
+
+export async function openFile(path?: string): Promise<void> {
+  await postJson("/api/app/open-path", { path: path || "" });
+}
+
+export async function openDownloadDirectory(path?: string): Promise<void> {
+  await postJson("/api/app/open-path", { path: path || "" });
+}
+
+export async function openFileLocation(path?: string): Promise<void> {
+  await postJson("/api/app/open-path", { path: path || "" });
+}
+
+export async function openExternalUrl(url: string): Promise<void> {
+  if (!url) return; // GitHub 地址留空待填，点击不跳转
+  window.open(url, "_blank", "noopener,noreferrer");
+}
+
+export async function deleteFile(path: string): Promise<void> {
+  const items = await getHistory();
+  const hit = items.find((item) => item.path === path || item.file_path === path);
+  if (hit) await postJson("/api/app/history/delete", { id: hit.id, delete_files: true });
+}
+
+export async function checkFilesExist(paths: string[]): Promise<boolean[]> {
+  return paths.map(() => true);
+}
+
+export async function copyTextToClipboard(text: string): Promise<boolean> {
+  try {
+    await navigator.clipboard?.writeText(text);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export async function loadRecentSearchUsersFromBackend<T>(): Promise<T[]> {
+  return [];
+}
+
+export async function saveRecentSearchUsersToBackend<T>(users: T[]): Promise<T[]> {
+  return users;
+}
+
+export function normalizeBrowserTask(value: unknown) {
+  return value;
+}
+
+export function getDownloadPayload(video: VideoInfo) {
+  return { video };
+}
+
+export type TauriUnlisten = () => void;
+export type EventHandler<T> = (payload: T) => void;
+
+export async function listenEvent<T>(event: string, handler: EventHandler<T>): Promise<TauriUnlisten> {
+  const wrapped = (payload: unknown) => handler(payload as T);
+  const set = listeners.get(event) || new Set<Listener>();
+  set.add(wrapped);
+  listeners.set(event, set);
+  return () => {
+    set.delete(wrapped);
+  };
+}

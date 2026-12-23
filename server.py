@@ -1,0 +1,1764 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+抖音无水印下载工具（本地版）
+- 单条链接解析：取无水印 CDN 流（playwm->play / watermark=1->0），按 bit_rate 阶梯选最高档，不转码
+- 我的账号：点赞 / 收藏 / 推荐流列表（需要粘贴自己的登录 Cookie，仅保存在本机 config.json）
+- 本地管理：下载记录、搜索、删除、去重
+仅供个人保存自己有权保存的内容，请遵守平台规则与版权要求。
+"""
+import hashlib, http.client, json, mimetypes, os, re, ssl, sys, time, threading, urllib.request, urllib.parse, urllib.error
+from concurrent.futures import ThreadPoolExecutor
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+if getattr(sys, "frozen", False):  # PyInstaller 打包的桌面版
+    ROOT = Path(sys.executable).resolve().parent
+    _STATIC_ROOT = Path(getattr(sys, "_MEIPASS", ROOT))
+else:
+    ROOT = Path(__file__).resolve().parent
+    _STATIC_ROOT = ROOT
+DL_DIR = ROOT / "downloads"
+CONFIG_FILE = ROOT / "config.json"
+LIB_FILE = ROOT / "library.json"
+DL_DIR.mkdir(exist_ok=True)
+UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+      "(KHTML, like Gecko) Chrome/139.0.0.0 Safari/537.36")
+lock = threading.Lock()
+tasks = {}  # id -> {status, progress, title, error}
+cancelled_tasks = set()
+paused_tasks = set()
+FAILED_FILE = ROOT / "failed_downloads.json"
+qr_sessions = {}  # session_id -> {token, cookies(dict), status, message, created}
+_resp_cache = {}  # key -> (expire_ts, value) 接口短时缓存，避免重复翻页/切页重拉
+_cache_lock = threading.Lock()
+_img_cache = {}   # url -> (content_type, bytes) 封面/头像内存缓存
+_img_cache_lock = threading.Lock()
+_conn_pool = {}   # host -> [HTTPSConnection] keep-alive 连接池
+_conn_pool_lock = threading.Lock()
+
+def _cache_get(key):
+    with _cache_lock:
+        hit = _resp_cache.get(key)
+        if hit and hit[0] > time.time():
+            return hit[1]
+        _resp_cache.pop(key, None)
+    return None
+
+def _cache_put(key, value, ttl):
+    with _cache_lock:
+        if len(_resp_cache) > 200:
+            _resp_cache.clear()
+        _resp_cache[key] = (time.time() + ttl, value)
+    return value
+
+def _ck(*parts):
+    return hashlib.md5("|".join(str(x) for x in parts).encode()).hexdigest()
+
+# ---------- 配置与资料库 ----------
+def load_json(p, default):
+    try:
+        return json.loads(p.read_text(encoding="utf-8"))
+    except Exception:
+        return default
+
+def save_json(p, data):
+    p.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+
+def get_config():
+    return load_json(CONFIG_FILE, {"cookie": "", "sec_uid": "", "download_dir": str(DL_DIR)})
+
+def get_library():
+    return load_json(LIB_FILE, [])
+
+def add_library(item):
+    with lock:
+        lib = get_library()
+        lib = [x for x in lib if x.get("aweme_id") != item["aweme_id"]]
+        lib.insert(0, item)
+        save_json(LIB_FILE, lib)
+
+# ---------- HTTP 基础 ----------
+def http_get(url, cookie="", referer="https://www.douyin.com/", timeout=25, extra_headers=None):
+    headers = {"User-Agent": UA, "Referer": referer,
+               "Accept": "application/json, text/plain, */*",
+               "Accept-Language": "zh-CN,zh;q=0.9"}
+    if cookie:
+        headers["Cookie"] = cookie
+    if extra_headers:
+        headers.update(extra_headers)
+    req = urllib.request.Request(url, headers=headers)
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return r.status, r.geturl(), r.read()
+
+def parse_cookie(cookie):
+    out = {}
+    for part in (cookie or "").split(";"):
+        if "=" in part:
+            k, v = part.split("=", 1)
+            out[k.strip()] = v.strip()
+    return out
+
+# 被 Argus 门禁的端点：除 a_bogus 外还要 x-secsdk-web-signature（需 Cookie 里有 UIFID）
+GATED_PATHS = {"/aweme/v1/web/aweme/detail/", "/aweme/v1/web/aweme/favorite/",
+               "/aweme/v1/web/aweme/listcollection/", "/aweme/v1/web/aweme/post/",
+               "/aweme/v1/web/mix/listcollection/", "/aweme/v1/web/series/aweme/",
+               "/aweme/v1/web/mix/aweme/", "/aweme/v1/web/collects/list/",
+               "/aweme/v1/web/collects/video/list/"}
+# 写操作/门禁端点走 hj 域名（接口清单）；其余走主站
+HJ_PATHS = {"/aweme/v1/web/mix/listcollection/", "/aweme/v1/web/series/aweme/"}
+
+def _pooled_fetch(url, method, headers, body):
+    """keep-alive 连接池请求，省掉每次 TLS 握手；失败抛异常由调用方兜底。"""
+    u = urllib.parse.urlparse(url)
+    host = u.hostname
+    path = u.path + ("?" + u.query if u.query else "")
+    conn = None
+    with _conn_pool_lock:
+        pool = _conn_pool.setdefault(host, [])
+        if pool:
+            conn = pool.pop()
+    if conn is None:
+        conn = http.client.HTTPSConnection(host, 443, timeout=30,
+                                           context=ssl.create_default_context())
+    try:
+        conn.request(method, path, body=body, headers=headers)
+        r = conn.getresponse()
+        data = r.read()
+        status = r.status
+        if not r.will_close:
+            with _conn_pool_lock:
+                pool = _conn_pool.setdefault(host, [])
+                if len(pool) < 6:
+                    pool.append(conn)
+                    conn = None
+        return status, data
+    finally:
+        if conn is not None:
+            try: conn.close()
+            except Exception: pass
+
+def api_request(path, params, cookie, method="GET", data=None, referer=None, host=None):
+    """抖音 Web 接口，带 a_bogus 签名；门禁端点再补 websign。
+    签名实现来自 jiji262/douyin-downloader（MIT），见 signing/ 目录。"""
+    from signing.abogus import ABogus, BrowserFingerprintGenerator
+    from signing.websign import sign_web_url, uifid_from_cookies, VERIFY_FP_COOKIE_KEY
+    cookies = parse_cookie(cookie)
+    base = {"device_platform": "webapp", "aid": "6383", "channel": "channel_pc_web",
+            "update_version_code": "170400", "pc_client_type": "1",
+            "pc_libra_divert": "Windows", "version_code": "290100",
+            "version_name": "29.1.0", "cookie_enabled": "true",
+            "screen_width": "1536", "screen_height": "864",
+            "browser_language": "zh-CN", "browser_platform": "Win32",
+            "browser_name": "Chrome", "browser_version": "139.0.0.0",
+            "browser_online": "true", "engine_name": "Blink",
+            "engine_version": "139.0.0.0", "os_name": "Windows",
+            "os_version": "10", "cpu_core_num": "16", "device_memory": "8",
+            "platform": "PC", "downlink": "10", "effective_type": "4g",
+            "round_trip_time": "200", "support_h265": "1", "support_dash": "1",
+            "uifid": "", "msToken": cookies.get("msToken", "")}
+    base.update(params)
+    gated = path in GATED_PATHS
+    uifid = uifid_from_cookies(cookies) if gated else ""
+    if uifid:
+        base["uifid"] = uifid
+    query = urllib.parse.urlencode(base)
+    body_str = urllib.parse.urlencode(data or {})
+    fp = BrowserFingerprintGenerator.generate_fingerprint("Chrome")
+    signed_query, _ab, ua, _body = ABogus(fp=fp, user_agent=UA).generate_abogus(query, body_str)
+    url = "https://" + (host or ("www-hj.douyin.com" if path in HJ_PATHS else "www.douyin.com")) + path + "?" + signed_query
+    headers = {"User-Agent": ua, "Referer": referer or "https://www.douyin.com/?recommend=1",
+               "Accept": "*/*", "Accept-Language": "zh-CN,zh;q=0.9,en-US;q=0.8,en;q=0.7"}
+    if cookie:
+        headers["Cookie"] = cookie
+    if uifid:
+        url = sign_web_url(url, uifid=uifid,
+                           verify_fp=cookies.get(VERIFY_FP_COOKIE_KEY, ""))
+        headers["uifid"] = uifid
+    req_data = body_str.encode() if method == "POST" else None
+    if method == "POST":
+        headers["Content-Type"] = "application/x-www-form-urlencoded"
+    try:
+        status, body = _pooled_fetch(url, method, headers, req_data)
+    except Exception:
+        req = urllib.request.Request(url, data=req_data, headers=headers, method=method)
+        try:
+            with urllib.request.urlopen(req, timeout=30) as r:
+                status, body = r.status, r.read()
+        except urllib.error.HTTPError as e:
+            status, body = e.code, e.read()
+    if status >= 400:
+        hint = ""
+        if gated and not uifid:
+            hint = "（Cookie 里缺 UIFID，门禁签名签不了：请在抖音网页版登录后重新复制完整 Cookie）"
+        raise ValueError(f"接口 HTTP {status}{hint}")
+    if not body:
+        raise ValueError("接口返回空响应，多半被风控，稍后再试或换 Cookie")
+    return json.loads(body.decode("utf-8", "ignore"))
+
+def api_get(path, params, cookie, **kw):
+    return api_request(path, params, cookie, **kw)
+
+# ---------- 解析核心 ----------
+def extract_aweme_id(text):
+    m = re.search(r"(?:video|note)/(\d{10,})", text)
+    if m:
+        return m.group(1)
+    m = re.search(r"modal_id=(\d{10,})", text)
+    if m:
+        return m.group(1)
+    return None
+
+MOBILE_UA = ("Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) "
+             "AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1")
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+def resolve_link(text):
+    """从分享文案/短链拿到 aweme_id。短链只看跳转 Location，不打开落地页（避免 403）。"""
+    aid = extract_aweme_id(text)
+    if aid:
+        return aid
+    m = re.search(r"https?://[^\s，。]+", text)
+    if not m:
+        raise ValueError("没找到链接")
+    url = m.group(0).rstrip("/.,，。")
+    opener = urllib.request.build_opener(_NoRedirect)
+    for ua in (MOBILE_UA, UA):
+        cur = url
+        for _ in range(5):
+            req = urllib.request.Request(cur, headers={"User-Agent": ua})
+            try:
+                with opener.open(req, timeout=20) as r:
+                    aid = extract_aweme_id(r.geturl())
+                    if aid:
+                        return aid
+                    break
+            except urllib.error.HTTPError as e:
+                loc = e.headers.get("Location") or ""
+                aid = extract_aweme_id(loc)
+                if aid:
+                    return aid
+                if loc:
+                    cur = urllib.parse.urljoin(cur, loc)
+                    continue
+                break
+    raise ValueError("短链没解析出作品 ID，换成浏览器里打开后的完整链接（douyin.com/video/数字）再试")
+
+_anon_cookie = ""
+
+def anonymous_cookie():
+    """匿名 ttwid：无登录时让详情接口少被风控。"""
+    global _anon_cookie
+    if _anon_cookie:
+        return _anon_cookie
+    try:
+        data = json.dumps({"region": "cn", "aid": 1768, "needFid": False,
+                           "service": "www.ixigua.com",
+                           "migrate_info": {"ticket": "", "source": "node"},
+                           "cbUrlProtocol": "https", "union": True}).encode()
+        req = urllib.request.Request(
+            "https://ttwid.bytedance.com/ttwid/union/register/", data=data,
+            headers={"Content-Type": "application/json", "User-Agent": UA})
+        with urllib.request.urlopen(req, timeout=15) as r:
+            for h in r.headers.get_all("Set-Cookie") or []:
+                m = re.search(r"ttwid=([^;]+)", h)
+                if m:
+                    _anon_cookie = f"ttwid={m.group(1)}"
+                    break
+    except Exception:
+        pass
+    return _anon_cookie
+
+def no_watermark(url):
+    if not url:
+        return url
+    return (url.replace("playwm", "play")
+               .replace("watermark=1", "watermark=0")
+               .replace("/playwm/", "/play/"))
+
+def candidates_from_aweme(aweme):
+    """从作品 JSON 提取全部清晰度候选，最高档在前。"""
+    video = aweme.get("video") or {}
+    out = []
+    for br in video.get("bit_rate") or []:
+        pa = br.get("play_addr") or {}
+        urls = pa.get("url_list") or []
+        if not urls:
+            continue
+        out.append({
+            "url": no_watermark(urls[0]),
+            "watermarked": ("playwm" in urls[0] or "watermark=1" in urls[0]),
+            "is_dash": False,
+            "width": pa.get("width") or br.get("width") or 0,
+            "height": pa.get("height") or br.get("height") or 0,
+            "bit_rate": br.get("bit_rate") or 0,
+            "gear": br.get("gear_name") or "",
+            "quality_type": br.get("quality_type") or 0,
+            "data_size": pa.get("data_size") or 0,
+            "is_h265": bool(br.get("is_h265")),
+        })
+    if not out:
+        for key in ("play_addr", "play_addr_h264", "download_addr", "dash_addr"):
+            pa = video.get(key) or {}
+            urls = pa.get("url_list") or []
+            if urls:
+                out.append({"url": no_watermark(urls[0]),
+                            "watermarked": ("playwm" in urls[0] or "watermark=1" in urls[0]),
+                            "is_dash": key == "dash_addr",
+                            "width": pa.get("width") or video.get("width") or 0,
+                            "height": pa.get("height") or video.get("height") or 0,
+                            "bit_rate": 0, "gear": key, "quality_type": 0,
+                            "data_size": pa.get("data_size") or 0, "is_h265": False})
+                break
+    out.sort(key=lambda c: (min(c["width"], c["height"]) or max(c["width"], c["height"]),
+                            c["bit_rate"], c["data_size"]), reverse=True)
+    return out
+
+def _cand_rank(c):
+    """质量档位数值（推断：原版 quality_type 映射后的 rank，越大越好）。
+    这里用短边分辨率做 rank，quality_type 作次级。"""
+    return (min(c.get("width") or 0, c.get("height") or 0), c.get("quality_type") or 0)
+
+def select_candidate(cands, preference="auto"):
+    """下载选流，对齐原版 downloader/quality.rs 伪代码（多集合过滤+元组最大+偏好分发）。
+    五个 bool 字段确切对应未定名（伪代码补充 §1），此处推断映射：
+    is_h265 / is_h264(=not h265) / watermarked / is_dash。
+    preference 与设置页 download_quality 选项对应（9 项 ≈ 原版 10 分支，auto 与最高同路推断）。"""
+    if not cands:
+        return None
+    # 集合 A：可直接下载的候选（排除 DASH 分片流）
+    A = [c for c in cands if not c.get("is_dash")] or list(cands)
+    def best_of(pool, key):
+        return max(pool, key=key) if pool else None
+    # 预计算最佳：H264 非水印源优先（伪代码步骤 2）
+    pool_h264 = [c for c in A if not c.get("is_h265") and not c.get("watermarked")]
+    best_h264 = best_of(pool_h264, lambda c: (_cand_rank(c), c.get("data_size") or 0))
+    # 集合 B/C（伪代码步骤 3）：非水印源 -> 其中 H265 子集
+    B = [c for c in A if not c.get("watermarked")] or A
+    C = [c for c in B if c.get("is_h265")]
+    # auto/最高：分辨率档位优先，其次码率；同档偏好 H264（兼容性），
+    # 不能因为有 H265 就选低一档的 H265（清晰度下降的根因）
+    best_any = best_of(B, lambda c: (_cand_rank(c), c.get("bit_rate") or 0,
+                                     not c.get("is_h265"), c.get("data_size") or 0))
+    smallest = min((c for c in A if (c.get("data_size") or 0) > 0),
+                   key=lambda c: c["data_size"], default=None) or \
+        min(A, key=lambda c: _cand_rank(c))
+    pref = str(preference or "auto").lower()
+    if pref in ("auto", "highest", ""):
+        return best_any or best_h264 or A[0]
+    if pref == "h264":
+        return best_h264 or best_any or A[0]
+    if pref == "smallest":
+        return smallest
+    target = {"4k": 2160, "2k": 1440, "1080p": 1080, "720p": 720, "480p": 480}.get(pref)
+    if target:
+        under = [c for c in B if min(c.get("width") or 0, c.get("height") or 0) <= target]
+        pool = under or B
+        return best_of(pool, lambda c: (_cand_rank(c), not c.get("is_h265"),
+                                        c.get("data_size") or 0))
+    return best_any or A[0]
+
+
+def summarize(aweme):
+    author = aweme.get("author") or {}
+    video = aweme.get("video") or {}
+    cover = ((video.get("origin_cover") or video.get("cover") or {}).get("url_list") or [None])[0]
+    images = []
+    for img in aweme.get("images") or []:
+        urls = img.get("url_list") or []
+        if urls:
+            images.append(no_watermark(urls[0]))
+    cands = candidates_from_aweme(aweme)
+    stats = aweme.get("statistics") or {}
+    music = aweme.get("music") or {}
+    return {
+        "aweme_id": str(aweme.get("aweme_id") or ""),
+        "title": aweme.get("desc") or "无标题",
+        "desc": aweme.get("desc") or "",
+        "author_raw": author,
+        "statistics": stats,
+        "music": music,
+        "is_liked": bool((aweme.get("status") or {}).get("is_liked")) if isinstance(aweme.get("status"), dict) else False,
+        "author": author.get("nickname") or "",
+        "sec_uid": author.get("sec_uid") or "",
+        "cover": cover,
+        "duration": (video.get("duration") or 0) // 1000,
+        "create_time": aweme.get("create_time") or 0,
+        "candidates": cands,
+        "best": cands[0] if cands else None,
+        "images": images,
+        "is_image_post": bool(images) and not cands,
+    }
+
+def _find_aweme(obj):
+    """在任意嵌套 JSON 里找带 video 的作品对象。"""
+    if isinstance(obj, dict):
+        if obj.get("aweme_id") and isinstance(obj.get("video"), dict):
+            return obj
+        for v in obj.values():
+            r = _find_aweme(v)
+            if r:
+                return r
+    elif isinstance(obj, list):
+        for v in obj:
+            r = _find_aweme(v)
+            if r:
+                return r
+    return None
+
+def fetch_detail_share_page(aweme_id):
+    """分享页兜底：iesdouyin 分享页内嵌 _ROUTER_DATA，无需登录/签名。"""
+    url = f"https://www.iesdouyin.com/share/video/{aweme_id}/"
+    _, _, body = http_get(url, referer="https://www.iesdouyin.com/",
+                          extra_headers={"User-Agent": MOBILE_UA})
+    html = body.decode("utf-8", "ignore")
+    for pat in (r"window\._ROUTER_DATA\s*=\s*(\{.*?\})\s*</script>",
+                r'id="RENDER_DATA"[^>]*>(.*?)</script>'):
+        m = re.search(pat, html, re.S)
+        if not m:
+            continue
+        raw = urllib.parse.unquote(m.group(1))
+        try:
+            data = json.loads(raw)
+        except Exception:
+            continue
+        aweme = _find_aweme(data)
+        if aweme:
+            return summarize(aweme)
+    raise ValueError("分享页里没找到作品数据")
+
+def fetch_detail(aweme_id, cookie):
+    errors = []
+    try:
+        data = api_get("/aweme/v1/web/aweme/detail/", {"aweme_id": aweme_id},
+                       cookie or anonymous_cookie())
+        detail = data.get("aweme_detail")
+        if detail:
+            return summarize(detail)
+        errors.append(f"详情接口 status_code={data.get('status_code')}")
+    except Exception as e:
+        errors.append(f"详情接口 {e}")
+    try:
+        return fetch_detail_share_page(aweme_id)
+    except Exception as e:
+        errors.append(f"分享页 {e}")
+    raise ValueError("解析失败（" + "；".join(errors) + "）。"
+                     "多半是被风控：到设置里粘贴登录 Cookie 再试，或换完整链接")
+
+_feed_counter = [1]
+_feed_counter_lock = threading.Lock()
+
+def _feed_once(cookie, count):
+    # refresh_index 必须递增，否则每批都回同样的几条（推荐慢/重复的根因之一）
+    with _feed_counter_lock:
+        _feed_counter[0] += 1
+        idx = _feed_counter[0]
+    data = api_get("/aweme/v1/web/tab/feed/",
+                   {"count": count, "refresh_index": str(idx), "aweme_ids": "",
+                    "insert_ids": "", "pull_type": "0"}, cookie or anonymous_cookie())
+    return [a for a in data.get("aweme_list") or [] if a.get("aweme_id")]
+
+def fetch_list(kind, cookie, sec_uid, cursor="0", count=20):
+    """kind: liked 点赞 / collected 收藏 / feed 推荐"""
+    count = max(1, min(int(count or 20), 50))
+    if kind == "feed":
+        # tab/feed 单次只回几条：并发拉 3 批去重补齐一页，避免前端串行 loadMore 等半天
+        want = count
+        batches = 3 if want > 6 else 1
+        raw, seen = [], set()
+        with ThreadPoolExecutor(max_workers=batches) as ex:
+            for items in ex.map(lambda _: _feed_once(cookie, want), range(batches)):
+                for a in items:
+                    if a["aweme_id"] not in seen:
+                        seen.add(a["aweme_id"]); raw.append(a)
+        return {"items": [summarize(a) for a in raw[:want]],
+                "cursor": "0", "has_more": True}
+    if not sec_uid:
+        raise ValueError("先在设置里填你的 sec_uid（主页链接 user/ 后面那串），或点「自动获取」")
+    cache_key = _ck(kind, sec_uid, cursor, count)
+    hit = _cache_get(cache_key)
+    if hit is not None:
+        return hit
+    if kind == "liked":
+        data = api_get("/aweme/v1/web/aweme/favorite/",
+                       {"sec_user_id": sec_uid, "max_cursor": cursor, "min_cursor": "0",
+                        "count": count, "whale_cut_token": "", "cut_version": "1",
+                        "publish_video_strategy_type": "2"}, cookie)
+    elif kind == "collected":
+        # 收藏接口是 POST，cursor/count 在表单体里
+        data = api_request("/aweme/v1/web/aweme/listcollection/",
+                           {"publish_video_strategy_type": "2",
+                            "version_code": "170400", "version_name": "17.4.0"},
+                           cookie, method="POST",
+                           data={"count": count, "cursor": cursor},
+                           referer="https://www.douyin.com/user/self?showTab=favorite_collection")
+    else:
+        raise ValueError("未知列表类型")
+    _check_status(data, "点赞列表" if kind == "liked" else "收藏列表")
+    items = data.get("aweme_list") or []
+    result = {"items": [summarize(a) for a in items if a.get("aweme_id")],
+              "cursor": str(data.get("max_cursor") or data.get("cursor") or "0"),
+              "has_more": bool(data.get("has_more"))}
+    return _cache_put(cache_key, result, 60)
+
+def fetch_self(cookie):
+    data = api_get("/aweme/v1/web/user/profile/self/", {}, cookie)
+    user = data.get("user") or {}
+    if not user.get("sec_uid"):
+        raise ValueError("没拿到账号信息，Cookie 可能已失效，请重新登录抖音网页版后复制")
+    return {"nickname": user.get("nickname"), "sec_uid": user.get("sec_uid"),
+            "unique_id": user.get("unique_id"),
+            "avatar_thumb": _first_url(user.get("avatar_thumb")) if "_first_url" in globals() else ""}
+
+# ---------- 多账号（原版 accounts/current_sec_uid 配置层） ----------
+def _accounts(cfg):
+    """返回账号列表；旧版单 Cookie 配置自动迁移为一个账号。"""
+    accs = cfg.get("accounts") or []
+    if not accs and cfg.get("cookie"):
+        accs = [{"sec_uid": cfg.get("sec_uid", ""), "nickname": cfg.get("nickname", ""),
+                 "avatar_thumb": cfg.get("avatar", ""), "unique_id": cfg.get("unique_id", ""),
+                 "cookie": cfg["cookie"], "is_valid": True}]
+        cfg["accounts"] = accs
+        if not cfg.get("current_sec_uid"):
+            cfg["current_sec_uid"] = cfg.get("sec_uid", "")
+    return accs
+
+def current_account(cfg):
+    accs = _accounts(cfg)
+    cur = cfg.get("current_sec_uid") or cfg.get("sec_uid") or ""
+    for a in accs:
+        if a.get("sec_uid") and a["sec_uid"] == cur:
+            return a
+    return accs[0] if accs else None
+
+def current_cookie(cfg=None):
+    cfg = cfg if cfg is not None else get_config()
+    acc = current_account(cfg)
+    if acc and acc.get("cookie"):
+        return acc["cookie"]
+    return cfg.get("cookie", "")
+
+def current_sec_uid(cfg=None):
+    cfg = cfg if cfg is not None else get_config()
+    acc = current_account(cfg)
+    return (acc or {}).get("sec_uid") or cfg.get("sec_uid", "")
+
+def _sync_legacy(cfg):
+    acc = current_account(cfg)
+    if acc:
+        cfg["cookie"] = acc.get("cookie", "")
+        cfg["sec_uid"] = acc.get("sec_uid", "")
+        cfg["nickname"] = acc.get("nickname", "")
+        cfg["current_sec_uid"] = acc.get("sec_uid", "")
+    return cfg
+
+def upsert_account(cfg, cookie, me):
+    accs = _accounts(cfg)
+    sec = me.get("sec_uid", "")
+    for a in accs:
+        if a.get("sec_uid") == sec:
+            a.update({"cookie": cookie, "nickname": me.get("nickname") or a.get("nickname", ""),
+                      "avatar_thumb": me.get("avatar_thumb") or a.get("avatar_thumb", ""),
+                      "unique_id": me.get("unique_id") or a.get("unique_id", ""),
+                      "is_valid": True})
+            break
+    else:
+        accs.append({"sec_uid": sec, "nickname": me.get("nickname") or "",
+                     "avatar_thumb": me.get("avatar_thumb") or "",
+                     "unique_id": me.get("unique_id") or "",
+                     "cookie": cookie, "is_valid": True})
+    cfg["accounts"] = accs
+    cfg["current_sec_uid"] = sec
+    return _sync_legacy(cfg)
+
+def public_accounts(cfg):
+    return [{"sec_uid": a.get("sec_uid", ""), "nickname": a.get("nickname", ""),
+             "avatar_thumb": a.get("avatar_thumb", ""), "unique_id": a.get("unique_id", ""),
+             "is_valid": bool(a.get("is_valid", True)),
+             "cookie": a.get("cookie", "")} for a in _accounts(cfg)]
+
+
+# ---------- P0 内容接口（搜索/主页/评论/合集） ----------
+def user_info(raw):
+    raw = raw or {}
+    a = author_info(raw)
+    return {**a, "avatar_larger": _first_url(raw.get("avatar_larger")) or a["avatar_medium"],
+            "total_favorited": raw.get("total_favorited") or 0,
+            "short_id": str(raw.get("short_id") or "")}
+
+def _check_status(data, what):
+    if isinstance(data, dict) and data.get("status_code") not in (0, None):
+        raise ValueError(f"{what}失败 status_code={data.get('status_code')}"
+                         f" {data.get('status_msg') or ''}（可能被风控或 Cookie 失效）")
+    return data
+
+def _extract_search_users(data):
+    """兼容 general/search/single 的多种结构：
+    data:[{user_list:[{user_info}]}] / data:{user_list} / user_list / search_user_list"""
+    users, seen = [], set()
+    def walk(obj):
+        if isinstance(obj, dict):
+            for key in ("user_list", "search_user_list", "users"):
+                v = obj.get(key)
+                if isinstance(v, list):
+                    for entry in v:
+                        if not isinstance(entry, dict):
+                            continue
+                        info = entry.get("user_info") or entry.get("user") or entry
+                        if isinstance(info, dict) and info.get("sec_uid") \
+                                and info["sec_uid"] not in seen:
+                            seen.add(info["sec_uid"])
+                            users.append(user_info(info))
+            for v in obj.values():
+                walk(v)
+        elif isinstance(obj, list):
+            for v in obj:
+                walk(v)
+    walk(data)
+    return users
+
+def fetch_search_user(keyword, cookie):
+    keyword = (keyword or "").strip()
+    if not keyword:
+        raise ValueError("请输入搜索关键词")
+    cache_key = _ck("search", keyword, bool(cookie and "sessionid" in cookie))
+    hit = _cache_get(cache_key)
+    if hit is not None:
+        return hit
+    referer = ("https://www.douyin.com/search/" +
+               urllib.parse.quote(keyword) + "?type=user")
+    errors = []
+    # 主接口 general/search/single（网页版用户搜索现行接口；旧 discover/search 已空响应）
+    try:
+        data = api_get("/aweme/v1/web/general/search/single/",
+                       {"keyword": keyword, "search_channel": "aweme_user_web",
+                        "search_source": "tab_search", "query_correct_type": "1",
+                        "is_filter_search": "0", "offset": "0", "count": "20",
+                        "need_filter_settings": "1", "list_type": "multi",
+                        "search_id": "", "version_code": "170400",
+                        "version_name": "17.4.0"}, cookie, referer=referer)
+        if data.get("status_code") not in (0, None):
+            msg = data.get("status_msg") or ""
+            raise ValueError(f"搜索接口 status_code={data.get('status_code')} {msg}".strip())
+        users = _extract_search_users(data)
+        if users:
+            # 抖音号/昵称精确命中排最前
+            users.sort(key=lambda u: 0 if keyword in (u.get("unique_id"), u.get("short_id"),
+                                                      u.get("nickname")) else 1)
+            return _cache_put(cache_key, users, 120)
+        errors.append("主搜索接口未返回用户")
+    except Exception as e:
+        errors.append(str(e))
+    # 兜底 discover/search
+    try:
+        data = api_get("/aweme/v1/web/discover/search/",
+                       {"keyword": keyword, "search_channel": "aweme_user_web",
+                        "search_source": "normal_search", "query_correct_type": "1",
+                        "is_filter_search": "0", "offset": "0", "count": "20",
+                        "need_filter_settings": "1", "list_type": "multi"},
+                       cookie, referer=referer)
+        users = _extract_search_users(data)
+        if users:
+            return _cache_put(cache_key, users, 120)
+        if data.get("status_code") not in (0, None):
+            errors.append(f"兜底接口 status_code={data.get('status_code')} "
+                          f"{data.get('status_msg') or ''}".strip())
+    except Exception as e:
+        errors.append(str(e))
+    # 明确区分「没搜到」与「接口被拒」，不再把风控/未登录说成未找到用户
+    joined = "；".join(errors)
+    if "请先登录" in joined or "status_code=2483" in joined:
+        raise ValueError("搜索需要登录：请先在设置里扫码登录抖音账号再搜索")
+    raise ValueError(f"搜索失败（{joined}）。多半是被风控，稍后再试")
+
+def fetch_liked_authors(cookie, sec_uid, max_pages=10):
+    """点赞作者：聚合点赞视频去重作者（原版无独立接口证据，走聚合），
+    带点赞作品数，按点赞数排序。结果缓存 5 分钟。"""
+    if not cookie or "sessionid" not in cookie:
+        raise ValueError("点赞作者需要登录 Cookie，请先在设置里扫码登录")
+    if not sec_uid:
+        raise ValueError("先在设置里填你的 sec_uid，或点「自动获取」")
+    cache_key = _ck("liked-authors", sec_uid)
+    hit = _cache_get(cache_key)
+    if hit is not None:
+        return hit
+    authors, cursor = {}, "0"
+    for _ in range(max_pages):
+        page = fetch_list("liked", cookie, sec_uid, cursor, 20)
+        for item in page["items"]:
+            raw = item.get("author_raw") or {}
+            sec = raw.get("sec_uid") or item.get("sec_uid") or ""
+            if not sec:
+                continue
+            if sec not in authors:
+                info = user_info(raw)
+                info["liked_video_count"] = 0
+                authors[sec] = info
+            authors[sec]["liked_video_count"] += 1
+        if not page["has_more"] or page["cursor"] in ("0", cursor):
+            break
+        cursor = page["cursor"]
+    result = sorted(authors.values(),
+                    key=lambda a: a["liked_video_count"], reverse=True)
+    return _cache_put(cache_key, result, 300)
+
+def fetch_user_detail(sec_uid, cookie):
+    if not sec_uid:
+        raise ValueError("缺少 sec_uid")
+    cache_key = _ck("user-detail", sec_uid)
+    hit = _cache_get(cache_key)
+    if hit is not None:
+        return hit
+    data = api_get("/aweme/v1/web/user/profile/other/",
+                   {"sec_user_id": sec_uid, "publish_video_strategy_type": "2"}, cookie)
+    _check_status(data, "用户主页")
+    user = data.get("user") or {}
+    if not user.get("sec_uid"):
+        raise ValueError("没拿到用户资料，可能被风控或用户不存在")
+    return _cache_put(cache_key, user_info(user), 300)
+
+def fetch_user_videos(sec_uid, cookie, cursor="0", count=20):
+    if not sec_uid:
+        raise ValueError("缺少 sec_uid")
+    cache_key = _ck("user-videos", sec_uid, cursor, count)
+    hit = _cache_get(cache_key)
+    if hit is not None:
+        return hit
+    data = api_get("/aweme/v1/web/aweme/post/",
+                   {"sec_user_id": sec_uid, "max_cursor": cursor, "count": count,
+                    "locate_query": "false", "show_live_replay_strategy": "1",
+                    "need_time_list": "1", "time_list_query": "0",
+                    "whale_cut_token": "", "cut_version": "1",
+                    "publish_video_strategy_type": "2"}, cookie)
+    _check_status(data, "作者作品")
+    items = [summarize(a) for a in data.get("aweme_list") or [] if a.get("aweme_id")]
+    return _cache_put(cache_key, {"items": items,
+                                  "cursor": str(data.get("max_cursor") or "0"),
+                                  "has_more": bool(data.get("has_more"))}, 60)
+
+def comment_info(raw):
+    raw = raw or {}
+    user = raw.get("user") or {}
+    sticker = _first_url((raw.get("sticker") or {}).get("static_url")) or \
+        _first_url((raw.get("sticker") or {}).get("animate_url"))
+    return {"cid": str(raw.get("cid") or ""), "text": raw.get("text") or "",
+            "create_time": raw.get("create_time") or 0,
+            "user": {"uid": str(user.get("uid") or ""), "nickname": user.get("nickname") or "",
+                     "avatar_thumb": _first_url(user.get("avatar_thumb")),
+                     "sec_uid": user.get("sec_uid") or ""},
+            "digg_count": raw.get("digg_count") or 0,
+            "user_digged": raw.get("user_digged") or 0,
+            "reply_comment_total": raw.get("reply_comment_total") or 0,
+            "sub_comments": [comment_info(c) for c in raw.get("reply_comment") or []] or None,
+            "reply_id": str(raw.get("reply_id") or ""),
+            "reply_to_reply_id": str(raw.get("reply_to_reply_id") or ""),
+            "reply_to_user_id": str((raw.get("reply_to_user") or {}).get("uid") or ""),
+            "reply_to_user_name": (raw.get("reply_to_user") or {}).get("nickname") or "",
+            "status": raw.get("status") or 1, "ip_label": raw.get("ip_label") or "",
+            "sticker_url": sticker or ""}
+
+def fetch_comments(aweme_id, cookie, cursor="0", count=20, insert_ids=""):
+    if not aweme_id:
+        raise ValueError("缺少作品 ID")
+    params = {"aweme_id": aweme_id, "cursor": cursor, "count": count,
+              "item_type": "0", "insert_ids": insert_ids or "",
+              "whale_cut_token": "", "cut_version": "1", "rcFT": ""}
+    data = api_get("/aweme/v1/web/comment/list/", params, cookie)
+    _check_status(data, "评论列表")
+    comments = [comment_info(c) for c in data.get("comments") or []]
+    return {"comments": comments, "cursor": str(data.get("cursor") or "0"),
+            "has_more": bool(data.get("has_more")), "total": data.get("total") or len(comments)}
+
+def fetch_comment_replies(aweme_id, cid, cookie, cursor="0", count=20):
+    if not aweme_id or not cid:
+        raise ValueError("缺少作品 ID 或评论 ID")
+    data = api_get("/aweme/v1/web/comment/list/reply/",
+                   {"item_id": aweme_id, "comment_id": cid, "cursor": cursor,
+                    "count": count, "item_type": "0"}, cookie)
+    _check_status(data, "评论回复")
+    comments = [comment_info(c) for c in data.get("comments") or []]
+    return {"comments": comments, "cursor": str(data.get("cursor") or "0"),
+            "has_more": bool(data.get("has_more")), "total": data.get("total") or len(comments)}
+
+def mix_info(raw):
+    raw = raw or {}
+    author = raw.get("author") or {}
+    statis = raw.get("statis") or raw.get("statistics") or {}
+    cover = _first_url(raw.get("cover_url")) or _first_url(raw.get("cover")) or \
+        raw.get("cover_url") if isinstance(raw.get("cover_url"), str) else ""
+    return {"mix_id": str(raw.get("mix_id") or raw.get("series_id") or ""),
+            "mix_name": raw.get("mix_name") or raw.get("series_name") or raw.get("name") or "",
+            "desc": raw.get("desc") or "", "cover_url": cover or "",
+            "author": {"nickname": author.get("nickname") or "",
+                       "sec_uid": author.get("sec_uid") or "",
+                       "avatar_thumb": _first_url(author.get("avatar_thumb"))},
+            "statis": {"collect_vv": statis.get("collect_vv") or 0,
+                       "play_vv": statis.get("play_vv") or 0,
+                       "updated_to_episode": statis.get("updated_to_episode") or
+                       raw.get("updated_to_episode") or 0},
+            "create_time": raw.get("create_time") or 0,
+            "update_time": raw.get("update_time") or 0,
+            "mix_type": raw.get("mix_type") or 0}
+
+def fetch_collected_mixes(cookie, cursor="0", count=20):
+    data = api_get("/aweme/v1/web/mix/listcollection/",
+                   {"cursor": cursor, "count": count}, cookie,
+                   referer="https://www.douyin.com/user/self?showTab=favorite_collection")
+    _check_status(data, "收藏合集")
+    mixes = [mix_info(m) for m in data.get("mix_infos") or data.get("series_infos") or []]
+    mixes = [m for m in mixes if m["mix_id"]]
+    return {"items": mixes, "cursor": str(data.get("cursor") or "0"),
+            "has_more": bool(data.get("has_more"))}
+
+def fetch_mix_videos(mix_id, cookie, cursor="0", count=20):
+    if not mix_id:
+        raise ValueError("缺少合集 ID")
+    errors = []
+    for path, params in (
+            ("/aweme/v1/web/series/aweme/", {"series_id": mix_id, "cursor": cursor,
+                                             "count": count, "pull_type": "0"}),
+            ("/aweme/v1/web/mix/aweme/", {"mix_id": mix_id, "cursor": cursor,
+                                          "count": count})):
+        try:
+            data = api_get(path, params, cookie)
+            _check_status(data, "合集视频")
+            items = [summarize(a) for a in data.get("aweme_list") or [] if a.get("aweme_id")]
+            if items or not data.get("has_more"):
+                return {"items": items, "cursor": str(data.get("cursor") or "0"),
+                        "has_more": bool(data.get("has_more"))}
+        except Exception as e:
+            errors.append(str(e))
+    raise ValueError("合集视频获取失败：" + "；".join(errors))
+
+
+# ---------- 下载 ----------
+def safe_name(s, limit=60):
+    s = re.sub(r'[\\/:*?"<>|\r\n]+', "_", s or "").strip()
+    return s[:limit] or "video"
+
+def download_item(item, cookie):
+    """item: summarize() 结果。流式下载最高档，不转码。"""
+    aweme_id = item["aweme_id"]
+    tasks[aweme_id] = {"status": "downloading", "progress": 0, "title": item["title"],
+                       "error": "", "item": item}
+    try:
+        cfg = get_config()
+        out_dir = Path(cfg.get("download_dir") or DL_DIR)
+        out_dir.mkdir(parents=True, exist_ok=True)
+        author_dir = out_dir / safe_name(item.get("author") or "未知作者", 30)
+        author_dir.mkdir(exist_ok=True)
+        files = []
+        if item.get("is_image_post"):
+            for i, url in enumerate(item["images"], 1):
+                fp = author_dir / f"{safe_name(item['title'])}_{aweme_id}_{i}.jpg"
+                _stream(url, fp, cookie, aweme_id)
+                files.append(str(fp))
+        else:
+            # 按原版 quality 逻辑选流（download_quality 偏好）
+            best = select_candidate(item.get("candidates") or [],
+                                    get_config().get("download_quality", "auto")) or item.get("best")
+            if not best:
+                raise ValueError("没有可下载的视频流")
+            item["best"] = best
+            fp = author_dir / f"{safe_name(item['title'])}_{aweme_id}.mp4"
+            if fp.exists() and fp.stat().st_size > 0:
+                tasks[aweme_id].update(status="done", progress=100)
+                files.append(str(fp))
+            else:
+                _stream(best["url"], fp, cookie, aweme_id)
+                files.append(str(fp))
+        rec = {k: item.get(k) for k in ("aweme_id", "title", "author", "cover", "duration")}
+        rec.update({"files": files, "downloaded_at": int(time.time()),
+                    "quality": (f"{item['best']['width']}x{item['best']['height']}"
+                                if item.get("best") else "图集"),
+                    "size": sum(os.path.getsize(f) for f in files if os.path.exists(f))})
+        add_library(rec)
+        tasks[aweme_id].update(status="done", progress=100)
+        remove_failed(aweme_id)
+        return rec
+    except Exception as e:
+        if aweme_id in cancelled_tasks:
+            tasks[aweme_id].update(status="cancelled", error="已取消")
+        else:
+            tasks[aweme_id].update(status="error", error=str(e))
+            record_failed(item, str(e))
+        raise
+
+def _stream(url, fp, cookie, task_id):
+    headers = {"User-Agent": UA, "Referer": "https://www.douyin.com/"}
+    if cookie:
+        headers["Cookie"] = cookie
+    tmp = fp.with_suffix(fp.suffix + ".part")
+    offset = tmp.stat().st_size if tmp.exists() else 0
+    if offset:
+        headers["Range"] = f"bytes={offset}-"
+    req = urllib.request.Request(url, headers=headers)
+    with urllib.request.urlopen(req, timeout=60) as r:
+        append = offset > 0 and r.status == 206
+        if offset and not append:
+            offset = 0  # 服务端不支持续传，从头下
+        total = offset + int(r.headers.get("Content-Length") or 0)
+        done = offset
+        with open(tmp, "ab" if append else "wb") as f:
+            while True:
+                if task_id in cancelled_tasks:
+                    raise ValueError("已取消")
+                while task_id in paused_tasks:
+                    if task_id in cancelled_tasks:
+                        raise ValueError("已取消")
+                    if task_id in tasks:
+                        tasks[task_id]["status"] = "paused"
+                    time.sleep(0.3)
+                if task_id in tasks and tasks[task_id].get("status") == "paused":
+                    tasks[task_id]["status"] = "downloading"
+                chunk = r.read(1024 * 256)
+                if not chunk:
+                    break
+                f.write(chunk)
+                done += len(chunk)
+                if total:
+                    tasks[task_id]["progress"] = round(done * 100 / total)
+    tmp.replace(fp)
+
+# ---------- 失败下载（原版 failed_downloads 三件套） ----------
+def get_failed():
+    return load_json(FAILED_FILE, [])
+
+def record_failed(item, error):
+    with lock:
+        failed = [x for x in get_failed() if x.get("aweme_id") != item["aweme_id"]]
+        failed.insert(0, {"aweme_id": item["aweme_id"], "title": item.get("title", ""),
+                          "author": item.get("author", ""), "cover": item.get("cover"),
+                          "error": error, "failed_at": int(time.time()), "item": item})
+        save_json(FAILED_FILE, failed[:100])
+
+def remove_failed(aweme_id):
+    with lock:
+        save_json(FAILED_FILE, [x for x in get_failed() if x.get("aweme_id") != aweme_id])
+
+
+# ---------- better-douyin 界面契约（contracts.ts 形状） ----------
+APP_VERSION = "maintained-1.0"
+
+def _first_url(obj):
+    if isinstance(obj, dict):
+        urls = obj.get("url_list") or []
+        return urls[0] if urls else ""
+    return ""
+
+def author_info(raw):
+    raw = raw or {}
+    avatar = _first_url(raw.get("avatar_thumb")) or _first_url(raw.get("avatar_medium"))
+    return {
+        "uid": str(raw.get("uid") or ""), "sec_uid": raw.get("sec_uid") or "",
+        "nickname": raw.get("nickname") or "", "avatar_thumb": avatar,
+        "avatar_medium": _first_url(raw.get("avatar_medium")) or avatar,
+        "signature": raw.get("signature") or "",
+        "follower_count": raw.get("follower_count") or 0,
+        "following_count": raw.get("following_count") or 0,
+        "aweme_count": raw.get("aweme_count") or 0,
+        "favoriting_count": raw.get("favoriting_count") or 0,
+        "is_follow": bool(raw.get("follow_status")), "follow_status": raw.get("follow_status") or 0,
+        "verify_status": raw.get("verify_status") or 0,
+        "unique_id": raw.get("unique_id") or "",
+    }
+
+def video_info(item):
+    """summarize() -> contracts.ts VideoInfo。play_addr 为无水印最高档。"""
+    best = item.get("best") or {}
+    cands = item.get("candidates") or []
+    stats = item.get("statistics") or {}
+    music = item.get("music") or {}
+    cover = item.get("cover") or ""
+    images = item.get("images") or []
+    return {
+        "aweme_id": item["aweme_id"], "desc": item.get("desc") or item.get("title") or "",
+        "create_time": item.get("create_time") or 0,
+        "author": author_info(item.get("author_raw") or
+                              {"nickname": item.get("author"), "sec_uid": item.get("sec_uid")}),
+        "video": {
+            "preview_addr": best.get("url"), "play_addr": best.get("url") or "",
+            "play_addr_candidates": [c["url"] for c in cands],
+            "dash_addr": None, "audio_addr": None,
+            "play_addr_h264": best.get("url"), "play_addr_lowbr": cands[-1]["url"] if cands else None,
+            "download_addr": best.get("url"),
+            "cover": cover, "dynamic_cover": cover, "origin_cover": cover,
+            "width": best.get("width") or 0, "height": best.get("height") or 0,
+            "duration": item.get("duration") or 0, "duration_unit": "seconds",
+            "ratio": f"{min(best.get('width') or 0, best.get('height') or 0)}p" if best else "",
+            "gear_name": best.get("gear") or "",
+            "selected_bit_rate": best.get("bit_rate") or 0,
+            "quality_label": (f"{best.get('width')}x{best.get('height')} "
+                              f"{best.get('gear') or ''}").strip() if best else "",
+            "bit_rate": [{
+                "gear_name": c.get("gear") or "", "bit_rate": c.get("bit_rate") or 0,
+                "quality_type": c.get("quality_type") or 0, "is_h265": bool(c.get("is_h265")),
+                "data_size": c.get("data_size") or 0, "width": c.get("width") or 0,
+                "height": c.get("height") or 0, "play_addr": c["url"],
+                "play_addr_h264": c["url"], "play_addr_candidates": [c["url"]],
+                "play_addr_h264_candidates": [c["url"]],
+            } for c in cands],
+        },
+        "statistics": {
+            "play_count": stats.get("play_count") or 0, "digg_count": stats.get("digg_count") or 0,
+            "comment_count": stats.get("comment_count") or 0, "share_count": stats.get("share_count") or 0,
+            "collect_count": stats.get("collect_count") or 0, "forward_count": stats.get("forward_count") or 0,
+        },
+        "media_urls": [{"type": "image", "url": u} for u in images] or
+                      ([{"type": "video", "url": best["url"]}] if best else []),
+        "image_urls": images or None, "images": images or None,
+        "live_photo_urls": None, "live_photos": None, "has_live_photo": False,
+        "is_liked": bool(item.get("is_liked")), "is_collected": False,
+        "is_image": bool(item.get("is_image_post")),
+        "media_type": "image" if item.get("is_image_post") else "video",
+        "raw_media_type": "image" if item.get("is_image_post") else "video",
+        "status": None, "bgm_url": _first_url(music.get("play_url")) or None,
+        "cover_url": cover,
+        "music": ({"title": music.get("title") or "", "author": music.get("author") or "",
+                   "play_url": _first_url(music.get("play_url")),
+                   "cover": _first_url(music.get("cover")), "duration": music.get("duration") or 0}
+                  if music else None),
+    }
+
+def item_from_video_info(v):
+    """前端传回的 VideoInfo -> download_item 用的 item。"""
+    if "best" in v or "candidates" in v:
+        return v
+    video = v.get("video") or {}
+    author = v.get("author") or {}
+    cands = []
+    for br in video.get("bit_rate") or []:
+        if br.get("play_addr"):
+            cands.append({"url": no_watermark(br["play_addr"]), "width": br.get("width") or 0,
+                          "height": br.get("height") or 0, "bit_rate": br.get("bit_rate") or 0,
+                          "gear": br.get("gear_name") or "", "quality_type": br.get("quality_type") or 0,
+                          "data_size": br.get("data_size") or 0, "is_h265": bool(br.get("is_h265"))})
+    if not cands and video.get("play_addr"):
+        cands.append({"url": no_watermark(video["play_addr"]), "width": video.get("width") or 0,
+                      "height": video.get("height") or 0, "bit_rate": 0, "gear": "",
+                      "quality_type": 0, "data_size": 0, "is_h265": False})
+    cands.sort(key=lambda c: (min(c["width"], c["height"]), c["bit_rate"]), reverse=True)
+    images = v.get("images") or v.get("image_urls") or []
+    return {"aweme_id": str(v.get("aweme_id") or ""), "title": v.get("desc") or "无标题",
+            "author": author.get("nickname") or "", "sec_uid": author.get("sec_uid") or "",
+            "cover": v.get("cover_url") or video.get("cover"),
+            "duration": video.get("duration") or 0, "candidates": cands,
+            "best": cands[0] if cands else None, "images": images,
+            "is_image_post": bool(v.get("is_image")) and not cands}
+
+def app_config():
+    cfg = get_config()
+    dl = cfg.get("download_dir") or str(DL_DIR)
+    return {
+        "download_path": dl, "download_dir": dl,
+        "filename_template": cfg.get("filename_template", "{author}_{title}"),
+        "max_concurrent": cfg.get("max_concurrent", 3),
+        "download_quality": cfg.get("download_quality", "auto"),
+        "download_live_photo_video": True, "download_live_photo_image": True,
+        "auto_create_folder": True, "folder_name_template": "{author}",
+        "save_metadata": True, "proxy": cfg.get("proxy"), "ssl_verify": True,
+        "cookie": current_cookie(cfg), "cookie_set": bool(current_cookie(cfg)),
+        "accounts": public_accounts(cfg),
+        "current_sec_uid": current_sec_uid(cfg),
+        "theme": cfg.get("theme", "dark"), "language": "zh-CN",
+        # AI/监控/MCP 已禁用，给空配置让设置页不报错
+        "ai_interaction": {"enabled": False, "provider": "disabled", "api_base": "",
+                           "api_key_set": False, "model": "", "system_prompt": "",
+                           "user_prompt": "", "auto_send_comments": False,
+                           "auto_send_private_messages": False,
+                           "auto_follow_back_on_new_follower": False, "auto_like": False,
+                           "auto_collect": False, "auto_send_delay_ms": 0,
+                           "auto_send_max_chars": 180, "auto_require_context": True,
+                           "auto_monitor_notices": False, "auto_monitor_friends": False,
+                           "auto_monitor_comments": False, "auto_monitor_feed": False,
+                           "auto_match_keywords": "", "auto_exclude_keywords": "",
+                           "auto_private_match_keywords": "", "auto_private_exclude_keywords": "",
+                           "auto_comment_match_keywords": "", "auto_comment_exclude_keywords": "",
+                           "auto_like_match_keywords": "", "auto_like_exclude_keywords": "",
+                           "auto_collect_match_keywords": "", "auto_collect_exclude_keywords": "",
+                           "auto_min_digg_count": 0, "auto_min_comment_count": 0,
+                           "auto_min_play_count": 0, "auto_scan_interval_seconds": 30,
+                           "auto_max_actions_per_run": 5, "auto_return_shared_media": False,
+                           "auto_return_shared_allow_images": True,
+                           "auto_return_shared_allow_videos": True,
+                           "auto_return_shared_max_size_mb": 20,
+                           "auto_return_shared_max_media_count": 9},
+        "creator_monitor": {"enabled": False, "interval_minutes": 60, "fetch_count": 20,
+                            "max_new_downloads_per_check": 5, "targets": []},
+        "mcp": {"enabled": False, "preferred_port": 39144, "allow_write_actions": False,
+                "require_confirmation": True, "token_set": False, "log_retention": 300},
+    }
+
+def save_app_config(body):
+    cfg = get_config()
+    if "cookie" in body and body["cookie"] is not None:
+        new_cookie = str(body["cookie"]).strip()
+        cfg["cookie"] = new_cookie
+        acc = current_account(cfg)
+        if acc:
+            acc["cookie"] = new_cookie
+            acc["is_valid"] = bool(new_cookie)
+    dl = body.get("download_path") or body.get("download_dir")
+    if dl:
+        cfg["download_dir"] = str(dl).strip()
+    for k in ("filename_template", "max_concurrent", "download_quality", "proxy", "theme"):
+        if k in body:
+            cfg[k] = body[k]
+    if body.get("current_sec_uid"):
+        cfg["current_sec_uid"] = body["current_sec_uid"]
+        _sync_legacy(cfg)
+    save_json(CONFIG_FILE, cfg)
+    return cfg
+
+def task_list():
+    out = []
+    for aid, t in tasks.items():
+        status = {"downloading": "downloading", "done": "completed", "paused": "paused",
+                  "error": "failed", "cancelled": "cancelled"}.get(t.get("status"), t.get("status"))
+        out.append({"id": aid, "task_id": aid, "aweme_id": aid, "desc": t.get("title", ""),
+                    "display_name": t.get("title", ""), "progress": t.get("progress", 0),
+                    "status": status, "error": t.get("error", ""),
+                    "message": t.get("error", ""), "total": 1,
+                    "completed": 1 if status == "completed" else 0})
+    return out
+
+def history_items():
+    out = []
+    for rec in get_library():
+        files = rec.get("files") or []
+        out.append({"id": rec.get("aweme_id", ""), "aweme_id": rec.get("aweme_id", ""),
+                    "filename": os.path.basename(files[0]) if files else "",
+                    "title": rec.get("title", ""), "path": files[0] if files else "",
+                    "file_path": files[0] if files else "", "author": rec.get("author", ""),
+                    "desc": rec.get("title", ""), "size": rec.get("size", 0),
+                    "file_size": rec.get("size", 0),
+                    "timestamp": (rec.get("downloaded_at") or 0) * 1000,
+                    "create_time": rec.get("downloaded_at") or 0,
+                    "file_type": "video", "media_type": "video",
+                    "cover": rec.get("cover") or "", "author_id": ""})
+    return out
+
+# ---------- 扫码登录（原版 login_window 轮询逻辑的 Web 等价实现） ----------
+# 原版：WebView 打开登录页 -> 700ms~1s 轮询 Cookie -> 检测到登录 Cookie 后校验
+# -> 校验被拒回退已校验 Cookie（伪代码补充 §3）。
+# 维护版无 WebView，改走抖音 passport 二维码接口：取码 -> 前端展示 -> 后端轮询
+# check_qrconnect -> 确认后收集 Set-Cookie -> verify（profile/self）-> 保存为账号。
+# 云端 IP 可能被 passport 风控，错误会透传；需 Gao 本机实测。
+def _passport_request(url, cookies):
+    headers = {"User-Agent": UA, "Referer": "https://www.douyin.com/",
+               "Accept": "application/json, text/plain, */*"}
+    if cookies:
+        headers["Cookie"] = "; ".join(f"{k}={v}" for k, v in cookies.items())
+    req = urllib.request.Request(url, headers=headers)
+    try:
+        with urllib.request.urlopen(req, timeout=12) as r:
+            body, set_cookies, status = r.read(), r.headers.get_all("Set-Cookie") or [], r.status
+    except urllib.error.HTTPError as e:
+        body, set_cookies, status = e.read(), e.headers.get_all("Set-Cookie") or [], e.code
+    for sc in set_cookies:
+        m = re.match(r"([^=;]+)=([^;]*)", sc)
+        if m and m.group(2):
+            cookies[m.group(1).strip()] = m.group(2).strip()
+    try:
+        return status, json.loads(body.decode("utf-8", "ignore"))
+    except Exception:
+        return status, {"raw": body[:200].decode("utf-8", "ignore")}
+
+def qr_login_start():
+    import uuid
+    cookies = {}
+    anon = anonymous_cookie()
+    if anon:
+        cookies.update(parse_cookie(anon))
+    params = {"aid": "6383", "account_sdk_source": "sso", "sdk_version": "2.2.5",
+              "language": "zh", "verifyFp": "", "fp": "",
+              "target": "https://www.douyin.com/", "need_logo": "false",
+              "is_new_login": "1", "is_from_iesaccountsaas": "1"}
+    url = "https://login.douyin.com/passport/web/get_qrcode/?" + urllib.parse.urlencode(params)
+    status, data = _passport_request(url, cookies)
+    inner = data.get("data") or {}
+    token = inner.get("token") or data.get("token") or ""
+    qrcode = inner.get("qrcode") or inner.get("qrcode_url") or ""
+    if not token:
+        raise ValueError(f"获取登录二维码失败（HTTP {status}，"
+                         f"{data.get('message') or inner.get('description') or 'passport 接口未返回 token'}）。"
+                         "云端/代理 IP 可能被风控，请在本机重试，或用粘贴 Cookie 登录")
+    if qrcode and not qrcode.startswith(("http", "data:")):
+        qrcode = "data:image/png;base64," + qrcode
+    sid = uuid.uuid4().hex
+    qr_sessions[sid] = {"token": token, "cookies": cookies, "status": "waiting",
+                        "message": "请用抖音 App 扫码登录", "created": time.time(),
+                        "verified_cookie": ""}
+    return {"session_id": sid, "qrcode": qrcode, "message": "请用抖音 App 扫码登录"}
+
+def qr_login_poll(sid):
+    sess = qr_sessions.get(sid)
+    if not sess:
+        raise ValueError("登录会话不存在或已过期，请重新扫码")
+    if sess["status"] in ("success", "error", "cancelled"):
+        return sess
+    if time.time() - sess["created"] > 300:
+        sess.update(status="error", message="登录超时（5 分钟），请重试")
+        return sess
+    params = {"aid": "6383", "account_sdk_source": "sso", "sdk_version": "2.2.5",
+              "language": "zh", "token": sess["token"], "is_new_login": "1",
+              "is_from_iesaccountsaas": "1", "target": "https://www.douyin.com/"}
+    url = "https://login.douyin.com/passport/web/check_qrconnect/?" + urllib.parse.urlencode(params)
+    status, data = _passport_request(url, sess["cookies"])
+    inner = data.get("data") or {}
+    # passport 状态：1 等待扫码 2 已扫码待确认 3 已确认 4 过期 5 取消（推断，以实测为准）
+    code = str(inner.get("status") or data.get("error_code") or "")
+    desc = inner.get("description") or data.get("message") or ""
+    if code == "2":
+        sess.update(status="scanned", message="已扫码，请在手机上确认登录")
+    elif code == "3" or sess["cookies"].get("sessionid"):
+        cookie_str = "; ".join(f"{k}={v}" for k, v in sess["cookies"].items())
+        try:
+            me = fetch_self(cookie_str)  # final cookie verified
+            cfg = upsert_account(get_config(), cookie_str, me)
+            save_json(CONFIG_FILE, cfg)
+            sess.update(status="success", message=f"登录成功：{me.get('nickname') or ''}",
+                        nickname=me.get("nickname") or "", sec_uid=me.get("sec_uid") or "")
+        except Exception as e:
+            if sess.get("verified_cookie"):  # 校验被拒回退已校验 Cookie（原版逻辑）
+                sess.update(status="success", message="登录成功（使用已校验 Cookie）")
+            else:
+                sess.update(status="error",
+                            message=f"已检测到登录 Cookie，但校验失败：{e}。可改用粘贴 Cookie 登录")
+    elif code in ("4", "5"):
+        sess.update(status="error", message=desc or "二维码已过期或已取消，请重试")
+    else:
+        sess.update(status="waiting", message=desc or "请用抖音 App 扫码登录")
+    return sess
+
+
+# ---------- Web 服务 ----------
+class Handler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"  # 本地 keep-alive，封面/接口复用连接
+    def log_message(self, *a):
+        pass
+
+    def send_json(self, obj, code=200):
+        body = json.dumps(obj, ensure_ascii=False).encode()
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def read_json(self):
+        n = int(self.headers.get("Content-Length") or 0)
+        return json.loads(self.rfile.read(n) or b"{}")
+
+    def fail(self, e):
+        msg = str(e)
+        need_login = any(k in msg for k in ("Cookie", "sec_uid", "登录"))
+        self.send_json({"success": False, "message": msg, "error": msg,
+                        "need_login": need_login})
+
+    # ----- 静态前端 dist/ -----
+    def serve_static(self, path):
+        dist = _STATIC_ROOT / "dist"
+        rel = urllib.parse.unquote(path).lstrip("/") or "index.html"
+        target = (dist / rel).resolve()
+        if not str(target).startswith(str(dist.resolve())) or not target.is_file():
+            target = dist / "index.html"  # SPA 回退
+        if not target.is_file():
+            self.send_json({"success": False,
+                            "message": "前端未构建：先在 frontend/ 执行 npm ci --ignore-scripts && npm run build"}, 503)
+            return
+        data = target.read_bytes()
+        ctype = mimetypes.guess_type(str(target))[0] or "application/octet-stream"
+        self.send_response(200)
+        self.send_header("Content-Type", ctype + ("; charset=utf-8" if ctype.startswith("text/") or "javascript" in ctype else ""))
+        self.send_header("Content-Length", str(len(data)))
+        if "/assets/" in path:
+            self.send_header("Cache-Control", "public, max-age=31536000, immutable")
+        else:
+            self.send_header("Cache-Control", "no-cache")
+        self.end_headers()
+        self.wfile.write(data)
+
+    # ----- 媒体代理（防盗链，支持 Range 播放） -----
+    def media_proxy(self, query):
+        url = (query.get("url") or [""])[0]
+        if not re.match(r"https?://", url):
+            self.send_json({"success": False, "message": "只允许 http/https 媒体地址"}, 400)
+            return
+        is_range = bool(self.headers.get("Range"))
+        if not is_range:
+            with _img_cache_lock:
+                hit = _img_cache.get(url)
+            if hit:
+                ctype, data = hit
+                self.send_response(200)
+                self.send_header("Content-Type", ctype)
+                self.send_header("Content-Length", str(len(data)))
+                self.send_header("Cache-Control", "public, max-age=86400")
+                self.end_headers()
+                self.wfile.write(data)
+                return
+        headers = {"User-Agent": UA, "Referer": "https://www.douyin.com/"}
+        if is_range:
+            headers["Range"] = self.headers["Range"]
+        req = urllib.request.Request(url, headers=headers)
+        try:
+            with urllib.request.urlopen(req, timeout=30) as r:
+                ctype = r.headers.get("Content-Type") or "application/octet-stream"
+                length = r.headers.get("Content-Length")
+                # 小图片整包读入并缓存（封面/头像），视频仍流式转发不转码
+                if not is_range and ctype.startswith("image/") and \
+                        length and int(length) <= 2 * 1024 * 1024:
+                    data = r.read()
+                    with _img_cache_lock:
+                        if len(_img_cache) > 500:
+                            _img_cache.clear()
+                        _img_cache[url] = (ctype, data)
+                    self.send_response(200)
+                    self.send_header("Content-Type", ctype)
+                    self.send_header("Content-Length", str(len(data)))
+                    self.send_header("Cache-Control", "public, max-age=86400")
+                    self.end_headers()
+                    self.wfile.write(data)
+                    return
+                self.send_response(r.status)
+                for h in ("Content-Type", "Content-Length", "Content-Range", "Accept-Ranges"):
+                    if r.headers.get(h):
+                        self.send_header(h, r.headers[h])
+                if not length:
+                    self.send_header("Connection", "close")
+                self.end_headers()
+                while True:
+                    chunk = r.read(1024 * 128)
+                    if not chunk:
+                        break
+                    self.wfile.write(chunk)
+        except Exception as e:
+            try:
+                self.send_json({"success": False, "message": f"媒体代理失败：{e}"}, 502)
+            except Exception:
+                pass
+
+    def do_GET(self):
+        parsed = urllib.parse.urlparse(self.path)
+        path, query = parsed.path, urllib.parse.parse_qs(parsed.query)
+        try:
+            if path == "/media-proxy":
+                return self.media_proxy(query)
+            if path == "/api/health":
+                return self.send_json({"success": True, "service": "better-douyin-maintained",
+                                       "version": APP_VERSION, "mode": "real-backend"})
+            if path == "/api/app/config":
+                return self.send_json(app_config())
+            if path == "/api/app/account":
+                cfg = get_config()
+                if not current_cookie(cfg):
+                    return self.send_json({"success": False, "valid": False, "need_login": True,
+                                           "message": "尚未设置 Cookie，请到设置里粘贴抖音网页版登录 Cookie",
+                                           "user_name": None, "user_id": None, "expires_at": None})
+                me = fetch_self(current_cookie(cfg))
+                cfg = upsert_account(cfg, current_cookie(cfg), me)
+                save_json(CONFIG_FILE, cfg)
+                return self.send_json({"success": True, "valid": True, "need_login": False,
+                                       "message": "登录有效", "user_name": me.get("nickname"),
+                                       "user_id": me.get("unique_id"), "sec_uid": me["sec_uid"],
+                                       "expires_at": None, "account": me})
+            if path in ("/api/app/recommended", "/api/app/liked", "/api/app/collected"):
+                kind = {"recommended": "feed", "liked": "liked", "collected": "collected"}[path.rsplit("/", 1)[1]]
+                cfg = get_config()
+                cursor = (query.get("cursor") or ["0"])[0]
+                count = int((query.get("count") or ["20"])[0])
+                if kind != "feed" and not current_sec_uid(cfg) and current_cookie(cfg):
+                    me = fetch_self(current_cookie(cfg))  # 自动补 sec_uid
+                    cfg = upsert_account(cfg, current_cookie(cfg), me)
+                    save_json(CONFIG_FILE, cfg)
+                result = fetch_list(kind, current_cookie(cfg), current_sec_uid(cfg),
+                                    str(cursor), count)
+                videos = [video_info(x) for x in result["items"]]
+                return self.send_json({"success": True, "videos": videos, "data": videos,
+                                       "count": len(videos),
+                                       "cursor": int(result["cursor"]) if str(result["cursor"]).isdigit() else 0,
+                                       "cursor_str": str(result["cursor"]),
+                                       "has_more": result["has_more"]})
+            if path == "/api/app/accounts":
+                cfg = get_config()
+                return self.send_json({"success": True, "accounts": public_accounts(cfg),
+                                       "current_sec_uid": current_sec_uid(cfg)})
+            if path == "/api/app/search-user":
+                cfg = get_config()
+                users = fetch_search_user((query.get("keyword") or [""])[0],
+                                          current_cookie(cfg) or anonymous_cookie())
+                return self.send_json({"success": True, "type": "multiple",
+                                       "users": users, "user": users[0] if users else None})
+            if path == "/api/app/user-detail":
+                cfg = get_config()
+                sec = (query.get("sec_uid") or [""])[0] or current_sec_uid(cfg)
+                if not sec:
+                    return self.send_json({"success": False, "need_login": True,
+                                           "message": "尚未登录，请先在设置里扫码登录"})
+                user = fetch_user_detail(sec, current_cookie(cfg) or anonymous_cookie())
+                return self.send_json({"success": True, "user": user})
+            if path == "/api/app/liked-authors":
+                cfg = get_config()
+                if not current_sec_uid(cfg) and current_cookie(cfg):
+                    me = fetch_self(current_cookie(cfg))
+                    cfg = upsert_account(cfg, current_cookie(cfg), me)
+                    save_json(CONFIG_FILE, cfg)
+                authors = fetch_liked_authors(current_cookie(cfg), current_sec_uid(cfg))
+                return self.send_json({"success": True, "data": authors,
+                                       "count": len(authors)})
+            if path == "/api/app/user-videos":
+                cfg = get_config()
+                result = fetch_user_videos((query.get("sec_uid") or [""])[0],
+                                           current_cookie(cfg) or anonymous_cookie(),
+                                           (query.get("cursor") or ["0"])[0],
+                                           int((query.get("count") or ["20"])[0]))
+                videos = [video_info(x) for x in result["items"]]
+                return self.send_json({"success": True, "videos": videos,
+                                       "has_more": result["has_more"],
+                                       "cursor": int(result["cursor"]) if result["cursor"].isdigit() else 0,
+                                       "cursor_str": result["cursor"],
+                                       "total_count": len(videos)})
+            if path == "/api/app/comments":
+                cfg = get_config()
+                result = fetch_comments((query.get("aweme_id") or [""])[0],
+                                        current_cookie(cfg) or anonymous_cookie(),
+                                        (query.get("cursor") or ["0"])[0],
+                                        int((query.get("count") or ["20"])[0]),
+                                        (query.get("insert_ids") or [""])[0])
+                return self.send_json({"success": True, **result,
+                                       "cursor": int(result["cursor"]) if result["cursor"].isdigit() else 0,
+                                       "cursor_str": result["cursor"]})
+            if path == "/api/app/comment-replies":
+                cfg = get_config()
+                result = fetch_comment_replies((query.get("aweme_id") or [""])[0],
+                                               (query.get("cid") or [""])[0],
+                                               current_cookie(cfg) or anonymous_cookie(),
+                                               (query.get("cursor") or ["0"])[0],
+                                               int((query.get("count") or ["20"])[0]))
+                return self.send_json({"success": True, **result,
+                                       "cursor": int(result["cursor"]) if result["cursor"].isdigit() else 0,
+                                       "cursor_str": result["cursor"]})
+            if path == "/api/app/collected-mixes":
+                cfg = get_config()
+                result = fetch_collected_mixes(current_cookie(cfg),
+                                               (query.get("cursor") or ["0"])[0],
+                                               int((query.get("count") or ["20"])[0]))
+                return self.send_json({"success": True, "data": result["items"],
+                                       "count": len(result["items"]),
+                                       "cursor": int(result["cursor"]) if result["cursor"].isdigit() else 0,
+                                       "cursor_str": result["cursor"],
+                                       "has_more": result["has_more"]})
+            if path == "/api/app/mix-videos":
+                cfg = get_config()
+                result = fetch_mix_videos((query.get("mix_id") or [""])[0],
+                                          current_cookie(cfg) or anonymous_cookie(),
+                                          (query.get("cursor") or ["0"])[0],
+                                          int((query.get("count") or ["20"])[0]))
+                videos = [video_info(x) for x in result["items"]]
+                return self.send_json({"success": True, "data": videos,
+                                       "count": len(videos),
+                                       "cursor": int(result["cursor"]) if result["cursor"].isdigit() else 0,
+                                       "cursor_str": result["cursor"],
+                                       "has_more": result["has_more"]})
+            if path == "/api/app/failed-downloads":
+                items = [{k: v for k, v in x.items() if k != "item"} for x in get_failed()]
+                return self.send_json({"success": True, "items": items, "data": items,
+                                       "count": len(items)})
+            if path == "/api/app/login/qr/status":
+                sess = qr_login_poll((query.get("session_id") or [""])[0])
+                return self.send_json({"success": sess["status"] != "error",
+                                       "status": sess["status"], "message": sess["message"],
+                                       "cookie_set": sess["status"] == "success",
+                                       "nickname": sess.get("nickname", ""),
+                                       "sec_uid": sess.get("sec_uid", "")})
+            if path == "/api/app/tasks":
+                return self.send_json({"success": True, "tasks": task_list()})
+            if path == "/api/app/history":
+                items = history_items()
+                return self.send_json({"success": True, "items": items, "data": items,
+                                       "total": len(items),
+                                       "totalSize": sum(i["size"] for i in items),
+                                       "latest": items[0] if items else None})
+            if path == "/api/config":
+                cfg = get_config()
+                return self.send_json({"has_cookie": bool(cfg.get("cookie")),
+                                       "sec_uid": cfg.get("sec_uid", ""),
+                                       "download_dir": cfg.get("download_dir", str(DL_DIR))})
+            if path == "/api/library":
+                return self.send_json({"items": get_library()})
+            if path == "/api/tasks":
+                return self.send_json({"tasks": tasks})
+            if path.startswith("/api/"):
+                return self.send_json({"success": False, "message": "not found"}, 404)
+            return self.serve_static(path)
+        except Exception as e:
+            return self.fail(e)
+
+    def do_POST(self):
+        path = urllib.parse.urlparse(self.path).path
+        try:
+            body = self.read_json()
+            cfg = get_config()
+            cookie = current_cookie(cfg)
+            if path == "/api/app/config":
+                save_app_config(body)
+                return self.send_json({"success": True, "message": "已保存", "config": app_config()})
+            if path == "/api/app/parse":
+                aid = resolve_link(body.get("text") or body.get("link") or body.get("url") or "")
+                item = fetch_detail(aid, cookie)
+                return self.send_json({"success": True, "type": "video", "video": video_info(item)})
+            if path == "/api/app/accounts/add":
+                new_cookie = str(body.get("cookie") or "").strip()
+                if "sessionid" not in parse_cookie(new_cookie):
+                    return self.send_json({"success": False, "blocked": False,
+                                           "message": "Cookie 缺少 sessionid，请确认已登录抖音网页版后完整复制"})
+                me = fetch_self(new_cookie)
+                cfg = upsert_account(cfg, new_cookie, me)
+                save_json(CONFIG_FILE, cfg)
+                return self.send_json({"success": True, "message": "账号添加成功并已切换",
+                                       "nickname": me.get("nickname") or "",
+                                       "sec_uid": me.get("sec_uid") or "",
+                                       "avatar_thumb": me.get("avatar_thumb") or ""})
+            if path == "/api/app/accounts/switch":
+                sec = str(body.get("sec_uid") or "")
+                if not any(a.get("sec_uid") == sec for a in _accounts(cfg)):
+                    return self.fail(ValueError("账号不存在，请先添加"))
+                cfg["current_sec_uid"] = sec
+                _sync_legacy(cfg)
+                save_json(CONFIG_FILE, cfg)
+                acc = current_account(cfg)
+                return self.send_json({"success": True, "message": "已切换账号",
+                                       "nickname": (acc or {}).get("nickname", ""),
+                                       "sec_uid": sec})
+            if path == "/api/app/accounts/delete":
+                sec = str(body.get("sec_uid") or "")
+                cfg["accounts"] = [a for a in _accounts(cfg) if a.get("sec_uid") != sec]
+                if cfg.get("current_sec_uid") == sec:
+                    cfg["current_sec_uid"] = cfg["accounts"][0]["sec_uid"] if cfg["accounts"] else ""
+                if cfg["accounts"]:
+                    _sync_legacy(cfg)
+                else:
+                    cfg.update({"cookie": "", "sec_uid": "", "nickname": ""})
+                save_json(CONFIG_FILE, cfg)
+                return self.send_json({"success": True, "message": "已删除账号"})
+            if path == "/api/app/accounts/refresh":
+                sec = str(body.get("sec_uid") or current_sec_uid(cfg))
+                acc = next((a for a in _accounts(cfg) if a.get("sec_uid") == sec), None)
+                if not acc or not acc.get("cookie"):
+                    return self.fail(ValueError("账号不存在或没有 Cookie"))
+                me = fetch_self(acc["cookie"])
+                acc.update({"nickname": me.get("nickname") or acc.get("nickname", ""),
+                            "avatar_thumb": me.get("avatar_thumb") or acc.get("avatar_thumb", ""),
+                            "unique_id": me.get("unique_id") or acc.get("unique_id", ""),
+                            "is_valid": True})
+                _sync_legacy(cfg)
+                save_json(CONFIG_FILE, cfg)
+                return self.send_json({"success": True, "message": "资料已刷新",
+                                       "account": public_accounts(cfg)[0] if public_accounts(cfg) else None,
+                                       "accounts": public_accounts(cfg),
+                                       "current_sec_uid": current_sec_uid(cfg)})
+            if path == "/api/app/logout":
+                acc = current_account(cfg)
+                if acc:
+                    acc["cookie"] = ""
+                    acc["is_valid"] = False
+                cfg["cookie"] = ""
+                save_json(CONFIG_FILE, cfg)
+                return self.send_json({"success": True, "message": "已清除当前账号 Cookie"})
+            if path == "/api/app/login/qr/start":
+                return self.send_json({"success": True, **qr_login_start()})
+            if path == "/api/app/login/qr/cancel":
+                sess = qr_sessions.get(str(body.get("session_id") or ""))
+                if sess:
+                    sess.update(status="cancelled", message="已取消登录")
+                return self.send_json({"success": True, "message": "已取消"})
+            if path == "/api/app/download-user":
+                sec = str(body.get("sec_uid") or "")
+                nickname = str(body.get("nickname") or "")
+                want = int(body.get("count") or 0)
+                want = want if 0 < want <= 500 else 500
+                items, cursor = [], "0"
+                while len(items) < want:
+                    page = fetch_user_videos(sec, cookie or anonymous_cookie(),
+                                             cursor, min(20, want - len(items)))
+                    items.extend(page["items"])
+                    cursor = page["cursor"]
+                    if not page["has_more"] or not page["items"]:
+                        break
+                if not items:
+                    return self.fail(ValueError("该作者没有可下载的作品，或接口被风控"))
+                for item in items:
+                    cancelled_tasks.discard(item["aweme_id"])
+                    threading.Thread(target=lambda it=item: _bg_download(it, cookie),
+                                     daemon=True).start()
+                return self.send_json({"success": True,
+                                       "message": f"已开始下载 {nickname or '作者'} 的 {len(items)} 个作品",
+                                       "task_id": items[0]["aweme_id"],
+                                       "total_videos": len(items), "nickname": nickname})
+            if path == "/api/app/tasks/pause":
+                tid = str(body.get("task_id") or "")
+                if tid not in tasks or tasks[tid].get("status") not in ("downloading", "paused"):
+                    return self.fail(ValueError("任务不在下载中，无法暂停"))
+                paused_tasks.add(tid)
+                tasks[tid]["status"] = "paused"
+                return self.send_json({"success": True, "message": "已暂停"})
+            if path == "/api/app/tasks/resume":
+                tid = str(body.get("task_id") or "")
+                if tid in paused_tasks:
+                    paused_tasks.discard(tid)
+                    if tid in tasks:
+                        tasks[tid]["status"] = "downloading"
+                    return self.send_json({"success": True, "message": "已恢复下载"})
+                # 进程重启后暂停任务不在内存：用失败记录/任务 item 重新开始（.part 续传）
+                rec = next((x for x in get_failed() if x["aweme_id"] == tid), None)
+                item = (tasks.get(tid) or {}).get("item") or (rec or {}).get("item")
+                if not item:
+                    return self.fail(ValueError("任务不存在，无法恢复"))
+                cancelled_tasks.discard(tid)
+                threading.Thread(target=lambda: _bg_download(item, cookie), daemon=True).start()
+                return self.send_json({"success": True, "message": "已重新开始下载（断点续传）"})
+            if path == "/api/app/failed-downloads/retry":
+                ids = body.get("ids") or ([body["aweme_id"]] if body.get("aweme_id") else None)
+                failed = get_failed()
+                targets = [x for x in failed if ids is None or x["aweme_id"] in ids]
+                if not targets:
+                    return self.fail(ValueError("没有可重试的失败下载"))
+                for rec in targets:
+                    item = rec.get("item")
+                    if not item:
+                        continue
+                    cancelled_tasks.discard(item["aweme_id"])
+                    paused_tasks.discard(item["aweme_id"])
+                    def _retry(it=item):
+                        try:  # 原版：下载前刷新详情，水印源重解析（后台做，不阻塞接口）
+                            it = fetch_detail(it["aweme_id"], cookie)
+                        except Exception:
+                            pass
+                        _bg_download(it, cookie)
+                    threading.Thread(target=_retry, daemon=True).start()
+                return self.send_json({"success": True,
+                                       "message": f"已重试 {len(targets)} 个失败下载",
+                                       "count": len(targets)})
+            if path == "/api/app/failed-downloads/remove":
+                ids = body.get("ids") or ([body["aweme_id"]] if body.get("aweme_id") else None)
+                if ids is None:
+                    save_json(FAILED_FILE, [])
+                else:
+                    for aid in ids:
+                        remove_failed(str(aid))
+                return self.send_json({"success": True, "message": "已移除失败记录"})
+            if path == "/api/app/download":
+                videos = body.get("videos") or ([body["video"]] if body.get("video") else [])
+                if not videos:
+                    return self.fail(ValueError("没有要下载的作品"))
+                for v in videos:
+                    item = item_from_video_info(v)
+                    cancelled_tasks.discard(item["aweme_id"])
+                    threading.Thread(target=lambda it=item: _bg_download(it, cookie),
+                                     daemon=True).start()
+                return self.send_json({"success": True, "message": "已开始下载",
+                                       "task_id": str(videos[0].get("aweme_id") or ""),
+                                       "total_videos": len(videos)})
+            if path == "/api/app/tasks/cancel":
+                tid = str(body.get("task_id") or "")
+                cancelled_tasks.add(tid)
+                paused_tasks.discard(tid)
+                if tid in tasks:
+                    tasks[tid].update(status="cancelled", error="已取消")
+                return self.send_json({"success": True, "message": "已取消"})
+            if path == "/api/app/tasks/remove":
+                tid = str(body.get("task_id") or "")
+                tasks.pop(tid, None)
+                cancelled_tasks.discard(tid)
+                return self.send_json({"success": True, "message": "已移除"})
+            if path == "/api/app/history/delete":
+                aid = str(body.get("id") or body.get("aweme_id") or "")
+                with lock:
+                    lib = get_library()
+                    rec = next((x for x in lib if x["aweme_id"] == aid), None)
+                    if body.get("delete_files") and rec:
+                        for f in rec.get("files", []):
+                            try:
+                                os.remove(f)
+                            except OSError:
+                                pass
+                    save_json(LIB_FILE, [x for x in lib if x["aweme_id"] != aid])
+                return self.send_json({"success": True, "message": "已删除"})
+            if path == "/api/app/history/clear":
+                save_json(LIB_FILE, [])
+                return self.send_json({"success": True, "message": "已清空记录（文件保留）"})
+            if path == "/api/app/open-path":
+                target = body.get("path") or cfg.get("download_dir") or str(DL_DIR)
+                opened = False
+                try:
+                    if sys.platform.startswith("win"):
+                        os.startfile(target)  # noqa: S606 本地桌面打开目录
+                        opened = True
+                except Exception:
+                    opened = False
+                return self.send_json({"success": opened,
+                                       "message": "已打开" if opened else f"目录：{target}"})
+            # ----- 旧版工具接口（兼容） -----
+            if path == "/api/config":
+                if "cookie" in body:
+                    cfg["cookie"] = body["cookie"].strip()
+                if "sec_uid" in body:
+                    cfg["sec_uid"] = body["sec_uid"].strip()
+                if "download_dir" in body and body["download_dir"].strip():
+                    cfg["download_dir"] = body["download_dir"].strip()
+                save_json(CONFIG_FILE, cfg)
+                return self.send_json({"ok": True})
+            if path == "/api/self":
+                me = fetch_self(cookie)
+                cfg["sec_uid"] = me["sec_uid"]
+                save_json(CONFIG_FILE, cfg)
+                return self.send_json(me)
+            if path == "/api/parse":
+                aid = resolve_link(body.get("text", ""))
+                return self.send_json(fetch_detail(aid, cookie))
+            if path == "/api/list":
+                return self.send_json(fetch_list(body.get("kind", "liked"), cookie,
+                                                 cfg.get("sec_uid", ""),
+                                                 str(body.get("cursor", "0")),
+                                                 int(body.get("count", 20))))
+            if path == "/api/download":
+                item = body["item"]
+                threading.Thread(target=lambda: _bg_download(item, cookie), daemon=True).start()
+                return self.send_json({"ok": True, "aweme_id": item["aweme_id"]})
+            if path == "/api/download_batch":
+                for item in body.get("items", []):
+                    threading.Thread(target=lambda it=item: _bg_download(it, cookie),
+                                     daemon=True).start()
+                return self.send_json({"ok": True, "count": len(body.get("items", []))})
+            if path == "/api/library/delete":
+                aid = body.get("aweme_id")
+                with lock:
+                    lib = get_library()
+                    rec = next((x for x in lib if x["aweme_id"] == aid), None)
+                    if body.get("delete_files") and rec:
+                        for f in rec.get("files", []):
+                            try:
+                                os.remove(f)
+                            except OSError:
+                                pass
+                    save_json(LIB_FILE, [x for x in lib if x["aweme_id"] != aid])
+                return self.send_json({"ok": True})
+            return self.send_json({"success": False, "message": "not found"}, 404)
+        except Exception as e:
+            return self.fail(e)
+
+def _bg_download(item, cookie):
+    try:
+        download_item(item, cookie)
+    except Exception:
+        pass
+
+if __name__ == "__main__":
+    port = int(sys.argv[1]) if len(sys.argv) > 1 else 8788
+    print(f"抖藏 DouCang 已启动：http://127.0.0.1:{port}")
+    print("按 Ctrl+C 停止。下载目录：", get_config().get("download_dir"))
+    ThreadingHTTPServer(("127.0.0.1", port), Handler).serve_forever()
