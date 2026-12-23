@@ -5,6 +5,7 @@ import {
   useRef,
   useState,
   type MouseEvent as ReactMouseEvent,
+  type MutableRefObject,
 } from "react";
 import { AnimatePresence, motion } from "framer-motion";
 import { prewarmVideoForPlayback } from "@/lib/media-prewarm";
@@ -60,6 +61,7 @@ import {
   resolveMediaDirection,
   type PlayerPanel,
 } from "./player-utils";
+import { pauseAllMediaElements } from "@/lib/media-arbiter";
 
 const AUTO_PLAY_NEXT_VIDEO_STORAGE_KEY = "player_auto_play_next_video";
 const PLAYER_VOLUME_STORAGE_KEY = "player_volume";
@@ -277,10 +279,12 @@ export function FullscreenPlayer({
   const musicUrl = hasMultipleMedia ? workMusicUrl || mediaMusicUrl : mediaMusicUrl;
   const bgmProxyUrl = musicUrl ? mediaProxyUrl(musicUrl, "audio") : "";
   const effectiveVolume = muted ? 0 : volume;
+  // 独立 BGM 只用于图片/实况（无原声）与 DASH 纯视频流；
+  // 普通视频自带原声，再叠 BGM 就是双重声音（hasMultipleMedia 不能作为触发条件）。
   const shouldUseBgmForCurrentMedia = Boolean(
     currentMedia &&
       musicUrl &&
-      (shouldUseSeparateBgmForVideo(currentMedia, currentVideo) || hasMultipleMedia)
+      shouldUseSeparateBgmForVideo(currentMedia, currentVideo)
   );
   const shouldAutoPlayCurrentMedia = open && (desiredPlayingRef.current || isOpeningRender);
   const showQualityControl = currentMedia?.type === "video";
@@ -334,7 +338,19 @@ export function FullscreenPlayer({
   }, []);
 
   const setVideoElementRef = useCallback((node: HTMLVideoElement | null) => {
-    if (!node) return;
+    // 退出动画/切换媒体时旧 video 卸载必须立即释放，
+    // 否则旧元素脱离 DOM 后仍继续出声（双声/关闭残留）。
+    if (!node) {
+      // 新元素已挂载时旧元素的 null 回调不能误杀新元素
+      if (videoRef.current && !videoRef.current.isConnected) {
+        releaseMediaElement(videoRef.current);
+        videoRef.current = null;
+      }
+      return;
+    }
+    if (videoRef.current && videoRef.current !== node) {
+      releaseMediaElement(videoRef.current);
+    }
     videoRef.current = node;
   }, []);
 
@@ -1191,6 +1207,7 @@ export function FullscreenPlayer({
   const closePlayer = useCallback(() => {
     wasOpenRef.current = false;
     releasePlayerMediaResources();
+    pauseAllMediaElements();
     setPlaying(false);
     setShowLoadStatus(false);
     onClose();
@@ -1251,6 +1268,7 @@ export function FullscreenPlayer({
     setPlaying(false);
     setShowLoadStatus(false);
     releasePlayerMediaResources();
+    pauseAllMediaElements();
   }, [open, releasePlayerMediaResources]);
 
   useEffect(() => {
@@ -1774,7 +1792,16 @@ export function FullscreenPlayer({
             </div>
           </div>
           <audio
-            ref={bgmRef}
+            ref={(node) => {
+              // 卸载时 ref.current 在 effect cleanup 前已被置空，
+              // 必须在 ref 回调里释放，否则 BGM 脱离 DOM 后继续播放。
+              if (!node) {
+                releaseMediaElement(bgmRef.current);
+                (bgmRef as MutableRefObject<HTMLAudioElement | null>).current = null;
+                return;
+              }
+              (bgmRef as MutableRefObject<HTMLAudioElement | null>).current = node;
+            }}
             className="hidden"
             onLoadedMetadata={(event) => applyPlaybackRateToNode(event.currentTarget, playbackRateRef.current)}
             onCanPlay={(event) => applyPlaybackRateToNode(event.currentTarget, playbackRateRef.current)}

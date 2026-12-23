@@ -114,13 +114,15 @@ export function collectVideoMedia(video: VideoInfo | null | undefined): VideoMed
   const mediaType = String(source.media_type || source.raw_media_type || "").toLowerCase();
 
   if (items.length === 0) {
+    // 同一视频的多个候选地址只是不同线路/画质，不是多条媒体；
+    // 全部塞进 items 会误判 hasMultipleMedia，进而触发独立 BGM 与视频原声叠加双声。
     const candidateUrls = [downloadUrl, h264Url, playUrl, lowbrUrl, previewUrl].filter(
       (url) => Boolean(url) && !isDashVideoOnlyUrl(url)
     );
-    for (const url of candidateUrls) {
+    if (candidateUrls.length > 0) {
       items.push({
         type: source.has_live_photo || mediaType === "live_photo" ? "live_photo" : "video",
-        url,
+        url: candidateUrls[0],
         poster,
       });
     }
@@ -211,6 +213,12 @@ export function getVideoBgmUrl(
 ): string {
   if (!video) return "";
   const source = video as VideoLikeSource;
+  // DASH 纯视频流没有声音，独立音轨应优先用原声音频 audio_addr，
+  // 而不是 BGM 音乐，否则人声丢失且与视频声叠加成双声。
+  if (media?.type === "video" && shouldUseSeparateBgmForVideo(media, video)) {
+    const audioUrl = readUrl(source.video?.audio_addr);
+    if (audioUrl) return audioUrl;
+  }
   const musicUrl = readUrl(video.music?.play_url || source.bgm_url);
   if (musicUrl) return musicUrl;
   if (media && shouldUseSeparateBgmForVideo(media, video)) {

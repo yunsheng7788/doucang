@@ -1376,7 +1376,7 @@ def remove_failed(aweme_id):
 
 
 # ---------- better-douyin 界面契约（contracts.ts 形状） ----------
-APP_VERSION = "1.1.5"
+APP_VERSION = "1.1.6"
 
 def _first_url(obj):
     if isinstance(obj, dict):

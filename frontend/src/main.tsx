@@ -3,6 +3,7 @@ import ReactDOM from "react-dom/client";
 import { MotionConfig } from "framer-motion";
 import App from "./App";
 import { initTheme } from "./stores/app-store";
+import { installMediaArbiter } from "./lib/media-arbiter";
 import { configureMediaProxyBaseUrl } from "./lib/tauri-media";
 import { invokeLocal, isTauriRuntime } from "./lib/tauri-core";
 import "./index.css";
@@ -102,6 +103,7 @@ class ErrorBoundary extends React.Component<
 }
 
 initTheme();
+installMediaArbiter();
 
 async function bootstrap() {
   if (isTauriRuntime()) {

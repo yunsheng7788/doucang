@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { pauseAllMediaElements } from "@/lib/media-arbiter";
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogFooter } from "@/components/ui/dialog";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
@@ -53,6 +54,20 @@ export function VideoDetailModal({ video, open, onOpenChange, onDownload }: Vide
     }
   }, [audioDownloading, musicUrl, onDownload, video]);
 
+  const rootRef = useRef<HTMLDivElement | null>(null);
+
+  // 关闭/卸载时暂停并释放弹窗内 video/audio，避免回列表后残留播放
+  useEffect(() => {
+    if (open) return;
+    pauseAllMediaElements();
+    rootRef.current?.querySelectorAll("video, audio").forEach((node) => {
+      const media = node as HTMLMediaElement;
+      media.pause();
+      media.removeAttribute("src");
+      try { media.load(); } catch { /* ignore */ }
+    });
+  }, [open]);
+
   useEffect(() => {
     if (!video) return;
     setActiveTab("cover");
@@ -99,7 +114,7 @@ export function VideoDetailModal({ video, open, onOpenChange, onDownload }: Vide
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogContent className="w-[calc(100vw-0.75rem)] max-w-[880px] max-h-[calc(100vh-0.75rem)] p-0 overflow-hidden rounded-[var(--radius-xl)] border-white/[0.08] bg-background-soft">
-        <div className="flex max-h-[calc(100vh-0.75rem)] min-w-0 flex-col overflow-hidden md:max-h-[85vh] md:flex-row">
+        <div ref={rootRef} className="flex max-h-[calc(100vh-0.75rem)] min-w-0 flex-col overflow-hidden md:max-h-[85vh] md:flex-row">
           {/* Left Column: Media Preview */}
           <div className="flex min-h-[260px] min-w-0 flex-col items-center overflow-hidden border-b border-border bg-surface-solid/40 p-4 md:w-[44%] md:border-b-0 md:border-r md:p-4.5">
             {(coverUrl || hasMedia) && (
