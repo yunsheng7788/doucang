@@ -8,6 +8,7 @@ import {
   getCommentAudioExtractStatus, exportCommentRaw, type CommentInfo,
 } from "@/lib/tauri";
 import type { CommentRepliesState, CommentReplyTarget } from "./player-utils";
+import { CommentToolsBar } from "@/components/v12/comment-tools";
 import { formatCommentTime } from "./player-utils";
 
 
@@ -468,6 +469,11 @@ export function CommentsPanel({
           <X className="h-3.5 w-3.5" />
         </button>
       </div>
+      {awemeId && (
+        <div className="flex shrink-0 items-center gap-1.5 border-b border-white/[0.08] px-3 py-1.5">
+          <CommentToolsBar awemeId={awemeId} compact />
+        </div>
+      )}
       <div className="share-friends-scroll min-h-0 flex-1 overflow-y-auto p-2" onScroll={onCommentsScroll}>
         {audioJob.message && (
           <div className="mb-1.5 rounded-lg bg-white/[0.06] px-3 py-2 text-[0.68rem] leading-4 text-white/70">
@@ -580,19 +586,6 @@ export function CommentsPanel({
             />
             <button
               type="button"
-              aria-label="AI 生成评论草稿"
-              title={commentDraft.trim() ? "AI 生成候选评论，不会自动发布" : "AI 生成评论草稿"}
-              disabled={commentAiSuggesting}
-              onClick={(event) => {
-                event.stopPropagation();
-                void onSuggestCommentDraft();
-              }}
-              className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg border border-white/[0.08] bg-white/[0.06] text-white/72 transition-colors hover:bg-white/[0.1] hover:text-white disabled:cursor-not-allowed disabled:bg-white/[0.04] disabled:text-white/28"
-            >
-              {commentAiSuggesting ? <Loader2 className="h-4 w-4 animate-spin" /> : <Sparkles className="h-4 w-4" />}
-            </button>
-            <button
-              type="button"
               disabled={!commentDraft.trim() || commentSubmitting}
               onClick={(event) => {
                 event.stopPropagation();
@@ -603,25 +596,6 @@ export function CommentsPanel({
               {commentSubmitting ? <Loader2 className="h-4 w-4 animate-spin" /> : <Send className="h-4 w-4" />}
             </button>
           </div>
-          {(commentAiHint || commentAiSuggestions.length > 1) && (
-            <div className="flex flex-wrap items-center gap-1.5">
-              {commentAiHint && <span className="mr-1 text-[0.66rem] text-white/42">{commentAiHint}</span>}
-              {commentAiSuggestions.map((suggestion, index) => (
-                <button
-                  key={`${suggestion}-${index}`}
-                  type="button"
-                  onClick={(event) => {
-                    event.stopPropagation();
-                    onApplyCommentAiSuggestion(suggestion);
-                  }}
-                  className="max-w-full truncate rounded-full border border-white/[0.08] bg-white/[0.06] px-2 py-0.5 text-[0.64rem] text-white/68 transition-colors hover:bg-white/[0.1] hover:text-white"
-                  title={suggestion}
-                >
-                  候选 {index + 1}
-                </button>
-              ))}
-            </div>
-          )}
         </div>
       </div>
     </motion.div>

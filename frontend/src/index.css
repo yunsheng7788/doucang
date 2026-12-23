@@ -46,7 +46,7 @@
   --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.25), 0 10px 30px rgba(0, 0, 0, 0.06);
   --shadow-md: 0 18px 55px rgba(0, 0, 0, 0.12), 0 4px 14px rgba(0, 0, 0, 0.06);
   --shadow-lg: 0 30px 90px rgba(0, 0, 0, 0.18), 0 8px 24px rgba(0, 0, 0, 0.08);
-  --shadow-glow: 0 0 0 1px rgba(254, 44, 85, 0.22), 0 10px 30px rgba(254, 44, 85, 0.15);
+  --shadow-glow: 0 0 0 1px var(--color-accent-ring), 0 10px 30px var(--color-accent-soft);
 
   --ease-spring: cubic-bezier(0.2, 0, 0, 1);
   --ease-out: cubic-bezier(0, 0, 0, 1);
@@ -65,7 +65,7 @@
     @apply bg-surface-solid/70 backdrop-blur-3xl border border-white/[0.08] shadow-[0_32px_64px_-16px_rgba(0,0,0,0.4)];
   }
   .glass-glow-accent {
-    @apply shadow-[0_0_40px_-12px_rgba(254,44,85,0.35)];
+    @apply shadow-[0_0_40px_-12px_var(--color-accent-ring)];
   }
   .animate-shimmer {
     background: linear-gradient(
@@ -129,12 +129,12 @@
 *, *::before, *::after { box-sizing: border-box; }
 
 ::selection {
-  background-color: rgba(254, 44, 85, 0.25);
+  background-color: var(--color-accent-ring);
   color: inherit;
 }
 
 ::-moz-selection {
-  background-color: rgba(254, 44, 85, 0.25);
+  background-color: var(--color-accent-ring);
   color: inherit;
 }
 
@@ -166,7 +166,7 @@ input, textarea, [contenteditable="true"], .select-text, .selectable {
 }
 
 ::selection {
-  background: rgba(254, 44, 85, 0.22);
+  background: var(--color-accent-ring);
 }
 
 ::-webkit-scrollbar { width: 5px; height: 5px; }
@@ -246,11 +246,11 @@ code, kbd, pre {
 }
 
 /* ── doucang-polish v1.0.1 ── */
-::selection { background: rgba(254,44,85,0.28); }
-* { scrollbar-width: thin; scrollbar-color: rgba(254,44,85,0.35) transparent; }
+::selection { background: var(--color-accent-ring); }
+* { scrollbar-width: thin; scrollbar-color: var(--color-accent-ring) transparent; }
 *::-webkit-scrollbar { width: 8px; height: 8px; }
-*::-webkit-scrollbar-thumb { background: rgba(254,44,85,0.30); border-radius: 99px; }
-*::-webkit-scrollbar-thumb:hover { background: rgba(254,44,85,0.50); }
+*::-webkit-scrollbar-thumb { background: var(--color-accent-ring); border-radius: 99px; }
+*::-webkit-scrollbar-thumb:hover { background: var(--color-accent); }
 *::-webkit-scrollbar-track { background: transparent; }
 button:focus-visible, a:focus-visible, input:focus-visible {
   outline: 2px solid var(--color-accent-ring); outline-offset: 2px;

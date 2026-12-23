@@ -3,6 +3,7 @@ import { motion } from "framer-motion";
 import {
   ArrowLeft,
   Download,
+  FolderHeart,
   Heart,
   ListVideo,
   Loader2,
@@ -34,6 +35,7 @@ import {
   saveCollectedVideosCache,
 } from "@/lib/collected-cache";
 import { videoAuthorToUserInfo } from "@/lib/video-author";
+import { CollectionsManagePanel } from "@/components/v12/collections-manage";
 import { COLLECTED_VIDEOS_SOFT_LIMIT, MIX_VIDEOS_SOFT_LIMIT, trimVideoListWindow } from "@/lib/list-limits";
 import { cn } from "@/lib/utils";
 import {
@@ -68,6 +70,7 @@ export function CollectedView() {
           {[
             { key: "videos" as const, label: "收藏视频", icon: Heart },
             { key: "mixes" as const, label: "收藏合集", icon: ListVideo },
+            { key: "folders" as const, label: "收藏夹管理", icon: FolderHeart },
           ].map(({ key, label, icon: Icon }) => (
             <button
               key={key}
@@ -92,7 +95,7 @@ export function CollectedView() {
         </div>
       </div>
 
-      {tab === "videos" ? <CollectedVideosPanel /> : <CollectedMixesPanel />}
+      {tab === "videos" ? <CollectedVideosPanel /> : tab === "mixes" ? <CollectedMixesPanel /> : <CollectionsManagePanel />}
     </div>
   );
 }

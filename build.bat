@@ -19,7 +19,7 @@ echo [1/3] 界面已构建好，跳过前端构建，不需要 Node.js。
 echo [2/3] 安装打包工具（只需第一次）...
 %PY% -m pip install --upgrade pyinstaller pywebview cryptography || goto fail
 echo [3/3] 打包桌面版 exe...
-%PY% -m PyInstaller --noconfirm --noconsole --onefile --name DouCang --icon assets\icon.ico --distpath dist-exe --add-data "dist;dist" --hidden-import signing.abogus --hidden-import signing.xbogus --hidden-import signing.websign --hidden-import signing.sm3 --hidden-import capture_proxy desktop.py || goto fail
+%PY% -m PyInstaller --noconfirm --noconsole --onefile --name DouCang --icon assets\icon.ico --distpath dist-exe --add-data "dist;dist" --hidden-import signing.abogus --hidden-import signing.xbogus --hidden-import signing.websign --hidden-import signing.sm3 --hidden-import capture_proxy --hidden-import features_v120 desktop.py || goto fail
 if not exist "dist-exe\DouCang.exe" goto fail
 echo.
 echo 打包完成：dist-exe\DouCang.exe

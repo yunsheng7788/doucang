@@ -4,6 +4,7 @@ import {
   Copy,
   Download,
   Loader2,
+  Pencil,
   Search,
   Sparkles,
   User,
@@ -19,6 +20,8 @@ import { useSearchStore } from "@/stores/search-store";
 import { useToastStore } from "@/components/ui/toast";
 import { downloadUserVideos, mediaProxyUrl, setUserFollowed, type UserInfo } from "@/lib/tauri";
 import { formatNumber } from "@/lib/utils";
+import { SubscribeButton } from "@/components/v12/shared";
+import { EditProfileDialog, ProfileManageSection } from "@/components/v12/profile-manage";
 
 export function UserDetail() {
   const query = useSearchStore((s) => s.query);
@@ -99,14 +102,21 @@ export function UserDetail() {
   }
 
   if (currentUser) {
+    const isOwnProfile = Boolean(currentSecUid && currentUser.sec_uid === currentSecUid);
     return (
       <div className="mb-5">
         <UserDetailCard
           user={currentUser}
           busy={loadingUser || downloadingAll}
+          isOwnProfile={isOwnProfile}
           onDownloadAll={handleDownloadAll}
           onViewVideos={loadVideos}
         />
+        {isOwnProfile && (
+          <div className="mt-4">
+            <ProfileManageSection user={currentUser} />
+          </div>
+        )}
 
         {error && (
           <InlineStatus tone="danger" className="mt-3">
@@ -183,10 +193,14 @@ export function UserDetail() {
                 {user.signature || "这个用户还没有填写简介"}
               </p>
 
-              <div className="mt-3">
+              <div className="mt-3 grid grid-cols-2 gap-2">
                 <Button variant="info-outline" size="sm" className="w-full pointer-events-none">
                   选择这个用户
                 </Button>
+                <SubscribeButton user={{
+                  sec_uid: user.sec_uid, uid: user.uid, nickname: user.nickname,
+                  avatar: user.avatar_thumb || user.avatar_medium, unique_id: user.unique_id,
+                }} className="w-full" />
               </div>
             </motion.div>
           ))}
@@ -220,11 +234,13 @@ export function UserDetail() {
 interface UserDetailCardProps {
   user: UserInfo;
   busy?: boolean;
+  isOwnProfile?: boolean;
   onDownloadAll?: () => void;
   onViewVideos?: () => void;
 }
 
-export function UserDetailCard({ user, busy, onDownloadAll, onViewVideos }: UserDetailCardProps) {
+export function UserDetailCard({ user, busy, isOwnProfile = false, onDownloadAll, onViewVideos }: UserDetailCardProps) {
+  const [editOpen, setEditOpen] = useState(false);
   const addLog = useLogStore((s) => s.addLog);
   const toast = useToastStore.getState().toast;
   // follow_status: 0=未关注, 1=已关注(单向), 2=互相关注
@@ -263,7 +279,7 @@ export function UserDetailCard({ user, busy, onDownloadAll, onViewVideos }: User
     // Optimistic update
     setFollowStatus(nextFollow ? 1 : 0);
     try {
-      const result = await setUserFollowed(user.uid, nextFollow);
+      const result = await setUserFollowed(user.uid, nextFollow, user.sec_uid);
       if (!result.success) {
         // Revert on failure
         setFollowStatus(prevStatus);
@@ -333,7 +349,18 @@ export function UserDetailCard({ user, busy, onDownloadAll, onViewVideos }: User
                 </button>
               )}
             </span>
-            {user.uid && (
+            {isOwnProfile && (
+              <Button
+                variant="default"
+                size="sm"
+                onClick={() => setEditOpen(true)}
+                className="h-7 gap-1.5 rounded-full px-3 text-[0.72rem] font-semibold"
+              >
+                <Pencil className="w-3.5 h-3.5" />
+                编辑资料
+              </Button>
+            )}
+            {!isOwnProfile && user.uid && (
               <Button
                 variant={followStatus > 0 ? "outline" : "default"}
                 size="sm"
@@ -352,6 +379,12 @@ export function UserDetailCard({ user, busy, onDownloadAll, onViewVideos }: User
                 )}
                 {followStatus === 2 ? "互相关注" : followStatus === 1 ? "已关注" : "关注"}
               </Button>
+            )}
+            {!isOwnProfile && (
+              <SubscribeButton user={{
+                sec_uid: user.sec_uid, uid: user.uid, nickname: user.nickname,
+                avatar: user.avatar_thumb || user.avatar_medium, unique_id: user.unique_id,
+              }} className="h-7 rounded-full px-3 text-[0.72rem]" />
             )}
           </div>
           {user.signature && (
@@ -378,7 +411,7 @@ export function UserDetailCard({ user, busy, onDownloadAll, onViewVideos }: User
         </div>
       </div>
 
-
+      <EditProfileDialog user={user} open={editOpen} onClose={() => setEditOpen(false)} />
     </motion.div>
   );
 }

@@ -738,18 +738,29 @@ export async function reorderDownloadTask(taskId: string, direction: -1 | 1): Pr
 }
 
 export async function setVideoLiked(awemeId: string, liked: boolean): Promise<VideoRelationResponse> {
+  const data = await postJson<VideoRelationResponse & { error?: string }>(
+    "/api/app/action/like", { aweme_id: awemeId, liked, action: liked ? "like" : "unlike" });
+  if (!data.success) throw new Error(data.error || data.message || "点赞失败");
   if (liked) state.liked.add(awemeId); else state.liked.delete(awemeId);
-  return { ...ok(liked ? "Liked in demo state." : "Unliked in demo state."), aweme_id: awemeId, is_liked: liked };
+  return { ...data, aweme_id: awemeId, is_liked: data.is_liked ?? liked };
 }
 
 export async function setVideoCollected(awemeId: string, collected: boolean): Promise<VideoRelationResponse> {
+  const data = await postJson<VideoRelationResponse & { error?: string }>(
+    "/api/app/action/collect", { aweme_id: awemeId, collected, action: collected ? "collect" : "uncollect" });
+  if (!data.success) throw new Error(data.error || data.message || "收藏失败");
   if (collected) state.collected.add(awemeId); else state.collected.delete(awemeId);
-  return { ...ok(collected ? "Collected in demo state." : "Removed from demo collection."), aweme_id: awemeId, is_collected: collected };
+  return { ...data, aweme_id: awemeId, is_collected: data.is_collected ?? collected };
 }
 
-export async function setUserFollowed(userId: string, follow: boolean): Promise<FollowResponse> {
+export async function setUserFollowed(userId: string, follow: boolean, secUid?: string): Promise<FollowResponse> {
+  const data = await postJson<FollowResponse & { error?: string }>(
+    "/api/app/action/follow",
+    { user_id: userId, uid: userId, sec_uid: secUid || "", follow, action: follow ? "follow" : "unfollow" });
+  if (!data.success) throw new Error(data.error || data.message || "关注失败");
   if (follow) state.followed.add(userId); else state.followed.delete(userId);
-  return { ...ok(follow ? "Followed in demo state." : "Unfollowed in demo state."), user_id: userId, is_follow: follow, follow_status: follow ? 1 : 0 };
+  return { ...data, user_id: userId, is_follow: data.is_follow ?? follow,
+           follow_status: data.follow_status ?? (follow ? 1 : 0) };
 }
 
 export async function downloadVideo(video: VideoInfo): Promise<ApiResponse & { task_id?: string }> {
@@ -957,8 +968,35 @@ export async function setCommentLiked(_awemeId: string, cid: string, liked: bool
   return { ...ok(), cid, user_digged: liked ? 1 : 0, digg_count: liked ? 1 : 0 };
 }
 
-export async function publishComment(_awemeId: string, _text: string, _replyId?: string, _replyToReplyId?: string): Promise<PublishCommentResponse> {
-  return { success: false, message: "发表评论未接通（只读+下载版）" };
+export async function publishComment(awemeId: string, text: string, replyId?: string, replyToReplyId?: string): Promise<PublishCommentResponse> {
+  const data = await postJson<Record<string, any>>("/api/app/action/comment", {
+    aweme_id: awemeId, text,
+    reply_id: replyId || "", reply_cid: replyId || "",
+    reply_to_reply_id: replyToReplyId || "",
+  });
+  if (!data.success) {
+    return { success: false, message: String(data.error || data.message || "发表评论失败"), aweme_id: awemeId };
+  }
+  const raw = (data.comment && typeof data.comment === "object") ? data.comment : null;
+  const comment = raw ? {
+    cid: String(raw.cid || raw.id || ""),
+    text: String(raw.text || raw.content || text),
+    create_time: Number(raw.create_time) > 1e12 ? Math.floor(Number(raw.create_time) / 1000)
+      : Number(raw.create_time) || Math.floor(Date.now() / 1000),
+    user: {
+      uid: String(raw.user?.uid || ""),
+      nickname: String(raw.user?.nickname || "我"),
+      avatar_thumb: String(raw.user?.avatar_thumb || raw.user?.avatar || ""),
+      sec_uid: String(raw.user?.sec_uid || ""),
+    },
+    digg_count: Number(raw.digg_count) || 0,
+    user_digged: 0,
+    reply_comment_total: Number(raw.reply_comment_total) || 0,
+    sub_comments: [],
+    status: 1,
+    ip_label: String(raw.ip_label || ""),
+  } : undefined;
+  return { success: true, message: String(data.message || "评论已发表"), aweme_id: awemeId, comment };
 }
 
 export async function getFriendOnlineStatus(..._args: any[]): Promise<FriendOnlineStatusResponse> {
@@ -1033,8 +1071,82 @@ export async function getFriendMessageHistory(..._args: any[]): Promise<FriendMe
   };
 }
 
-export async function getNotices(_payload?: Record<string, unknown>): Promise<NoticesResponse> {
-  return { success: true, message: "通知未接通", notices: [], count: 0, unread_count: 0, cursor: 0, has_more: false };
+export async function getNotices(payload?: Record<string, unknown>): Promise<NoticesResponse> {
+  const count = Number(payload?.count) || 20;
+  const maxTime = payload?.maxTime ?? payload?.cursor ?? "";
+  const data = await api<Record<string, any>>(
+    `/api/app/notices?count=${count}${maxTime ? `&cursor=${encodeURIComponent(String(maxTime))}&max_time=${encodeURIComponent(String(maxTime))}` : ""}`);
+  if (data.success === false) {
+    return { success: false, message: String(data.error || data.message || "获取通知失败"),
+             notices: [], count: 0, unread_count: 0, cursor: 0, has_more: false };
+  }
+  const rawItems: any[] = Array.isArray(data.notices) ? data.notices
+    : Array.isArray(data.items) ? data.items
+    : Array.isArray(data.data) ? data.data : [];
+  const typeMap: Record<string, number> = {
+    like: 1, digg: 1, comment_like: 41, comment: 31, reply: 31,
+    follow: 33, mention: 45, at: 45, collect: 2,
+  };
+  const notices = rawItems.map((r: any, i: number) => {
+    const usersRaw: any[] = Array.isArray(r.users) ? r.users
+      : [r.actor || r.user || r.from_user].filter(Boolean);
+    const typeNum = Number(r.type) || typeMap[String(r.type || r.notice_type || "").toLowerCase()] || 0;
+    const ct = Number(r.create_time ?? r.time ?? r.timestamp) || 0;
+    return {
+      id: String(r.id || r.notice_id || `${typeNum}-${ct}-${i}`),
+      type: typeNum,
+      type_label: String(r.type_label || r.label_text || r.label || ""),
+      create_time: ct > 1e12 ? Math.floor(ct / 1000) : ct,
+      has_read: Boolean(r.has_read ?? r.read),
+      content: String(r.content || r.text || r.comment?.text || ""),
+      merge_count: Number(r.merge_count) || 1,
+      label_text: String(r.label_text || r.type_label || ""),
+      users: usersRaw.map((u: any) => ({
+        uid: String(u.uid || ""),
+        nickname: String(u.nickname || "抖音用户"),
+        sec_uid: String(u.sec_uid || ""),
+        avatar: String(u.avatar || u.avatar_thumb || u.avatar_medium || ""),
+        unique_id: String(u.unique_id || ""),
+        follow_status: Number(u.follow_status) || 0,
+        follower_status: Number(u.follower_status) || 0,
+      })),
+      aweme: (r.aweme || r.video || r.aweme_id) ? {
+        aweme_id: String(r.aweme?.aweme_id || r.video?.aweme_id || r.aweme_id || ""),
+        desc: String(r.aweme?.desc || r.video?.desc || ""),
+        cover: String(r.aweme?.cover || r.aweme?.cover_url || r.video?.cover_url || r.cover || ""),
+      } : null,
+      comment: r.comment ? {
+        cid: String(r.comment.cid || r.comment.id || ""),
+        root_cid: String(r.comment.root_cid || ""),
+        is_sub: Boolean(r.comment.is_sub),
+        text: String(r.comment.text || r.comment.content || ""),
+        digg_count: Number(r.comment.digg_count) || 0,
+        create_time: Number(r.comment.create_time) || 0,
+        user: {
+          uid: String(r.comment.user?.uid || ""),
+          nickname: String(r.comment.user?.nickname || "抖音用户"),
+          sec_uid: String(r.comment.user?.sec_uid || ""),
+          avatar: String(r.comment.user?.avatar || r.comment.user?.avatar_thumb || ""),
+        },
+        reply_to_user: r.comment.reply_to_user ? {
+          uid: String(r.comment.reply_to_user.uid || ""),
+          nickname: String(r.comment.reply_to_user.nickname || ""),
+          sec_uid: String(r.comment.reply_to_user.sec_uid || ""),
+          avatar: String(r.comment.reply_to_user.avatar || r.comment.reply_to_user.avatar_thumb || ""),
+        } : null,
+        reply_to_text: String(r.comment.reply_to_text || ""),
+      } : null,
+    };
+  });
+  return {
+    success: true,
+    message: String(data.message || ""),
+    notices,
+    count: notices.length,
+    unread_count: Number(data.unread_count) || 0,
+    cursor: Number(data.cursor ?? data.next_cursor ?? data.max_time) || 0,
+    has_more: Boolean(data.has_more),
+  };
 }
 
 export async function getFriendChatState(..._args: any[]): Promise<FriendChatStateResponse> {

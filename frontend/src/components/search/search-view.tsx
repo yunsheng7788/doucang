@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from "react";
-import { ArrowUpRight, ChevronLeft, ChevronRight, Clock3, Loader2, Search, ShieldCheck, Trash2, Users, X, Link2 } from "lucide-react";
+import { ArrowUpRight, ChevronLeft, ChevronRight, Clock3, Hash, Loader2, Music, Search, ShieldCheck, Trash2, Users, Video, X, Link2 } from "lucide-react";
 import { motion } from "framer-motion";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
@@ -21,6 +21,8 @@ import {
 import type { UserInfo } from "@/lib/tauri";
 import { cn, formatNumber } from "@/lib/utils";
 import { UserAvatar } from "./user-detail";
+import { SearchExtraPanel, type SearchExtraKind } from "@/components/v12/search-extra";
+import { SubscribeButton } from "@/components/v12/shared";
 
 const HISTORY_PAGE_SIZE = 8;
 const SEARCH_COMPLETION_LIMIT = 6;
@@ -161,51 +163,48 @@ export function SearchView() {
 
   const currentView = useAppStore((s) => s.currentView);
   const setView = useAppStore((s) => s.setView);
-  const currentTab = currentView === "link" ? "link" : "search";
+  const [searchTab, setSearchTab] = useState<"user" | SearchExtraKind>("user");
+  const currentTab = currentView === "link" ? "link" : searchTab;
 
   return (
     <div className="mx-auto flex w-full max-w-[1120px] flex-col gap-5">
-      {/* Tabs Selector */}
-      <div className="flex items-center gap-1.5 p-1 bg-surface-solid border border-border rounded-[12px] self-start mb-2">
-        <button
-          onClick={() => setView("search")}
-          className={cn(
-            "relative flex items-center gap-2 px-4 py-2 rounded-[8px] text-[0.8rem] font-semibold transition-all cursor-pointer",
-            currentTab === "search" ? "text-accent" : "text-text-muted hover:text-text"
-          )}
-        >
-          {currentTab === "search" && (
-            <motion.div
-              layoutId="search-tab-active"
-              className="absolute inset-0 bg-accent/10 rounded-[8px]"
-              transition={{ type: "spring", stiffness: 380, damping: 30 }}
-            />
-          )}
-          <Users className="w-3.5 h-3.5 shrink-0 relative z-10" />
-          <span className="relative z-10">搜索用户</span>
-        </button>
-
-        <button
-          onClick={() => setView("link")}
-          className={cn(
-            "relative flex items-center gap-2 px-4 py-2 rounded-[8px] text-[0.8rem] font-semibold transition-all cursor-pointer",
-            currentTab === "link" ? "text-accent" : "text-text-muted hover:text-text"
-          )}
-        >
-          {currentTab === "link" && (
-            <motion.div
-              layoutId="search-tab-active"
-              className="absolute inset-0 bg-accent/10 rounded-[8px]"
-              transition={{ type: "spring", stiffness: 380, damping: 30 }}
-            />
-          )}
-          <Link2 className="w-3.5 h-3.5 shrink-0 relative z-10" />
-          <span className="relative z-10">解析链接</span>
-        </button>
+      {/* Tabs Selector：用户 / 视频 / 话题 / 音乐 / 解析链接 */}
+      <div className="flex flex-wrap items-center gap-1.5 p-1 bg-surface-solid border border-border rounded-[12px] self-start mb-2">
+        {([
+          { key: "user", label: "用户", icon: Users },
+          { key: "videos", label: "视频", icon: Video },
+          { key: "topics", label: "话题", icon: Hash },
+          { key: "music", label: "音乐", icon: Music },
+          { key: "link", label: "解析链接", icon: Link2 },
+        ] as const).map(({ key, label, icon: Icon }) => (
+          <button
+            key={key}
+            onClick={() => {
+              if (key === "link") setView("link");
+              else { setView("search"); setSearchTab(key); }
+            }}
+            className={cn(
+              "relative flex items-center gap-2 px-4 py-2 rounded-[8px] text-[0.8rem] font-semibold transition-all cursor-pointer",
+              currentTab === key ? "text-accent" : "text-text-muted hover:text-text"
+            )}
+          >
+            {currentTab === key && (
+              <motion.div
+                layoutId="search-tab-active"
+                className="absolute inset-0 bg-accent/10 rounded-[8px]"
+                transition={{ type: "spring", stiffness: 380, damping: 30 }}
+              />
+            )}
+            <Icon className="w-3.5 h-3.5 shrink-0 relative z-10" />
+            <span className="relative z-10">{label}</span>
+          </button>
+        ))}
       </div>
 
       {currentTab === "link" ? (
         <LinkView />
+      ) : currentTab !== "user" ? (
+        <SearchExtraPanel key={currentTab} kind={currentTab} initialKeyword={inputValue} />
       ) : (
         <>
           <section className="rounded-[20px] bg-surface-solid/78 p-5 shadow-[0_18px_52px_rgba(0,0,0,0.16),inset_0_0_0_1px_rgba(255,255,255,0.04)]">
@@ -485,6 +484,14 @@ function UserSearchCard({
       <p className="min-h-[38px] text-[0.76rem] leading-relaxed text-text-secondary line-clamp-2">
         {user.signature || "这个用户还没有填写简介"}
       </p>
+
+      <div className="mt-3 flex items-center justify-between gap-2">
+        <span className="text-[0.7rem] text-text-muted">点击卡片进入主页</span>
+        <SubscribeButton user={{
+          sec_uid: user.sec_uid, uid: user.uid, nickname: user.nickname,
+          avatar: user.avatar_thumb || user.avatar_medium, unique_id: user.unique_id,
+        }} />
+      </div>
     </motion.div>
   );
 }

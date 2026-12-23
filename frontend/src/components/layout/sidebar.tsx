@@ -21,6 +21,10 @@ import {
   Bell,
   Activity,
   Mic,
+  Radar,
+  LibraryBig,
+  Newspaper,
+  BellRing,
   PanelLeftClose,
   PanelLeftOpen,
 } from "lucide-react";
@@ -38,9 +42,13 @@ const navItems: NavItem[] = [
   { id: "search", label: "搜索", icon: Search },
   { id: "user", label: "用户主页", icon: UserRound },
   { id: "recommended", label: "推荐视频", icon: Sparkles },
+  { id: "following-feed", label: "关注动态", icon: Newspaper },
+  { id: "subscriptions", label: "订阅监控", icon: Radar },
   { id: "downloads", label: "我的下载", icon: FolderOpen },
+  { id: "library", label: "本地媒体库", icon: LibraryBig },
   { id: "liked", label: "点赞视频", icon: Heart },
   { id: "collected", label: "收藏视频", icon: Star },
+  { id: "inbox", label: "通知与私信", icon: BellRing },
   { id: "capture", label: "语音条一键获取", icon: Mic },
   { id: "settings", label: "设置", icon: Settings },
 ];
@@ -245,7 +253,7 @@ export function Sidebar() {
       <nav
         className={cn(
           "flex-1 flex flex-col gap-1 overflow-visible px-[14px]",
-          isCollapsed && "items-center"
+          isCollapsed ? "items-center" : "overflow-y-auto"
         )}
       >
         <div className={cn("mb-2 flex h-8 shrink-0 items-center", isCollapsed ? "justify-center" : "justify-between px-[3px]")}>
@@ -288,10 +296,10 @@ export function Sidebar() {
               title={item.label}
               aria-label={item.label}
               className={cn(
-                "group relative flex h-[42px] items-center rounded-[14px] text-left transition-[background-color,color,box-shadow,transform] duration-[var(--duration-fast)] ease-[var(--ease-spring)] cursor-pointer hover:translate-x-[2px] active:scale-[0.98]",
+                "group relative flex h-[38px] shrink-0 items-center rounded-[13px] text-left transition-[background-color,color,box-shadow,transform] duration-[var(--duration-fast)] ease-[var(--ease-spring)] cursor-pointer hover:translate-x-[2px] active:scale-[0.98]",
                 isCollapsed ? "w-[44px] justify-center px-0" : "w-full gap-3 px-[13px]",
                 isActive
-                  ? "bg-gradient-to-r from-accent-soft via-accent-soft to-transparent text-accent shadow-[inset_3px_0_0_var(--color-accent),0_8px_24px_rgba(254,44,85,0.10)]"
+                  ? "bg-gradient-to-r from-accent-soft via-accent-soft to-transparent text-accent shadow-[inset_3px_0_0_var(--color-accent),0_8px_24px_var(--color-accent-soft)]"
                   : "text-text-muted hover:text-text hover:bg-surface-raised"
               )}
             >
@@ -314,6 +322,11 @@ export function Sidebar() {
               {item.id === "friends-status" && friendUnreadCount > 0 && (
                 <Badge variant="default" size="sm" className={cn(isCollapsed ? "absolute -right-1 -top-1" : "ml-auto")}>
                   {friendUnreadCount > 99 ? "99+" : friendUnreadCount}
+                </Badge>
+              )}
+              {item.id === "inbox" && noticeUnreadCount + friendUnreadCount > 0 && (
+                <Badge variant="default" size="sm" className={cn(isCollapsed ? "absolute -right-1 -top-1" : "ml-auto")}>
+                  {noticeUnreadCount + friendUnreadCount > 99 ? "99+" : noticeUnreadCount + friendUnreadCount}
                 </Badge>
               )}
               {item.id === "notices" && noticeUnreadCount > 0 && (

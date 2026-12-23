@@ -18,6 +18,8 @@ import {
 } from "lucide-react";
 import { cn, formatNumber, formatTime } from "@/lib/utils";
 import { copyTextToClipboard, mediaProxyUrl, type VideoInfo } from "@/lib/tauri";
+import { VideoWriteButtons } from "@/components/v12/shared";
+import { CommentSection } from "@/components/v12/comment-tools";
 import {
   collectVideoMedia,
   getMediaProxyType,
@@ -234,6 +236,8 @@ export function VideoDetailModal({ video, open, onOpenChange, onDownload }: Vide
                   {video.desc}
                 </p>
 
+                <VideoWriteButtons video={video} />
+
                 {stats && (
                   <div className="flex items-center justify-between rounded-xl border border-white/[0.04] bg-white/[0.02] px-4 py-2">
                     {statItems.map((stat) => (
@@ -249,6 +253,8 @@ export function VideoDetailModal({ video, open, onOpenChange, onDownload }: Vide
                     ))}
                   </div>
                 )}
+
+                <CommentSection awemeId={video.aweme_id} />
 
                 {mediaLinks.length > 0 && (
                   <div className="w-full max-w-full min-w-0 overflow-hidden">

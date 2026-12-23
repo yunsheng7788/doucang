@@ -1,7 +1,7 @@
 import type { CollectedMixItem, VideoInfo } from "@/lib/tauri";
 import { VIDEO_CARD_GRID_CLASS } from "@/components/search/video-card";
 
-export type CollectedTab = "videos" | "mixes";
+export type CollectedTab = "videos" | "mixes" | "folders";
 
 export const PAGE_SIZE = 20;
 export const ORIGINAL_VIDEO_GRID_CLASS = VIDEO_CARD_GRID_CLASS;

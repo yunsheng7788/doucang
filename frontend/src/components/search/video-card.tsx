@@ -1,6 +1,9 @@
 import { motion } from "framer-motion";
-import type { MouseEvent as ReactMouseEvent } from "react";
-import { Clock, Download, Eye, Heart, Star, UserRound } from "lucide-react";
+import { useEffect, useState, type MouseEvent as ReactMouseEvent, type ReactNode } from "react";
+import { Clock, Download, Eye, Heart, Loader2, Star, UserCheck, UserPlus, UserRound } from "lucide-react";
+import { actionCollect, actionFollow, actionLike } from "@/lib/v12-api";
+import { toastErr, toastOk } from "@/components/v12/shared";
+import { useAppStore } from "@/stores/app-store";
 import { VideoCover } from "@/components/media/video-cover";
 import { cancelVideoPrewarm, prewarmVideoForPlayback } from "@/lib/media-prewarm";
 import { cn, formatDuration, formatTime } from "@/lib/utils";
@@ -17,6 +20,8 @@ interface VideoCardProps {
   authorLoading?: boolean;
   selected?: boolean;
   animate?: boolean;
+  /** 卡片右上角自定义覆盖层（如自己作品的管理菜单） */
+  overlay?: ReactNode;
 }
 
 export const VIDEO_CARD_GRID_CLASS = "grid grid-cols-[repeat(auto-fill,minmax(210px,1fr))] gap-3";
@@ -34,7 +39,41 @@ export function VideoCard({
   authorLoading,
   selected,
   animate = false,
+  overlay,
 }: VideoCardProps) {
+  const currentSecUid = useAppStore((s) => s.currentSecUid);
+  const [liked, setLiked] = useState(Boolean(video.is_liked));
+  const [collected, setCollected] = useState(Boolean(video.is_collected));
+  const [following, setFollowing] = useState(
+    Boolean(video.author?.is_follow) || (video.author?.follow_status || 0) > 0
+  );
+  const [writeBusy, setWriteBusy] = useState("");
+  useEffect(() => {
+    setLiked(Boolean(video.is_liked));
+    setCollected(Boolean(video.is_collected));
+    setFollowing(Boolean(video.author?.is_follow) || (video.author?.follow_status || 0) > 0);
+  }, [video.aweme_id, video.is_liked, video.is_collected, video.author?.is_follow, video.author?.follow_status]);
+  const isSelfVideo = Boolean(video.author?.sec_uid && currentSecUid && video.author.sec_uid === currentSecUid);
+
+  const runWrite = async (
+    event: ReactMouseEvent, key: string,
+    fn: () => Promise<{ message?: unknown }>,
+    apply: () => void, revert: () => void, okMsg: string
+  ) => {
+    event.stopPropagation();
+    if (writeBusy) return;
+    setWriteBusy(key);
+    apply();
+    try {
+      const res = await fn();
+      toastOk(res?.message ? String(res.message) : okMsg);
+    } catch (e) {
+      revert();
+      toastErr(e);
+    } finally {
+      setWriteBusy("");
+    }
+  };
   const Card = animate ? motion.div : "div";
   const authorLabel = video.author?.nickname ? `@${video.author.nickname}` : "";
   const authorAvatar = video.author?.avatar_thumb || video.author?.avatar_medium;
@@ -101,14 +140,14 @@ export function VideoCard({
         showStats={false}
       />
 
-      {(video.is_liked || video.is_collected) && (
+      {(liked || collected) && (
         <div className="pointer-events-none absolute left-2 top-2 z-10 flex gap-1">
-          {video.is_liked && (
+          {liked && (
             <span className="flex h-7 w-7 items-center justify-center rounded-full border border-white/20 bg-black/55 text-accent shadow-sm backdrop-blur-md" title="已点赞">
               <Heart className="h-3.5 w-3.5 fill-current" />
             </span>
           )}
-          {video.is_collected && (
+          {collected && (
             <span className="flex h-7 w-7 items-center justify-center rounded-full border border-white/20 bg-black/55 text-warning shadow-sm backdrop-blur-md" title="已收藏">
               <Star className="h-3.5 w-3.5 fill-current" />
             </span>
@@ -161,6 +200,8 @@ export function VideoCard({
         </div>
       </div>
 
+      {overlay && <div className="absolute right-2.5 top-2.5 z-30">{overlay}</div>}
+
       <div
         className="absolute right-2.5 top-11 z-20 flex flex-col overflow-hidden rounded-full border border-white/14 bg-black/35 p-0.5 shadow-[0_14px_34px_rgba(0,0,0,0.24)] ring-1 ring-black/15 backdrop-blur-xl transition-[opacity,transform] duration-[var(--duration-base)] ease-[var(--ease-spring)] sm:translate-x-1 sm:opacity-0 sm:group-hover:translate-x-0 sm:group-hover:opacity-100 sm:group-focus-within:translate-x-0 sm:group-focus-within:opacity-100"
         aria-label="视频操作"
@@ -199,6 +240,47 @@ export function VideoCard({
         >
           <Download className="h-3.5 w-3.5" />
         </button>
+        <button
+          type="button"
+          className={cn(actionButtonClass, liked && "text-accent")}
+          disabled={Boolean(writeBusy)}
+          title={liked ? "取消点赞" : "点赞"}
+          aria-label={liked ? "取消点赞" : "点赞"}
+          onClick={(event) => void runWrite(event, "like",
+            () => actionLike(video.aweme_id, !liked),
+            () => setLiked(!liked), () => setLiked(liked),
+            liked ? "已取消点赞" : "已点赞")}
+        >
+          {writeBusy === "like" ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Heart className={cn("h-3.5 w-3.5", liked && "fill-current")} />}
+        </button>
+        <button
+          type="button"
+          className={cn(actionButtonClass, collected && "text-warning")}
+          disabled={Boolean(writeBusy)}
+          title={collected ? "取消收藏" : "收藏"}
+          aria-label={collected ? "取消收藏" : "收藏"}
+          onClick={(event) => void runWrite(event, "collect",
+            () => actionCollect(video.aweme_id, !collected),
+            () => setCollected(!collected), () => setCollected(collected),
+            collected ? "已取消收藏" : "已收藏")}
+        >
+          {writeBusy === "collect" ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Star className={cn("h-3.5 w-3.5", collected && "fill-current")} />}
+        </button>
+        {!isSelfVideo && video.author && (
+          <button
+            type="button"
+            className={cn(actionButtonClass, following && "text-success")}
+            disabled={Boolean(writeBusy)}
+            title={following ? "取消关注作者" : "关注作者"}
+            aria-label={following ? "取消关注作者" : "关注作者"}
+            onClick={(event) => void runWrite(event, "follow",
+              () => actionFollow({ uid: video.author.uid, sec_uid: video.author.sec_uid }, !following),
+              () => setFollowing(!following), () => setFollowing(following),
+              following ? "已取消关注" : "已关注作者")}
+          >
+            {writeBusy === "follow" ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : following ? <UserCheck className="h-3.5 w-3.5" /> : <UserPlus className="h-3.5 w-3.5" />}
+          </button>
+        )}
       </div>
     </Card>
   );

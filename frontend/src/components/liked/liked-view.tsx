@@ -29,6 +29,7 @@ import { useAppStore, useDownloadStore, useLogStore } from "@/stores/app-store";
 import { useSearchStore } from "@/stores/search-store";
 import { downloadUserVideos, mediaProxyUrl, type UserInfo, type VideoInfo } from "@/lib/tauri";
 import { videoAuthorToUserInfo } from "@/lib/video-author";
+import { SubscribeButton } from "@/components/v12/shared";
 import { cn, formatNumber } from "@/lib/utils";
 
 type LikedTab = "videos" | "authors";
@@ -503,7 +504,7 @@ function LikedAuthorsPanel({
                   ))}
                 </div>
 
-                <div className="grid grid-cols-2 gap-2 mt-4">
+                <div className="grid grid-cols-3 gap-2 mt-4">
                   <Button
                     variant="info-outline"
                     size="sm"
@@ -513,6 +514,10 @@ function LikedAuthorsPanel({
                     {viewing ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Sparkles className="w-3.5 h-3.5" />}
                     查看作品
                   </Button>
+                  <SubscribeButton user={{
+                    sec_uid: author.sec_uid, uid: author.uid, nickname: author.nickname,
+                    avatar: author.avatar_thumb || author.avatar_medium, unique_id: author.unique_id,
+                  }} className="w-full px-2" />
                   <Button
                     variant="default"
                     size="sm"

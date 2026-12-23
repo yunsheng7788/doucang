@@ -7,7 +7,8 @@ import { VideoGridSkeleton, VirtualVideoGrid } from "./virtual-video-grid";
 import { VideoDetailModal } from "@/components/modals/video-detail";
 import { FullscreenPlayer } from "@/components/player/lazy-fullscreen-player";
 import { useDownloads } from "@/hooks/use-downloads";
-import { useDownloadStore, useLogStore } from "@/stores/app-store";
+import { useAppStore, useDownloadStore, useLogStore } from "@/stores/app-store";
+import { WorkMenuButton } from "@/components/v12/profile-manage";
 import { useSearchStore } from "@/stores/search-store";
 import { formatNumber } from "@/lib/utils";
 import { downloadUserVideos, type VideoInfo } from "@/lib/tauri";
@@ -23,6 +24,8 @@ export function VideoGrid() {
   const loadVideos = useSearchStore((s) => s.loadVideos);
   const loadMore = useSearchStore((s) => s.loadMore);
   const { downloadVideo, downloadBatch } = useDownloads();
+  const currentSecUid = useAppStore((s) => s.currentSecUid);
+  const isOwnProfile = Boolean(currentUser && currentSecUid && currentUser.sec_uid === currentSecUid);
   const addLog = useLogStore((s) => s.addLog);
   const updateTask = useDownloadStore((s) => s.updateTask);
   const [detailVideo, setDetailVideo] = useState<VideoInfo | null>(null);
@@ -190,6 +193,16 @@ export function VideoGrid() {
               onAuthor={(item) => void openAuthor(item)}
               authorLoadingId={authorLoadingId}
               selectedIds={selectedIds}
+              renderOverlay={isOwnProfile ? (video) => (
+                <WorkMenuButton
+                  video={video}
+                  onRemoved={(awemeId) => {
+                    useSearchStore.setState((state) => ({
+                      videos: state.videos.filter((v) => v.aweme_id !== awemeId),
+                    }));
+                  }}
+                />
+              ) : undefined}
               hasMore={hasMore}
               loadingMore={loadingMore || loadingVideos}
               onLoadMore={() => void loadMore()}

@@ -1,4 +1,4 @@
-import { memo, useEffect, useMemo, useRef, useState } from "react";
+import { memo, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { motion } from "framer-motion";
 import { VideoCard, VIDEO_CARD_GRID_CLASS, VIDEO_CARD_HEIGHT_CLASS } from "@/components/search/video-card";
 import type { VideoInfo } from "@/lib/tauri";
@@ -54,6 +54,7 @@ interface VirtualVideoGridProps {
   loadingMore?: boolean;
   onLoadMore?: () => void;
   loadMoreRootMargin?: string;
+  renderOverlay?: (video: VideoInfo) => ReactNode;
 }
 
 export const VirtualVideoGrid = memo(function VirtualVideoGrid({
@@ -69,6 +70,7 @@ export const VirtualVideoGrid = memo(function VirtualVideoGrid({
   loadingMore = false,
   onLoadMore,
   loadMoreRootMargin = "520px 0px",
+  renderOverlay,
 }: VirtualVideoGridProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const loadMoreRef = useRef<HTMLDivElement | null>(null);
@@ -174,6 +176,7 @@ export const VirtualVideoGrid = memo(function VirtualVideoGrid({
                 onAuthor={onAuthor}
                 authorLoading={authorLoadingId === video.aweme_id}
                 selected={selectedIds?.has(video.aweme_id)}
+                overlay={renderOverlay?.(video)}
               />
             );
           })}

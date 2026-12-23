@@ -170,9 +170,12 @@ def _pooled_fetch(url, method, headers, body):
             try: conn.close()
             except Exception: pass
 
-def api_request(path, params, cookie, method="GET", data=None, referer=None, host=None):
+def api_request(path, params, cookie, method="GET", data=None, referer=None, host=None,
+                extra_headers=None, gated=None, raw_body=None):
     """抖音 Web 接口，带 a_bogus 签名；门禁端点再补 websign。
-    签名实现来自 jiji262/douyin-downloader（MIT），见 signing/ 目录。"""
+    签名实现来自 jiji262/douyin-downloader（MIT），见 signing/ 目录。
+    v1.2.0：extra_headers 供写操作注入 bd-ticket-guard/csrf 头；
+    gated 显式指定是否走 websign 门禁签名；raw_body 供头像 multipart 上传。"""
     from signing.abogus import ABogus, BrowserFingerprintGenerator
     from signing.websign import sign_web_url, uifid_from_cookies, VERIFY_FP_COOKIE_KEY
     cookies = parse_cookie(cookie)
@@ -190,7 +193,7 @@ def api_request(path, params, cookie, method="GET", data=None, referer=None, hos
             "round_trip_time": "200", "support_h265": "1", "support_dash": "1",
             "uifid": "", "msToken": cookies.get("msToken", "")}
     base.update(params)
-    gated = path in GATED_PATHS
+    gated = (path in GATED_PATHS) if gated is None else gated
     uifid = uifid_from_cookies(cookies) if gated else ""
     if uifid:
         base["uifid"] = uifid
@@ -207,8 +210,11 @@ def api_request(path, params, cookie, method="GET", data=None, referer=None, hos
         url = sign_web_url(url, uifid=uifid,
                            verify_fp=cookies.get(VERIFY_FP_COOKIE_KEY, ""))
         headers["uifid"] = uifid
-    req_data = body_str.encode() if method == "POST" else None
-    if method == "POST":
+    if extra_headers:
+        headers.update(extra_headers)
+    req_data = raw_body if raw_body is not None else (
+        body_str.encode() if method == "POST" else None)
+    if method == "POST" and "Content-Type" not in headers:
         headers["Content-Type"] = "application/x-www-form-urlencoded"
     try:
         status, body = _pooled_fetch(url, method, headers, req_data)
@@ -1376,7 +1382,7 @@ def remove_failed(aweme_id):
 
 
 # ---------- better-douyin 界面契约（contracts.ts 形状） ----------
-APP_VERSION = "1.1.6"
+APP_VERSION = "1.2.0"
 
 def _first_url(obj):
     if isinstance(obj, dict):
@@ -1760,6 +1766,15 @@ def qr_login_poll(sid):
     return sess
 
 
+# ---------- v1.2.0 新功能模块（订阅/媒体库/写操作/主页/通知/搜索增强等） ----------
+try:
+    import features_v120 as _f120
+    _f120.init(globals())
+    _f120_error = ""
+except Exception as _e:  # 模块缺失/损坏时不拖垮主功能，新接口明确报错
+    _f120 = None
+    _f120_error = str(_e)
+
 # ---------- Web 服务 ----------
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"  # 本地 keep-alive，封面/接口复用连接
@@ -2113,6 +2128,13 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send_json({"items": get_library()})
             if path == "/api/tasks":
                 return self.send_json({"tasks": tasks})
+            if path.startswith("/api/app/"):
+                if _f120 is None:
+                    return self.fail(ValueError(
+                        "v1.2.0 功能模块不可用：" + _f120_error))
+                result = _f120.handle_get(path, query)
+                if result is not None:
+                    return self.send_json(result)
             if path.startswith("/api/"):
                 return self.send_json({"success": False, "message": "not found"}, 404)
             return self.serve_static(path)
@@ -2125,6 +2147,30 @@ class Handler(BaseHTTPRequestHandler):
             body = self.read_json()
             cfg = get_config()
             cookie = current_cookie(cfg)
+            if path.startswith("/api/app/"):
+                if _f120 is not None:
+                    result = _f120.handle_post(path, body)
+                    if result is not None:
+                        return self.send_json(result)
+                elif path in ("/api/app/subscriptions/add",
+                              "/api/app/subscriptions/remove",
+                              "/api/app/subscriptions/settings",
+                              "/api/app/subscriptions/check-now",
+                              "/api/app/library/delete",
+                              "/api/app/library/duplicates/clean",
+                              "/api/app/action/like", "/api/app/action/collect",
+                              "/api/app/action/follow",
+                              "/api/app/action/comment",
+                              "/api/app/profile/edit",
+                              "/api/app/profile/work-action",
+                              "/api/app/collections/create",
+                              "/api/app/collections/rename",
+                              "/api/app/collections/move",
+                              "/api/app/collections/download",
+                              "/api/app/comments/export",
+                              "/api/app/comments/images-download"):
+                    return self.fail(ValueError(
+                        "v1.2.0 功能模块不可用：" + _f120_error))
             if path == "/api/app/config":
                 save_app_config(body)
                 return self.send_json({"success": True, "message": "已保存", "config": app_config()})

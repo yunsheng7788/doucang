@@ -20,6 +20,10 @@ const FriendsStatusView = lazy(() => import("@/components/friends/friends-status
 const NoticesView = lazy(() => import("@/components/notices/notices-view").then((module) => ({ default: module.NoticesView })));
 const CaptureView = lazy(() => import("@/components/capture/capture-view").then((module) => ({ default: module.CaptureView })));
 const AutomationView = lazy(() => import("@/components/automation/automation-view").then((module) => ({ default: module.AutomationView })));
+const SubscriptionsView = lazy(() => import("@/components/v12/subscriptions-view").then((module) => ({ default: module.SubscriptionsView })));
+const LibraryView = lazy(() => import("@/components/v12/library-view").then((module) => ({ default: module.LibraryView })));
+const FollowingFeedView = lazy(() => import("@/components/v12/following-feed-view").then((module) => ({ default: module.FollowingFeedView })));
+const InboxView = lazy(() => import("@/components/v12/inbox-view").then((module) => ({ default: module.InboxView })));
 
 
 
@@ -45,6 +49,10 @@ const VIEWS = [
   { id: "collected", scroll: true },
   { id: "friends-status", scroll: false },
   { id: "notices", scroll: false },
+  { id: "subscriptions", scroll: true },
+  { id: "library", scroll: true },
+  { id: "following-feed", scroll: true },
+  { id: "inbox", scroll: true },
   { id: "automation", scroll: true },
   { id: "capture", scroll: true },
   { id: "settings", scroll: true },
@@ -179,6 +187,38 @@ function renderView(view: string) {
         <motion.div key="notices" {...variants} transition={transition} className="box-border h-full min-h-0 pt-2 pb-0 px-4">
           <LazyView compact>
             <NoticesView />
+          </LazyView>
+        </motion.div>
+      );
+    case "subscriptions":
+      return (
+        <motion.div key="subscriptions" {...variants} transition={transition} className="p-6">
+          <LazyView>
+            <SubscriptionsView />
+          </LazyView>
+        </motion.div>
+      );
+    case "library":
+      return (
+        <motion.div key="library" {...variants} transition={transition} className="p-6">
+          <LazyView>
+            <LibraryView />
+          </LazyView>
+        </motion.div>
+      );
+    case "following-feed":
+      return (
+        <motion.div key="following-feed" {...variants} transition={transition} className="p-6">
+          <LazyView>
+            <FollowingFeedView />
+          </LazyView>
+        </motion.div>
+      );
+    case "inbox":
+      return (
+        <motion.div key="inbox" {...variants} transition={transition} className="p-6">
+          <LazyView>
+            <InboxView />
           </LazyView>
         </motion.div>
       );
