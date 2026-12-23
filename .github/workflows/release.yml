@@ -31,6 +31,11 @@ jobs:
           if (-not (Test-Path $makensis)) {
             $makensis = (Get-Command makensis -ErrorAction Stop).Source
           }
+          # NSIS Unicode 要求脚本带 UTF-8 BOM，否则按 ANSI 读中文乱码；缺失时自动补
+          $nsi = [IO.File]::ReadAllBytes("installer.nsi")
+          if ($nsi.Length -lt 3 -or $nsi[0] -ne 0xEF -or $nsi[1] -ne 0xBB -or $nsi[2] -ne 0xBF) {
+            [IO.File]::WriteAllBytes("installer.nsi", [byte[]](0xEF,0xBB,0xBF) + $nsi)
+          }
           & $makensis /V2 "/DEXE_PATH=dist-exe\DouCang.exe" "/DOUT_FILE=DouCang-Setup.exe" installer.nsi
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           if (-not (Test-Path "DouCang-Setup.exe")) { throw "DouCang-Setup.exe 未生成" }

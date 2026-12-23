@@ -1,4 +1,4 @@
-; 抖藏 DouCang 安装包（NSIS）
+﻿; 抖藏 DouCang 安装包（NSIS）
 ; 布局：安装目录根下 DouCang.exe + uninstall.exe 并排，
 ; 配置文件运行时统一生成在 data\ 子文件夹，下载视频在 downloads\。
 ; 构建：makensis /DEXE_PATH=dist-exe\DouCang.exe /DOUT_FILE=DouCang-Setup.exe installer.nsi
@@ -13,7 +13,7 @@ Unicode True
   !define OUT_FILE "DouCang-Setup.exe"
 !endif
 !define APP_NAME "抖藏 DouCang"
-!define APP_VERSION "1.1.3"
+!define APP_VERSION "1.1.5"
 !define PUBLISHER "yunsheng7788"
 !define UNINST_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\DouCang"
 
@@ -26,7 +26,7 @@ RequestExecutionLevel user
 SetCompressor /SOLID lzma
 BrandingText "抖藏 DouCang · 非商用许可 · 仅供个人下载交流学习"
 
-VIProductVersion "1.1.3.0"
+VIProductVersion "${APP_VERSION}.0"
 VIAddVersionKey "ProductName" "DouCang"
 VIAddVersionKey "FileDescription" "抖藏 DouCang 安装程序"
 VIAddVersionKey "FileVersion" "${APP_VERSION}"
