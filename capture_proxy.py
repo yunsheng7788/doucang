@@ -227,6 +227,15 @@ class CaptureManager:
         self.audios = []         # 已提取条目（含文件路径/状态）
         self.seen_urls = set()
         self.error = ""
+        # 一键向导状态
+        self.auto_stop = True
+        self.auto_stopped = False
+        self.phone_ip = ""
+        self.phone_connected_at = 0
+        self.cert_downloaded_at = 0
+        self.last_traffic_at = 0
+        self.last_audio_at = 0
+        self._watcher = None
 
     # ---------- 状态 ----------
     def status(self):
@@ -244,7 +253,64 @@ class CaptureManager:
                 "locked_hosts": [h for h, v in hosts if v.get("locked")],
                 "audios": list(reversed(self.audios[-100:])),
                 "audio_count": len(self.audios),
+                "wizard": self._wizard_locked(),
             }
+
+    def _wizard_locked(self):
+        """一键向导五步状态（调用方需持锁或接受近似值）。"""
+        now = int(time.time())
+        running = self.server is not None
+        cert_trusted = any(v.get("mitm_ok") for v in self.hosts.values())
+        douyin_seen = any(
+            any(h == suf or h.endswith("." + suf) for suf in MITM_SUFFIXES)
+            for h in self.hosts)
+        done = sum(1 for a in self.audios if a.get("status") == "done")
+        steps = [
+            {"key": "started", "label": "抓包已启动（后台自动）",
+             "done": running or self.auto_stopped},
+            {"key": "phone", "label": "手机已连接",
+             "done": bool(self.phone_connected_at)},
+            {"key": "cert", "label": "证书已信任（解密成功）",
+             "done": cert_trusted},
+            {"key": "douyin", "label": "已捕获抖音流量",
+             "done": douyin_seen},
+            {"key": "audio", "label": f"已提取 {done} 条语音条原声",
+             "done": done > 0},
+        ]
+        hint = ""
+        if self.auto_stopped:
+            hint = "已自动停止抓包，可以把手机 WiFi 代理改回关闭了。"
+        elif running and not self.phone_connected_at and \
+                now - self.started_at > 90:
+            hint = ("超过 90 秒还没等到手机流量：确认手机和电脑同一 WiFi、"
+                    "WiFi 代理已填上方 IP:端口、Windows 防火墙已允许专用网络。")
+        elif running and self.phone_connected_at and not cert_trusted and \
+                any(v.get("locked") for v in self.hosts.values()):
+            hint = ("手机已连上但解密失败：先扫码装证书并开启完全信任；"
+                    "若已信任仍失败，说明抖音 App 证书锁定，需走安卓模拟器路线。")
+        elif running and cert_trusted and not douyin_seen:
+            hint = "证书已信任，打开抖音 App 进带语音条的评论区播放即可。"
+        return {
+            "steps": steps, "hint": hint,
+            "phone_ip": self.phone_ip,
+            "cert_downloaded": bool(self.cert_downloaded_at),
+            "auto_stop": self.auto_stop,
+            "auto_stopped": self.auto_stopped,
+            "last_traffic_at": self.last_traffic_at,
+        }
+
+    def note_client(self, ip):
+        if not ip or ip in ("127.0.0.1", "::1"):
+            return
+        with self.lock:
+            self.phone_ip = ip
+            if not self.phone_connected_at:
+                self.phone_connected_at = int(time.time())
+            self.last_traffic_at = int(time.time())
+
+    def note_cert_download(self):
+        with self.lock:
+            self.cert_downloaded_at = int(time.time())
 
     def note_host(self, host, mitm_ok=None, locked=False):
         with self.lock:
@@ -257,13 +323,19 @@ class CaptureManager:
                 h["locked"] = False
             if locked and not h["mitm_ok"]:
                 h["locked"] = True
+            self.last_traffic_at = int(time.time())
 
     # ---------- 启停 ----------
-    def start(self, port=8899, mitm=True):
+    def start(self, port=8899, mitm=True, auto_port=False, auto_stop=True):
         if self.server is not None:
             return self.status()
         self.port = int(port or 8899)
         self.mitm = bool(mitm)
+        self.auto_stop = bool(auto_stop)
+        self.auto_stopped = False
+        self.phone_connected_at = 0
+        self.cert_downloaded_at = 0
+        self.last_traffic_at = 0
         self.error = ""
         if self.mitm and self.ca is None:
             try:
@@ -281,16 +353,40 @@ class CaptureManager:
         class Server(socketserver.ThreadingMixIn, socketserver.TCPServer):
             daemon_threads = True
             allow_reuse_address = True
-        try:
-            self.server = Server(("0.0.0.0", self.port), Handler)
-        except OSError as e:
-            self.server = None
-            raise ValueError(f"端口 {self.port} 启动失败（可能被占用）：{e}")
+        last_err = None
+        candidates = [self.port + i for i in range(20)] if auto_port else [self.port]
+        for cand in candidates:
+            try:
+                self.server = Server(("0.0.0.0", cand), Handler)
+                self.port = cand
+                break
+            except OSError as e:
+                last_err = e
+                self.server = None
+        if self.server is None:
+            raise ValueError(f"端口 {candidates[0]} 启动失败（可能被占用）：{last_err}")
         self.started_at = int(time.time())
         self.thread = threading.Thread(target=self.server.serve_forever,
                                        kwargs={"poll_interval": 0.3}, daemon=True)
         self.thread.start()
+        if self.auto_stop:
+            self._watcher = threading.Thread(target=self._auto_stop_watch,
+                                             daemon=True)
+            self._watcher.start()
         return self.status()
+
+    def _auto_stop_watch(self):
+        """捕获到语音条且 60 秒无新流量 -> 自动停止抓包。"""
+        while self.server is not None:
+            time.sleep(5)
+            with self.lock:
+                done = any(a.get("status") == "done" for a in self.audios)
+                idle = int(time.time()) - max(self.last_traffic_at,
+                                              self.last_audio_at)
+            if done and self.last_traffic_at and idle >= 60:
+                self.auto_stopped = True
+                self.stop()
+                return
 
     def stop(self):
         if self.server is not None:
@@ -351,6 +447,8 @@ class CaptureManager:
                     n += 1
                 target.write_bytes(data)
                 record.update(status="done", file=str(target), size=len(data))
+                with self.lock:
+                    self.last_audio_at = int(time.time())
                 return
             except Exception as e:
                 last_err = str(e)
@@ -451,6 +549,10 @@ class _ProxyHandler(socketserver.BaseRequestHandler):
     def handle(self):
         self.request.settimeout(60)
         try:
+            self.manager.note_client(self.client_address[0])
+        except Exception:
+            pass
+        try:
             f = self.request.makefile("rb")
             first, headers, raw = _read_headers(f)
             if not first:
@@ -475,6 +577,7 @@ class _ProxyHandler(socketserver.BaseRequestHandler):
     def _serve_local(self, path):
         mgr = self.manager
         if path.startswith("/cert"):
+            mgr.note_cert_download()
             try:
                 pem = mgr.ca_pem()
             except Exception as e:

@@ -41,7 +41,7 @@ const navItems: NavItem[] = [
   { id: "downloads", label: "我的下载", icon: FolderOpen },
   { id: "liked", label: "点赞视频", icon: Heart },
   { id: "collected", label: "收藏视频", icon: Star },
-  { id: "capture", label: "语音抓包", icon: Mic },
+  { id: "capture", label: "语音条一键获取", icon: Mic },
   { id: "settings", label: "设置", icon: Settings },
 ];
 

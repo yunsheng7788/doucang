@@ -1376,7 +1376,7 @@ def remove_failed(aweme_id):
 
 
 # ---------- better-douyin 界面契约（contracts.ts 形状） ----------
-APP_VERSION = "1.1.3"
+APP_VERSION = "1.1.4"
 
 def _first_url(obj):
     if isinstance(obj, dict):
@@ -2376,6 +2376,15 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send_json({"success": True,
                                        "message": "抓包已启动，手机 WiFi 代理填 "
                                                   f"{st['lan_ip']} 端口 {st['port']}", **st})
+            if path == "/api/app/capture/oneclick":
+                if capture_manager is None:
+                    return self.fail(ValueError("抓包模块不可用：" + _capture_import_error))
+                st = capture_manager.start(8899, True, auto_port=True,
+                                           auto_stop=body.get("auto_stop", True))
+                return self.send_json({"success": True,
+                                       "message": "一键获取已启动：手机 WiFi 代理填 "
+                                                  f"{st['lan_ip']} 端口 {st['port']}，"
+                                                  "然后打开抖音评论区播放语音条", **st})
             if path == "/api/app/capture/stop":
                 if capture_manager is None:
                     return self.fail(ValueError("抓包模块不可用：" + _capture_import_error))
