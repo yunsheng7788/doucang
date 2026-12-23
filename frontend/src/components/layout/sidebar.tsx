@@ -286,10 +286,10 @@ export function Sidebar() {
               title={item.label}
               aria-label={item.label}
               className={cn(
-                "group relative flex h-[42px] items-center rounded-[14px] text-left transition-[background-color,color,box-shadow,transform] duration-[var(--duration-fast)] ease-[var(--ease-spring)] cursor-pointer",
+                "group relative flex h-[42px] items-center rounded-[14px] text-left transition-[background-color,color,box-shadow,transform] duration-[var(--duration-fast)] ease-[var(--ease-spring)] cursor-pointer hover:translate-x-[2px] active:scale-[0.98]",
                 isCollapsed ? "w-[44px] justify-center px-0" : "w-full gap-3 px-[13px]",
                 isActive
-                  ? "bg-accent-soft text-accent shadow-[0_8px_24px_rgba(254,44,85,0.10)]"
+                  ? "bg-gradient-to-r from-accent-soft via-accent-soft to-transparent text-accent shadow-[inset_3px_0_0_var(--color-accent),0_8px_24px_rgba(254,44,85,0.10)]"
                   : "text-text-muted hover:text-text hover:bg-surface-raised"
               )}
             >

@@ -45,7 +45,7 @@ export function surfaceClassName({
     "transition-[background-color,border-color,box-shadow,transform,opacity] duration-[var(--duration-base)] ease-[var(--ease-spring)]",
     densityClasses[density],
     toneClasses[tone],
-    interactive && "hover:border-border-strong hover:bg-surface-raised hover:shadow-md active:scale-[0.99]",
+    interactive && "hover:-translate-y-[2px] hover:border-accent/30 hover:bg-surface-raised hover:shadow-[0_14px_36px_rgba(254,44,85,0.12)] active:scale-[0.99]",
     className
   );
 }

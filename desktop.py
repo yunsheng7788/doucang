@@ -102,5 +102,10 @@ if __name__ == "__main__":
     webview.create_window("抖藏 DouCang", f"http://127.0.0.1:{PORT}",
                           width=1180, height=800, min_size=(900, 600),
                           js_api=Api())
-    webview.start()
+    import os
+    icon = os.path.join(os.path.dirname(os.path.abspath(__file__)), "assets", "icon.ico")
+    try:
+        webview.start(icon=icon if os.path.exists(icon) else None)
+    except TypeError:
+        webview.start()
     httpd.shutdown()

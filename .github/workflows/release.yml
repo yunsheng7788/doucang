@@ -17,7 +17,7 @@ jobs:
         run: pip install pyinstaller pywebview
       - name: 打包 exe（界面已构建在 dist/，无需 Node）
         run: >
-          pyinstaller --noconfirm --noconsole --onefile --name DouCang
+          pyinstaller --noconfirm --noconsole --onefile --name DouCang --icon assets/icon.ico
           --distpath dist-exe --add-data "dist;dist"
           --hidden-import signing.abogus --hidden-import signing.xbogus
           --hidden-import signing.websign --hidden-import signing.sm3 desktop.py

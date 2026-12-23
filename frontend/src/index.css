@@ -244,3 +244,14 @@ code, kbd, pre {
   outline: none !important;
   box-shadow: none !important;
 }
+
+/* ── doucang-polish v1.0.1 ── */
+::selection { background: rgba(254,44,85,0.28); }
+* { scrollbar-width: thin; scrollbar-color: rgba(254,44,85,0.35) transparent; }
+*::-webkit-scrollbar { width: 8px; height: 8px; }
+*::-webkit-scrollbar-thumb { background: rgba(254,44,85,0.30); border-radius: 99px; }
+*::-webkit-scrollbar-thumb:hover { background: rgba(254,44,85,0.50); }
+*::-webkit-scrollbar-track { background: transparent; }
+button:focus-visible, a:focus-visible, input:focus-visible {
+  outline: 2px solid var(--color-accent-ring); outline-offset: 2px;
+}

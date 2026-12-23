@@ -1,9 +1,8 @@
-import { Suspense, lazy, useCallback, useEffect, useRef, useState, type ReactNode } from "react";
+import { Suspense, lazy, useEffect, useState, type ReactNode } from "react";
 import { useAppStore } from "@/stores/app-store";
 import { Sidebar } from "./sidebar";
 import { BottomBar } from "./bottom-bar";
 import { CommandPopover } from "./command-popover";
-import { WindowControls, toggleWindowMaximize } from "./window-controls";
 import { Hero } from "@/components/home/hero";
 import { SearchView } from "@/components/search/search-view";
 import { VideoGrid } from "@/components/search/video-grid";
@@ -21,25 +20,8 @@ const FriendsStatusView = lazy(() => import("@/components/friends/friends-status
 const NoticesView = lazy(() => import("@/components/notices/notices-view").then((module) => ({ default: module.NoticesView })));
 const AutomationView = lazy(() => import("@/components/automation/automation-view").then((module) => ({ default: module.AutomationView })));
 
-const TAURI_DRAG_HEIGHT = 36;
-const MAC_TRAFFIC_LIGHTS_WIDTH = 96;
-const WINDOW_CONTROLS_WIDTH = 132;
-const DRAG_START_DISTANCE_PX = 4;
 
-type DragPointerStart = {
-  pointerId: number;
-  x: number;
-  y: number;
-};
 
-async function startWindowDrag() {
-  try {
-    const { getCurrentWindow } = await import("@tauri-apps/api/window");
-    await getCurrentWindow().startDragging();
-  } catch {
-    // Dragging is best-effort and only exists in the desktop shell.
-  }
-}
 
 function ViewFallback({ compact = false }: { compact?: boolean }) {
   return (
@@ -73,12 +55,6 @@ export function AppShell() {
   // 已访问过的视图保持挂载（display:none 切换），避免反复卸载导致
   // 骨架屏闪烁、滚动位置丢失和重放入场动画。
   const [visitedViews, setVisitedViews] = useState<Set<string>>(() => new Set([currentView]));
-  const isPyWebView = typeof window !== "undefined" && Boolean((window as any).pywebview);
-  const isTauri = typeof window !== "undefined" && Boolean((window as any).__TAURI_INTERNALS__);
-  const isWindows = typeof navigator !== "undefined" && /Win/i.test(navigator.platform || "");
-  const isMacOS = typeof navigator !== "undefined" && /Mac|iPhone|iPad|iPod/i.test(navigator.platform || "");
-  const needsTopInset = (isPyWebView || isTauri) && isWindows && !isMacOS;
-  const dragPointerStartRef = useRef<DragPointerStart | null>(null);
 
   useEffect(() => {
     setVisitedViews((prev) => {
@@ -89,67 +65,13 @@ export function AppShell() {
     });
   }, [currentView]);
 
-  const clearDragPointerStart = () => {
-    dragPointerStartRef.current = null;
-  };
-
-  const handleWindowDragPointerDown = (event: React.PointerEvent<HTMLDivElement>) => {
-    clearDragPointerStart();
-    if (event.button !== 0 || event.detail > 1) return;
-    dragPointerStartRef.current = {
-      pointerId: event.pointerId,
-      x: event.clientX,
-      y: event.clientY,
-    };
-  };
-
-  const handleWindowDragPointerMove = (event: React.PointerEvent<HTMLDivElement>) => {
-    const start = dragPointerStartRef.current;
-    if (!start || start.pointerId !== event.pointerId || event.buttons !== 1) return;
-    const deltaX = event.clientX - start.x;
-    const deltaY = event.clientY - start.y;
-    if (Math.hypot(deltaX, deltaY) < DRAG_START_DISTANCE_PX) return;
-    clearDragPointerStart();
-    void startWindowDrag();
-  };
-
-  const handleTitlebarDoubleClick = (event: React.MouseEvent<HTMLDivElement>) => {
-    clearDragPointerStart();
-    const isDesktop = isPyWebView || isTauri;
-    if (!isDesktop) return;
-    event.preventDefault();
-    event.stopPropagation();
-    void toggleWindowMaximize();
-  };
-
   return (
-    <div
-      className={cn(
-        "relative flex h-screen w-screen overflow-hidden",
-        needsTopInset && "shadow-[inset_0_0_0_1px_var(--color-border)]"
-      )}
-    >
-      <WindowControls />
-      <div
-        className="absolute top-0 z-[8999] select-none"
-        style={{
-          left: isMacOS ? MAC_TRAFFIC_LIGHTS_WIDTH : 0,
-          right: isMacOS ? 0 : WINDOW_CONTROLS_WIDTH,
-          height: TAURI_DRAG_HEIGHT,
-          WebkitAppRegion: "no-drag",
-          pointerEvents: "auto",
-        } as React.CSSProperties & { WebkitAppRegion: string }}
-        onPointerDown={handleWindowDragPointerDown}
-        onPointerMove={handleWindowDragPointerMove}
-        onPointerUp={clearDragPointerStart}
-        onPointerCancel={clearDragPointerStart}
-        onDoubleClick={handleTitlebarDoubleClick}
-      />
+    <div className="relative flex h-screen w-screen overflow-hidden">
       {/* Sidebar */}
       <Sidebar />
 
       {/* Main Content Area */}
-      <main className={cn("relative flex min-w-0 flex-1 flex-col", needsTopInset ? "pt-9" : "pt-4")}>
+      <main className="relative flex min-w-0 flex-1 flex-col pt-4">
         <div className="relative flex-1 overflow-hidden rounded-t-[24px]">
           {VIEWS.filter((view) => visitedViews.has(view.id)).map((view) => (
             <div
