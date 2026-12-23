@@ -22,7 +22,7 @@ AI 评论/私信、自动化监控、MCP 已禁用。
 - 评论列表与回复（只读）
 - 收藏合集、合集内视频
 - 下载任务：暂停/恢复（断点续传 .part）、取消、失败下载列表/重试/移除
-  （失败记录存 failed_downloads.json，重试前刷新详情重解析）
+  （失败记录存 data/failed_downloads.json，重试前刷新详情重解析）
 - 多账号：添加（粘贴 Cookie 校验）/切换/删除/刷新资料，每账号独立 Cookie，
   点赞/收藏/推荐/搜索等都用当前账号
 - 扫码登录：桌面版弹出抖音网页版登录窗口，扫码登录成功后自动读取
@@ -58,9 +58,23 @@ AI 评论/私信、自动化监控、MCP 已禁用。
   扫描 comment_audio 原声地址并自动下载到下载目录「语音条抓包」子文件夹；
   其余流量盲转发不解密、不保存
 - 安全：仅抓自己设备的流量；代理仅局域网、默认关闭，用完关闭抓包并把手机
-  WiFi 代理改回关闭；CA 私钥只存本机 capture-ca/ 目录，不进仓库、不要外发
+  WiFi 代理改回关闭；CA 私钥只存本机 data/capture-ca/ 目录，不进仓库、不要外发
 - 若抖音 App 对评论域名做证书锁定，页面会列出解密失败的域名并提示；
   那时改走安卓模拟器 + 开源模块保存语音条的路线
+
+## 安装布局（v1.1.3）
+Releases 提供两种下载：
+- **DouCang-Setup.exe（安装包，推荐）**：双击安装，可自选目录（默认
+  当前用户 Programs\DouCang，可改如 D:\DouCang），可选桌面/开始菜单
+  快捷方式，控制面板可卸载。安装目录根下只有 DouCang.exe 与
+  uninstall.exe 并排；配置文件统一在 data\ 子文件夹，下载视频在
+  downloads\。卸载时弹窗询问是否保留 data 配置与 downloads 视频，
+  默认都保留。
+- **DouCang.exe（便携版）**：免安装，放任意文件夹双击运行，data\ 与
+  downloads\ 生成在 exe 同目录。软件内检查更新走便携 exe 自替换，
+  只换主程序，data 配置不动；安装版同样适用。
+- 旧版（≤v1.1.2）根目录的 config.json 等首次运行自动迁移进 data\，
+  不丢登录态。
 
 ## 路线图
 - v1.2 创作者订阅监控：关注作者新作品提醒/自动下载
@@ -80,8 +94,11 @@ AI 评论/私信、自动化监控、MCP 已禁用。
 - `signing/` a_bogus / x_bogus / websign 签名（来自 jiji262/douyin-downloader，MIT，见目录内 LICENSE）
 - `capture_proxy.py` 内置抓包代理（需 cryptography 生成证书，打包时已含）
 - `desktop.py` + `build.bat` 桌面 exe 打包（pywebview）
-- `config.json` / `library.json` / `failed_downloads.json` / `downloads/`
-  运行时生成（Cookie 只存本机，别外发；多账号 Cookie 都在 config.json 里）
+- `installer.nsi` NSIS 安装包脚本（根目录 DouCang.exe + uninstall.exe，
+  配置进 data/，控制面板可卸载）
+- `data/`（config.json / library.json / failed_downloads.json / capture-ca/）
+  与 `downloads/` 运行时生成（Cookie 只存本机，别外发；多账号 Cookie
+  都在 data/config.json 里）
 
 ## 运行（Windows）
 1. 装 Python 3.10+（勾选 Add python.exe to PATH），双击 `启动.bat`（或 `start.bat`），服务起来后浏览器自动打开 http://127.0.0.1:8788；启动窗口不要关

@@ -556,7 +556,8 @@ export async function checkUpdate(): Promise<{ success: boolean; has_update: boo
     if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
     const rel = await resp.json();
     const latest = String(rel.tag_name || "").replace(/^v/, "");
-    const asset = (rel.assets || []).find((a: any) => /\.exe$/i.test(a.name));
+    const asset = (rel.assets || []).find((a: any) => a.name === "DouCang.exe")
+      || (rel.assets || []).find((a: any) => /\.exe$/i.test(a.name) && !/setup/i.test(a.name));
     const has = cmpVersion(latest, APP_VERSION) > 0;
     return { success: true, has_update: has, version: latest, current_version: APP_VERSION,
       notes: String(rel.body || ""), message: has ? `发现新版本 v${latest}` : "已是最新版本",
@@ -576,7 +577,7 @@ export async function checkUpdate(): Promise<{ success: boolean; has_update: boo
 export async function downloadUpdate(onProgress?: (percent: number) => void) {
   const info = await checkUpdate();
   const pyApi = (window as any).pywebview?.api;
-  // 桌面版内置更新：自动下载新 exe、覆盖替换、重启（config.json 不动）
+  // 桌面版内置更新：自动下载新 exe、覆盖替换、重启（data 配置不动）
   if (pyApi?.download_and_apply_update && info.download_url) {
     let poller: ReturnType<typeof setInterval> | null = null;
     if (onProgress && pyApi.get_update_progress) {
@@ -597,7 +598,7 @@ export async function downloadUpdate(onProgress?: (percent: number) => void) {
     }
   }
   const url = info.download_url || info.html_url;
-  if (url) { await openExternalUrl(url); return { success: true, message: "已打开下载，下载新 DouCang.exe 替换旧的即可（config.json 不用动）", restart_required: false }; }
+  if (url) { await openExternalUrl(url); return { success: true, message: "已打开下载，下载新 DouCang.exe 替换旧的即可（data 配置不用动）", restart_required: false }; }
   return { success: false, message: "没有可下载的更新", restart_required: false };
 }
 

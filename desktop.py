@@ -64,7 +64,7 @@ class Api:
 
     def download_and_apply_update(self, download_url):
         """内置更新：下载新 DouCang.exe 到同目录，校验后写 updater.bat
-        等本进程退出→覆盖旧 exe→重启新 exe→自删 bat。config.json 不动。
+        等本进程退出→覆盖旧 exe→重启新 exe→自删 bat。data 配置不动。
         失败透传错误且不退出。"""
         if not getattr(sys, "frozen", False):
             return {"success": False,
@@ -153,7 +153,7 @@ class Api:
 
         threading.Thread(target=_exit_soon, daemon=True).start()
         return {"success": True,
-                "message": "更新已下载，软件将自动关闭并重启到新版本（config.json 不受影响）"}
+                "message": "更新已下载，软件将自动关闭并重启到新版本（data 配置不受影响）"}
 
 
     def open_douyin_login(self):

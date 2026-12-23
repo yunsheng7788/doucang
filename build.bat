@@ -23,7 +23,7 @@ echo [3/3] 打包桌面版 exe...
 if not exist "dist-exe\DouCang.exe" goto fail
 echo.
 echo 打包完成：dist-exe\DouCang.exe
-echo 把 exe 放到任意文件夹双击运行，config.json / library.json / downloads 会生成在 exe 同目录。
+echo 把 exe 放到任意文件夹双击运行，配置生成在 exe 同目录 data 文件夹，下载在 downloads 文件夹。
 pause
 exit /b 0
 :nopython

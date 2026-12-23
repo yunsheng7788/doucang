@@ -15,20 +15,37 @@ jobs:
           python-version: "3.12"
       - name: 安装打包工具
         run: pip install pyinstaller pywebview cryptography
-      - name: 打包 exe（界面已构建在 dist/，无需 Node）
+      - name: 打包便携版 exe（界面已构建在 dist/，无需 Node）
         run: >
           pyinstaller --noconfirm --noconsole --onefile --name DouCang --icon assets/icon.ico
           --distpath dist-exe --add-data "dist;dist"
           --hidden-import signing.abogus --hidden-import signing.xbogus
           --hidden-import signing.websign --hidden-import signing.sm3 --hidden-import capture_proxy desktop.py
+      - name: 打包安装包 DouCang-Setup.exe（NSIS，根目录 exe+uninstall 并排，配置进 data）
+        shell: pwsh
+        run: |
+          $makensis = "C:\Program Files (x86)\NSIS\makensis.exe"
+          if (-not (Test-Path $makensis)) {
+            choco install nsis -y --no-progress
+          }
+          if (-not (Test-Path $makensis)) {
+            $makensis = (Get-Command makensis -ErrorAction Stop).Source
+          }
+          & $makensis /V2 "/DEXE_PATH=dist-exe\DouCang.exe" "/DOUT_FILE=DouCang-Setup.exe" installer.nsi
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (-not (Test-Path "DouCang-Setup.exe")) { throw "DouCang-Setup.exe 未生成" }
       - name: 上传构建产物
         uses: actions/upload-artifact@v4
         with:
           name: DouCang-exe
-          path: dist-exe/DouCang.exe
-      - name: 发布到 Releases（打 v* 标签时）
+          path: |
+            dist-exe/DouCang.exe
+            DouCang-Setup.exe
+      - name: 发布到 Releases（打 v* 标签时，安装包+便携版）
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
-          files: dist-exe/DouCang.exe
+          files: |
+            dist-exe/DouCang.exe
+            DouCang-Setup.exe
           generate_release_notes: true

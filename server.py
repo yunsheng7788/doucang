@@ -3,7 +3,7 @@
 """
 抖音无水印下载工具（本地版）
 - 单条链接解析：取无水印 CDN 流（playwm->play / watermark=1->0），按 bit_rate 阶梯选最高档，不转码
-- 我的账号：点赞 / 收藏 / 推荐流列表（需要粘贴自己的登录 Cookie，仅保存在本机 config.json）
+- 我的账号：点赞 / 收藏 / 推荐流列表（需要粘贴自己的登录 Cookie，仅保存在本机 data/config.json）
 - 本地管理：下载记录、搜索、删除、去重
 仅供个人保存自己有权保存的内容，请遵守平台规则与版权要求。
 """
@@ -18,9 +18,37 @@ if getattr(sys, "frozen", False):  # PyInstaller 打包的桌面版
 else:
     ROOT = Path(__file__).resolve().parent
     _STATIC_ROOT = ROOT
+# v1.1.3 安装布局：根目录只放 DouCang.exe + uninstall.exe，
+# 配置文件统一收进 data/ 子文件夹，下载视频在 downloads/（可在设置改）。
+DATA_DIR = ROOT / "data"
 DL_DIR = ROOT / "downloads"
-CONFIG_FILE = ROOT / "config.json"
-LIB_FILE = ROOT / "library.json"
+CONFIG_FILE = DATA_DIR / "config.json"
+LIB_FILE = DATA_DIR / "library.json"
+
+def _migrate_legacy_data(root=ROOT, data_dir=DATA_DIR):
+    """旧版（≤v1.1.2）配置文件在 exe 同目录，自动迁移进 data/ 不丢登录态。
+    data/ 已有同名文件时不覆盖，旧文件改名 .bak 保留。"""
+    import shutil
+    data_dir.mkdir(parents=True, exist_ok=True)
+    moved = []
+    for name in ("config.json", "library.json", "failed_downloads.json",
+                 "cookie.txt", "capture-ca"):
+        src, dst = root / name, data_dir / name
+        if not src.exists():
+            continue
+        try:
+            if dst.exists():
+                bak = root / (name + ".bak")
+                if not bak.exists():
+                    shutil.move(str(src), str(bak))
+            else:
+                shutil.move(str(src), str(dst))
+                moved.append(name)
+        except Exception:
+            pass  # 迁移失败不阻断启动，下次再试
+    return moved
+
+_migrate_legacy_data()
 DL_DIR.mkdir(exist_ok=True)
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/139.0.0.0 Safari/537.36")
@@ -32,7 +60,7 @@ _dl_queue = []          # 待下载 aweme_id 顺序（队列排序的对象）
 _dl_jobs = {}           # aweme_id -> (item, cookie, prepare)
 _dl_active = 0          # 正在下载数（受 max_concurrent 限制）
 _dl_queue_lock = threading.Lock()
-FAILED_FILE = ROOT / "failed_downloads.json"
+FAILED_FILE = DATA_DIR / "failed_downloads.json"
 qr_sessions = {}  # session_id -> {token, cookies(dict), status, message, created}
 _resp_cache = {}  # key -> (expire_ts, value) 接口短时缓存，避免重复翻页/切页重拉
 _cache_lock = threading.Lock()
@@ -1005,7 +1033,7 @@ _audio_jobs = {}  # job_id -> {status, found, downloaded, failed, dir, message}
 try:
     import capture_proxy as _capture_proxy
     capture_manager = _capture_proxy.CaptureManager(
-        ROOT, lambda: get_config().get("download_dir") or str(DL_DIR))
+        DATA_DIR, lambda: get_config().get("download_dir") or str(DL_DIR))
 except Exception as _e:  # 模块缺失时不影响主功能
     capture_manager = None
     _capture_import_error = str(_e)
@@ -1348,7 +1376,7 @@ def remove_failed(aweme_id):
 
 
 # ---------- better-douyin 界面契约（contracts.ts 形状） ----------
-APP_VERSION = "1.1.2"
+APP_VERSION = "1.1.3"
 
 def _first_url(obj):
     if isinstance(obj, dict):
