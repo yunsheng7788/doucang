@@ -2,7 +2,7 @@ import { useState, useEffect, useRef, useCallback } from "react";
 import { useAppStore, useLogStore, useAlertStore, useUpdateStore } from "@/stores/app-store";
 import { useToast } from "@/components/ui/toast";
 import { motion, AnimatePresence } from "framer-motion";
-import { Palette, Key, FolderOpen, Info, Sparkles, SquareTerminal } from "lucide-react";
+import { Palette, Key, FolderOpen, Info } from "lucide-react";
 import { cn } from "@/lib/utils";
 import {
   cancelCookieBrowserLogin,
@@ -1022,7 +1022,7 @@ export function SettingsView() {
     const store = useUpdateStore.getState();
     store.setStatus("downloading"); store.resetProgress();
     try {
-      const result = await downloadUpdate();
+      const result = await downloadUpdate((percent) => store.setProgress({ progress: percent, speed_bps: 0 }));
       if (!result.success) throw new Error(result.message || "更新下载失败");
       const autoClosing = result.message.includes("自动关闭");
       if (!autoClosing) store.setStatus("ready");
@@ -1089,8 +1089,7 @@ export function SettingsView() {
     { id: "accounts", label: "账号管理", icon: Key },
     { id: "download", label: "下载配置", icon: FolderOpen },
     { id: "preferences", label: "外观偏好", icon: Palette },
-    { id: "ai", label: "AI 互动", icon: Sparkles },
-    { id: "mcp", label: "AI 工具接入", icon: SquareTerminal },
+    // 无 AI 版：AI 互动 / AI 工具接入 tab 已隐藏（功能本就禁用）
     { id: "about", label: "关于更新", icon: Info },
   ] as const;
 

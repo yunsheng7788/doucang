@@ -533,7 +533,7 @@ export async function initClient(): Promise<{ success: boolean }> {
 }
 
 export async function getAppVersion(): Promise<string> {
-  return "maintained-1.0";
+  return APP_VERSION;
 }
 
 function cmpVersion(a: string, b: string): number {
@@ -568,8 +568,29 @@ export async function checkUpdate(): Promise<{ success: boolean; has_update: boo
   }
 }
 
-export async function downloadUpdate() {
+export async function downloadUpdate(onProgress?: (percent: number) => void) {
   const info = await checkUpdate();
+  const pyApi = (window as any).pywebview?.api;
+  // 桌面版内置更新：自动下载新 exe、覆盖替换、重启（config.json 不动）
+  if (pyApi?.download_and_apply_update && info.download_url) {
+    let poller: ReturnType<typeof setInterval> | null = null;
+    if (onProgress && pyApi.get_update_progress) {
+      poller = setInterval(async () => {
+        try { const p = await pyApi.get_update_progress(); if (p?.percent != null) onProgress(p.percent); } catch {}
+      }, 400);
+    }
+    try {
+      const res = await pyApi.download_and_apply_update(info.download_url);
+      if (res?.success) {
+        return { success: true, message: res.message || "更新已下载，软件将自动关闭并重启到新版本", restart_required: false };
+      }
+      return { success: false, message: res?.message || "内置更新失败，可改用浏览器手动下载", restart_required: false };
+    } catch (e) {
+      return { success: false, message: e instanceof Error ? e.message : "内置更新失败，可改用浏览器手动下载", restart_required: false };
+    } finally {
+      if (poller) clearInterval(poller);
+    }
+  }
   const url = info.download_url || info.html_url;
   if (url) { await openExternalUrl(url); return { success: true, message: "已打开下载，下载新 DouCang.exe 替换旧的即可（config.json 不用动）", restart_required: false }; }
   return { success: false, message: "没有可下载的更新", restart_required: false };

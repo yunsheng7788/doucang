@@ -20,8 +20,6 @@ import {
 import { useEffect, useState } from "react";
 import type { UpdateInfo, UpdateStatus } from "@/stores/app-store";
 import { SettingGroup } from "./settings-components";
-import wechatPayImg from "@/assets/wechat-pay.png";
-import qqGroupImg from "@/assets/qq-group.jpg";
 
 function formatBytes(bytes?: number) {
   if (!bytes || bytes <= 0) return "";
@@ -258,7 +256,7 @@ export function SettingsAboutTab({
                 <path fillRule="evenodd" clipRule="evenodd" d="M12 2C6.477 2 2 6.484 2 12.017c0 4.425 2.865 8.18 6.839 9.504.5.092.682-.217.682-.483 0-.237-.008-.868-.013-1.703-2.782.605-3.369-1.343-3.369-1.343-.454-1.158-1.11-1.466-1.11-1.466-.908-.62.069-.608.069-.608 1.003.07 1.531 1.032 1.531 1.032.892 1.53 2.341 1.088 2.91.832.092-.647.35-1.088.636-1.338-2.22-.253-4.555-1.113-4.555-4.951 0-1.093.39-1.988 1.029-2.688-.103-.253-.446-1.272.098-2.65 0 0 .84-.27 2.75 1.026A9.564 9.564 0 0112 6.844c.85.004 1.705.115 2.504.337 1.909-1.296 2.747-1.027 2.747-1.027.546 1.379.202 2.398.1 2.651.64.7 1.028 1.595 1.028 2.688 0 3.848-2.339 4.695-4.566 4.943.359.309.678.92.678 1.855 0 1.338-.012 2.419-.012 2.747 0 .268.18.58.688.482C19.138 20.193 22 16.44 22 12.017 22 6.484 17.522 2 12 2z" />
               </svg>
               <div className="min-w-0">
-                <div className="text-[0.78rem] font-bold text-text">官方版本完全免费</div>
+                <div className="text-[0.78rem] font-bold text-text">抖藏完全免费</div>
                 <div className="text-[0.68rem] text-text-muted mt-0.5 truncate">
                   谨防收费倒卖；合法合规使用，账号风险需自行承担
                 </div>
@@ -273,40 +271,15 @@ export function SettingsAboutTab({
             </button>
           </div>
 
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
-            {/* Sponsor Card */}
-            <div className="flex flex-col items-center text-center p-4 rounded-xl bg-white/[0.02] border border-white/[0.04] backdrop-blur-xl">
-              <div className="w-[250px] h-[250px] flex items-center justify-center shrink-0 hover:scale-[1.03] transition-transform duration-200">
-                <img
-                  src={wechatPayImg}
-                  alt="微信支付赞赏码"
-                  className="w-full h-full object-contain rounded-lg"
-                />
-              </div>
-              <div className="mt-3 min-w-0">
-                <div className="text-[0.78rem] font-bold text-text">赞赏支持</div>
-                <div className="text-[0.68rem] text-text-muted mt-1 leading-normal">
-                  应用本体完全免费；如果觉得好用，可自愿扫码赞赏一杯咖啡支持维护。
-                </div>
-              </div>
-            </div>
-
-            {/* QQ Group Card */}
-            <div className="flex flex-col items-center text-center p-4 rounded-xl bg-white/[0.02] border border-white/[0.04] backdrop-blur-xl">
-              <div className="w-[250px] h-[250px] flex items-center justify-center shrink-0 hover:scale-[1.03] transition-transform duration-200">
-                <img
-                  src={qqGroupImg}
-                  alt="QQ群二维码"
-                  className="w-full h-full object-contain rounded-lg"
-                />
-              </div>
-              <div className="mt-3 min-w-0">
-                <div className="text-[0.78rem] font-bold text-text">官方交流群</div>
-                <div className="text-[0.68rem] text-text-muted mt-1 leading-normal">
-                  加入交流群反馈建议或分享心得。<br />
-                  <span className="font-mono text-[0.68rem] font-bold bg-white/[0.04] px-1 py-0.5 rounded text-text select-all">群号: 438407379</span>
-                </div>
-              </div>
+          <div className="p-3.5 rounded-xl bg-white/[0.02] border border-white/[0.04] backdrop-blur-xl">
+            <div className="text-[0.78rem] font-bold text-text">非商用许可 · 仅供个人下载交流学习</div>
+            <div className="text-[0.68rem] text-text-muted mt-1.5 leading-relaxed">
+              抖藏 DouCang 完全免费，不存在付费版、激活码或会员解锁。界面部分源自
+              better-douyin 公开壳，遵循其非商用许可（见仓库 LICENSE）：仅限个人学习、
+              研究与交流使用，禁止商业分发、收费代下、托管服务、数据销售与账号营销获客。
+              任何以出售安装包、激活码、会员权限等名义收费的行为均非授权，可能存在倒卖或诈骗风险。
+              请自行遵守相关平台规则，因使用方式、账号环境、请求频率、平台策略变化等导致的
+              账号异常、风控验证、限流、封禁等风险由使用者自行承担。问题与建议请到 GitHub 仓库反馈。
             </div>
           </div>
         </div>

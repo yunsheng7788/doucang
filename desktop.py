@@ -5,6 +5,9 @@
 扫码登录走原版同款路线：弹出抖音网页登录窗口，用户扫码后从 WebView
 读 Cookie 并保存为账号（passport 接口直连已被抖音加签名门槛，不可靠）。"""
 import json
+import os
+import subprocess
+import sys
 import threading
 import time
 import urllib.request
@@ -23,6 +26,104 @@ class Api:
     def __init__(self):
         self._login_window = None
         self._login_cancelled = False
+        self._update_progress = {"percent": 0, "status": "idle", "message": ""}
+
+    def get_update_progress(self):
+        return dict(self._update_progress)
+
+    def download_and_apply_update(self, download_url):
+        """内置更新：下载新 DouCang.exe 到同目录，校验后写 updater.bat
+        等本进程退出→覆盖旧 exe→重启新 exe→自删 bat。config.json 不动。
+        失败透传错误且不退出。"""
+        if not getattr(sys, "frozen", False):
+            return {"success": False,
+                    "message": "当前不是打包版 exe，无法内置更新，请手动下载替换"}
+        url = str(download_url or "")
+        if not url.startswith("https://"):
+            return {"success": False, "message": "更新下载地址无效"}
+        exe_path = os.path.abspath(sys.executable)
+        exe_dir = os.path.dirname(exe_path)
+        tmp_path = os.path.join(exe_dir, "DouCang.new.exe")
+        self._update_progress = {"percent": 0, "status": "downloading",
+                                 "message": "正在下载更新…"}
+        try:
+            req = urllib.request.Request(
+                url, headers={"User-Agent": "DouCang-Updater"})
+            downloaded = 0
+            with urllib.request.urlopen(req, timeout=60) as r, \
+                    open(tmp_path, "wb") as f:
+                total = int(r.headers.get("Content-Length") or 0)
+                while True:
+                    chunk = r.read(256 * 1024)
+                    if not chunk:
+                        break
+                    f.write(chunk)
+                    downloaded += len(chunk)
+                    if total:
+                        self._update_progress["percent"] = round(
+                            downloaded * 100 / total, 1)
+            size = os.path.getsize(tmp_path)
+            with open(tmp_path, "rb") as f:
+                magic = f.read(2)
+            if size <= 1024 * 1024 or magic != b"MZ":
+                raise ValueError(f"下载文件校验失败（{size} 字节），已放弃更新")
+        except Exception as e:
+            self._update_progress = {"percent": 0, "status": "error",
+                                     "message": str(e)}
+            try:
+                if os.path.exists(tmp_path):
+                    os.remove(tmp_path)
+            except OSError:
+                pass
+            return {"success": False,
+                    "message": f"更新下载失败：{e}。可改用浏览器手动下载替换"}
+        bat_path = os.path.join(exe_dir, "doucang-updater.bat")
+        bat = (
+            "@echo off\r\n"
+            "chcp 65001 >nul\r\n"
+            "set /a tries=0\r\n"
+            ":wait\r\n"
+            "timeout /t 1 /nobreak >nul\r\n"
+            f'move /y "{tmp_path}" "{exe_path}" >nul 2>&1\r\n'
+            "if not errorlevel 1 goto done\r\n"
+            "set /a tries+=1\r\n"
+            "if %tries% lss 30 goto wait\r\n"
+            ":done\r\n"
+            f'start "" "{exe_path}"\r\n'
+            'del "%~f0"\r\n'
+        )
+        try:
+            with open(bat_path, "w", encoding="utf-8") as f:
+                f.write(bat)
+            flags = 0
+            if os.name == "nt":
+                flags = (subprocess.DETACHED_PROCESS
+                         | subprocess.CREATE_NEW_PROCESS_GROUP)
+            subprocess.Popen(["cmd", "/c", bat_path], cwd=exe_dir,
+                             creationflags=flags, close_fds=True)
+        except Exception as e:
+            self._update_progress = {"percent": 0, "status": "error",
+                                     "message": str(e)}
+            return {"success": False,
+                    "message": f"启动更新程序失败：{e}。新版已下载到 {tmp_path}，可手动替换"}
+        self._update_progress = {"percent": 100, "status": "applying",
+                                 "message": "下载完成，正在重启到新版本…"}
+
+        def _exit_soon():
+            time.sleep(0.8)
+            try:
+                for w in list(webview.windows):
+                    try:
+                        w.destroy()
+                    except Exception:
+                        pass
+            finally:
+                os._exit(0)
+
+        threading.Thread(target=_exit_soon, daemon=True).start()
+        return {"success": True,
+                "message": "更新已下载，软件将自动关闭并重启到新版本（config.json 不受影响）"}
+
 
     def open_douyin_login(self):
         """打开抖音登录窗口，轮询 Cookie，登录成功后保存账号。"""
