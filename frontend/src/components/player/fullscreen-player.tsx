@@ -1690,6 +1690,7 @@ export function FullscreenPlayer({
                 canDownloadBgm={Boolean(onDownload)}
                 hasDownloadHandler={Boolean(onDownload)}
                 commentsOpen={commentsOpen}
+                awemeId={currentVideo?.aweme_id || ""}
                 comments={comments}
                 commentsLoading={commentsLoading}
                 commentsError={commentsError}

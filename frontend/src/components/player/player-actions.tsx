@@ -126,6 +126,7 @@ interface PlayerActionButtonsProps {
   canDownloadBgm: boolean;
   hasDownloadHandler: boolean;
   // Comment props
+  awemeId?: string;
   commentsOpen: boolean;
   comments: CommentInfo[];
   commentsLoading: boolean;
@@ -213,6 +214,7 @@ export function PlayerActionButtons({
   bgmDownloadSubmitting,
   canDownloadBgm,
   hasDownloadHandler,
+  awemeId,
   commentsOpen,
   comments,
   commentsLoading,
@@ -355,6 +357,7 @@ export function PlayerActionButtons({
           <AnimatePresence>
             {commentsOpen && (
               <CommentsPanel
+                awemeId={awemeId}
                 comments={comments}
                 commentsLoading={commentsLoading}
                 commentsError={commentsError}

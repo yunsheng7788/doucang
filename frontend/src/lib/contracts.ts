@@ -451,6 +451,9 @@ export interface CommentInfo {
   status?: number;
   ip_label?: string;
   sticker_url?: string;
+  audio_url?: string;
+  audio_backup_url?: string;
+  audio_duration?: number;
 }
 
 export interface CommentsResponse extends ApiResponse {

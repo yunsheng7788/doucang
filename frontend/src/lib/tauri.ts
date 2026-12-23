@@ -927,6 +927,31 @@ export async function getCommentReplies(awemeId?: string, cid?: string, count = 
   return data;
 }
 
+export async function downloadCommentAudio(comment: CommentInfo): Promise<{ success: boolean; message: string; path?: string }> {
+  return postJson("/api/app/comment-audio/download", {
+    audio_url: comment.audio_url || "",
+    audio_backup_url: comment.audio_backup_url || "",
+    author: comment.user?.nickname || "",
+    cid: comment.cid,
+  });
+}
+
+export async function extractAllCommentAudio(awemeId: string): Promise<{ success: boolean; job_id: string; message: string }> {
+  return postJson("/api/app/comment-audio/extract-all", { aweme_id: awemeId });
+}
+
+export async function getCommentAudioExtractStatus(jobId: string): Promise<{
+  success: boolean; status: string; found: number; downloaded: number; failed: number; dir: string; message: string;
+}> {
+  return api(`/api/app/comment-audio/extract-status?job_id=${encodeURIComponent(jobId)}`);
+}
+
+export async function exportCommentRaw(awemeId: string): Promise<{
+  success: boolean; message: string; path: string; has_comment_audio_field: boolean; audio_url_count: number;
+}> {
+  return postJson("/api/app/comments/raw-export", { aweme_id: awemeId });
+}
+
 export async function setCommentLiked(_awemeId: string, cid: string, liked: boolean, ..._args: any[]): Promise<CommentDiggResponse> {
   return { ...ok(), cid, user_digged: liked ? 1 : 0, digg_count: liked ? 1 : 0 };
 }

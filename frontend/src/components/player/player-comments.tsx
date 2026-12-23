@@ -1,10 +1,74 @@
-import { Loader2, Heart, Send, Sparkles, X } from "lucide-react";
+import { Loader2, Heart, Send, Sparkles, X, Play, Pause, Download, AudioLines, FileJson } from "lucide-react";
+import { useEffect, useRef, useState } from "react";
 import type { MouseEvent as ReactMouseEvent, PointerEvent as ReactPointerEvent, UIEvent as ReactUIEvent } from "react";
 import { motion } from "framer-motion";
 import { cn, formatNumber } from "@/lib/utils";
-import { mediaProxyUrl, type CommentInfo } from "@/lib/tauri";
+import {
+  mediaProxyUrl, downloadCommentAudio, extractAllCommentAudio,
+  getCommentAudioExtractStatus, exportCommentRaw, type CommentInfo,
+} from "@/lib/tauri";
 import type { CommentRepliesState, CommentReplyTarget } from "./player-utils";
 import { formatCommentTime } from "./player-utils";
+
+
+function VoiceBar({ comment, compact = false }: { comment: CommentInfo; compact?: boolean }) {
+  const audioRef = useRef<HTMLAudioElement | null>(null);
+  const [playing, setPlaying] = useState(false);
+  const [duration, setDuration] = useState(comment.audio_duration || 0);
+  const [downloading, setDownloading] = useState(false);
+  const [saved, setSaved] = useState("");
+  const [error, setError] = useState("");
+  if (!comment.audio_url) return null;
+  const toggle = (event: ReactMouseEvent) => {
+    event.stopPropagation();
+    const el = audioRef.current;
+    if (!el) return;
+    if (playing) { el.pause(); setPlaying(false); return; }
+    setError("");
+    el.play().then(() => setPlaying(true)).catch(() => {
+      // 直连失败换备用地址
+      if (comment.audio_backup_url && !el.src.includes(encodeURIComponent(comment.audio_backup_url))) {
+        el.src = mediaProxyUrl(comment.audio_backup_url, "audio");
+        el.play().then(() => setPlaying(true)).catch(() => setError("播放失败，可下载原声后播放"));
+      } else {
+        setError("播放失败，可下载原声后播放");
+      }
+    });
+  };
+  const download = async (event: ReactMouseEvent) => {
+    event.stopPropagation();
+    setDownloading(true); setError("");
+    try {
+      const res = await downloadCommentAudio(comment);
+      if (res.success) setSaved("已保存原声");
+      else setError(res.message || "下载失败");
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "下载失败");
+    } finally { setDownloading(false); }
+  };
+  return (
+    <div className="mt-1">
+      <div className="flex items-center gap-2">
+        <button type="button" onClick={toggle} aria-label={playing ? "暂停语音条" : "播放语音条"}
+          className={`flex ${compact ? "h-7" : "h-8"} items-center gap-1.5 rounded-full bg-accent/20 px-3 text-[0.7rem] font-semibold text-white transition-colors hover:bg-accent/35`}>
+          {playing ? <Pause className="h-3.5 w-3.5" /> : <Play className="h-3.5 w-3.5" />}
+          <AudioLines className="h-3.5 w-3.5 opacity-80" />
+          <span>{duration > 0 ? `${Math.round(duration)}″` : "语音条"}</span>
+        </button>
+        <button type="button" onClick={download} disabled={downloading}
+          className="flex h-7 items-center gap-1 rounded-full bg-white/[0.07] px-2.5 text-[0.64rem] font-semibold text-white/70 transition-colors hover:bg-white/[0.13] hover:text-white disabled:opacity-60">
+          {downloading ? <Loader2 className="h-3 w-3 animate-spin" /> : <Download className="h-3 w-3" />}
+          {saved || "下载原声"}
+        </button>
+      </div>
+      {error && <div className="mt-1 text-[0.62rem] text-red-300/90">{error}</div>}
+      <audio ref={audioRef} preload="metadata"
+        src={mediaProxyUrl(comment.audio_url, "audio")}
+        onLoadedMetadata={(e) => { const d = e.currentTarget.duration; if (Number.isFinite(d) && d > 0) setDuration(d); }}
+        onEnded={() => setPlaying(false)} onPause={() => setPlaying(false)} />
+    </div>
+  );
+}
 
 interface CommentItemProps {
   comment: CommentInfo;
@@ -84,6 +148,7 @@ function CommentItem({
         ) : (
           <div className="mt-0.5 text-[0.76rem] leading-5 text-white/62">[表情]</div>
         )}
+        <VoiceBar comment={comment} />
         <div className="mt-1 flex items-center gap-3 text-[0.62rem] text-white/36">
           {comment.ip_label && <span>IP {comment.ip_label}</span>}
           <button
@@ -195,6 +260,7 @@ function CommentItem({
                     ) : (
                       <div className="mt-0.5 text-[0.7rem] leading-4 text-white/50">[表情]</div>
                     )}
+                    <VoiceBar comment={reply} compact />
                     <div className="mt-1 flex items-center gap-2 text-[0.58rem] text-white/30">
                       {reply.ip_label && <span>IP {reply.ip_label}</span>}
                       <button
@@ -257,6 +323,7 @@ function CommentItem({
 }
 
 interface CommentsPanelProps {
+  awemeId?: string;
   comments: CommentInfo[];
   commentsLoading: boolean;
   commentsError: string;
@@ -293,6 +360,7 @@ interface CommentsPanelProps {
 }
 
 export function CommentsPanel({
+  awemeId,
   comments,
   commentsLoading,
   commentsError,
@@ -327,6 +395,36 @@ export function CommentsPanel({
   locatePrompt,
   onDismissLocatePrompt,
 }: CommentsPanelProps) {
+  const [audioJob, setAudioJob] = useState<{ running: boolean; message: string }>({ running: false, message: "" });
+  const [rawExporting, setRawExporting] = useState(false);
+  const audioCount = comments.filter((c) => c.audio_url).length
+    + Object.values(commentReplies).reduce((n, st) => n + (st?.items || []).filter((c) => c.audio_url).length, 0);
+  useEffect(() => { setAudioJob({ running: false, message: "" }); }, [awemeId]);
+  const handleExtractAll = async () => {
+    if (!awemeId || audioJob.running) return;
+    setAudioJob({ running: true, message: "正在扫描评论区…" });
+    try {
+      const started = await extractAllCommentAudio(awemeId);
+      const poll = async () => {
+        const st = await getCommentAudioExtractStatus(started.job_id);
+        setAudioJob({ running: st.status === "running", message: st.message });
+        if (st.status === "running") window.setTimeout(() => void poll(), 1200);
+      };
+      await poll();
+    } catch (e) {
+      setAudioJob({ running: false, message: e instanceof Error ? e.message : "提取失败" });
+    }
+  };
+  const handleExportRaw = async () => {
+    if (!awemeId || rawExporting) return;
+    setRawExporting(true);
+    try {
+      const res = await exportCommentRaw(awemeId);
+      setAudioJob({ running: false, message: res.message });
+    } catch (e) {
+      setAudioJob({ running: false, message: e instanceof Error ? e.message : "导出失败" });
+    } finally { setRawExporting(false); }
+  };
   return (
     <motion.div
       initial={{ opacity: 0, y: 8, scale: 0.985 }}
@@ -346,6 +444,21 @@ export function CommentsPanel({
             {formatNumber(commentsTotal || currentVideoCommentCount || currentCommentCount || 0)} 条评论
           </div>
         </div>
+        {awemeId && (
+          <>
+            <button type="button" onClick={() => void handleExtractAll()} disabled={audioJob.running}
+              title="翻页扫描全部一级+子评论，批量下载语音条原声"
+              className="flex h-7 shrink-0 items-center gap-1 rounded-full bg-accent/20 px-2.5 text-[0.64rem] font-semibold text-white transition-colors hover:bg-accent/35 disabled:opacity-60">
+              {audioJob.running ? <Loader2 className="h-3 w-3 animate-spin" /> : <AudioLines className="h-3 w-3" />}
+              提取全部语音条{audioCount > 0 ? ` (${audioCount})` : ""}
+            </button>
+            <button type="button" onClick={() => void handleExportRaw()} disabled={rawExporting}
+              title="导出评论接口原始数据（脱敏），确认是否下发 comment_audio"
+              className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full text-white/55 transition-colors hover:bg-white/[0.08] hover:text-white disabled:opacity-60">
+              {rawExporting ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <FileJson className="h-3.5 w-3.5" />}
+            </button>
+          </>
+        )}
         <button
           type="button"
           aria-label="关闭评论区"
@@ -356,6 +469,11 @@ export function CommentsPanel({
         </button>
       </div>
       <div className="share-friends-scroll min-h-0 flex-1 overflow-y-auto p-2" onScroll={onCommentsScroll}>
+        {audioJob.message && (
+          <div className="mb-1.5 rounded-lg bg-white/[0.06] px-3 py-2 text-[0.68rem] leading-4 text-white/70">
+            {audioJob.message}
+          </div>
+        )}
         {locatePrompt && (
           <div className="mb-1.5 flex items-center justify-between gap-2 rounded-lg bg-warning/10 px-3 py-2 text-[0.72rem] text-warning">
             <span>{locatePrompt === "deleted" ? "该评论可能已被删除" : "未在前 60 条评论中找到，可在评论区手动查找"}</span>

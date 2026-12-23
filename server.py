@@ -792,6 +792,69 @@ def fetch_user_videos(sec_uid, cookie, cursor="0", count=20):
                                   "cursor": str(data.get("max_cursor") or "0"),
                                   "has_more": bool(data.get("has_more"))}, 60)
 
+def parse_comment_audio(raw):
+    """解析评论语音条 comment_audio（结构源自 App 评论对象，参考开源
+    DouyinEnhancer CommentAudioHooker）：comment_audio.content 为 JSON 字符串
+    {"video_list":[{"main_url":..., "backup_url":...}]}，main_url 即原声音频。
+    兼容 content 已解析为对象、audio_list/list、url/play_url 等命名变体。"""
+    ca = (raw or {}).get("comment_audio") or (raw or {}).get("audio") or {}
+    if isinstance(ca, str):
+        try:
+            ca = json.loads(ca)
+        except Exception:
+            ca = {}
+    if not isinstance(ca, dict):
+        ca = {}
+    if not ca:
+        vl = (raw or {}).get("video_list") or []
+        if not (vl and isinstance(vl[0], dict) and vl[0].get("main_url")):
+            return {"audio_url": "", "audio_backup_url": "", "audio_duration": 0}
+    content = ca.get("content") or ca.get("data") or ca
+    if isinstance(content, str):
+        try:
+            content = json.loads(content)
+        except Exception:
+            content = {}
+    if not isinstance(content, dict):
+        content = {}
+    items = (content.get("video_list") or content.get("audio_list")
+             or content.get("list") or ca.get("video_list") or [])
+    if not items:
+        # 兜底：评论级 video_list 直接带 main_url 的形态
+        vl = (raw or {}).get("video_list") or []
+        if vl and isinstance(vl[0], dict) and vl[0].get("main_url"):
+            items = vl
+    first = items[0] if items and isinstance(items[0], dict) else {}
+    def pick(*sources_keys):
+        for src, keys in sources_keys:
+            for k in keys:
+                v = src.get(k)
+                if isinstance(v, str) and v.startswith("http"):
+                    return v
+                if isinstance(v, dict):
+                    u = _first_url(v)
+                    if u:
+                        return u
+                if isinstance(v, list) and v and isinstance(v[0], str):
+                    return v[0]
+        return ""
+    main = pick((first, ("main_url", "url", "play_url", "audio_url", "src")),
+                (content, ("main_url", "url", "audio_url")),
+                (ca, ("main_url", "url", "audio_url", "play_url")))
+    backup = pick((first, ("backup_url", "backup", "fallback_url")),
+                  (content, ("backup_url",)), (ca, ("backup_url",)))
+    dur = 0
+    for src in (first, content, ca, raw or {}):
+        for k in ("duration", "audio_duration", "duration_ms", "length"):
+            v = src.get(k)
+            if isinstance(v, (int, float)) and v > 0:
+                dur = v / 1000 if v > 600 else v  # >600 视为毫秒
+                break
+        if dur:
+            break
+    return {"audio_url": main, "audio_backup_url": backup,
+            "audio_duration": round(float(dur), 1) if dur else 0}
+
 def comment_info(raw):
     raw = raw or {}
     user = raw.get("user") or {}
@@ -811,7 +874,7 @@ def comment_info(raw):
             "reply_to_user_id": str((raw.get("reply_to_user") or {}).get("uid") or ""),
             "reply_to_user_name": (raw.get("reply_to_user") or {}).get("nickname") or "",
             "status": raw.get("status") or 1, "ip_label": raw.get("ip_label") or "",
-            "sticker_url": sticker or ""}
+            "sticker_url": sticker or "", **parse_comment_audio(raw)}
 
 def fetch_comments(aweme_id, cookie, cursor="0", count=20, insert_ids=""):
     if not aweme_id:
@@ -835,6 +898,173 @@ def fetch_comment_replies(aweme_id, cid, cookie, cursor="0", count=20):
     comments = [comment_info(c) for c in data.get("comments") or []]
     return {"comments": comments, "cursor": str(data.get("cursor") or "0"),
             "has_more": bool(data.get("has_more")), "total": data.get("total") or len(comments)}
+
+def _comments_page_raw(aweme_id, cookie, cursor="0", count=20):
+    params = {"aweme_id": aweme_id, "cursor": cursor, "count": count,
+              "item_type": "0", "insert_ids": "", "whale_cut_token": "",
+              "cut_version": "1", "rcFT": ""}
+    data = api_get("/aweme/v1/web/comment/list/", params, cookie)
+    _check_status(data, "评论列表")
+    return data
+
+def _replies_page_raw(aweme_id, cid, cookie, cursor="0", count=20):
+    data = api_get("/aweme/v1/web/comment/list/reply/",
+                   {"item_id": aweme_id, "comment_id": cid, "cursor": cursor,
+                    "count": count, "item_type": "0"}, cookie)
+    _check_status(data, "评论回复")
+    return data
+
+_SENSITIVE_KEYS = {"uid", "sec_uid", "unique_id", "short_id", "avatar_thumb",
+                   "avatar_medium", "avatar_larger", "cover_url", "signature",
+                   "region", "ip_label", "user_digged", "follow_status",
+                   "follower_status", "is_block", "is_ad_fake", "account_cert_info"}
+
+def _sanitize_raw(obj, depth=0):
+    """导出诊断用：去掉 user 敏感字段，只留结构与媒体字段。"""
+    if depth > 8:
+        return "..."
+    if isinstance(obj, dict):
+        out = {}
+        for k, v in obj.items():
+            if k in _SENSITIVE_KEYS:
+                continue
+            if k == "user" and isinstance(v, dict):
+                out[k] = {"nickname": v.get("nickname") or ""}
+            else:
+                out[k] = _sanitize_raw(v, depth + 1)
+        return out
+    if isinstance(obj, list):
+        return [_sanitize_raw(x, depth + 1) for x in obj[:50]]
+    if isinstance(obj, str) and len(obj) > 2000:
+        return obj[:2000] + "..."
+    return obj
+
+def export_comment_raw(aweme_id, cookie):
+    if not aweme_id:
+        raise ValueError("缺少作品 ID")
+    data = _comments_page_raw(aweme_id, cookie, "0", 20)
+    comments = data.get("comments") or []
+    has_audio_field = any(isinstance(c, dict) and "comment_audio" in c for c in comments)
+    audio = [parse_comment_audio(c) for c in comments if isinstance(c, dict)]
+    audio_count = sum(1 for a in audio if a["audio_url"])
+    cfg = get_config()
+    out_dir = Path(cfg.get("download_dir") or DL_DIR)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    path = out_dir / f"doucang-comment-raw-{aweme_id}.json"
+    payload = {"aweme_id": aweme_id, "exported_at": int(time.time()),
+               "note": "已脱敏：user 仅保留昵称；用于确认网页接口是否下发 comment_audio",
+               "has_comment_audio_field": has_audio_field,
+               "audio_url_count_first_page": audio_count,
+               "raw": _sanitize_raw(data)}
+    path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    return {"path": str(path), "has_comment_audio_field": has_audio_field,
+            "audio_url_count": audio_count, "comment_count": len(comments)}
+
+_AUDIO_EXT_BY_TYPE = {"audio/mpeg": "mp3", "audio/mp3": "mp3", "audio/mp4": "m4a",
+                      "audio/x-m4a": "m4a", "audio/aac": "aac", "audio/ogg": "ogg",
+                      "audio/wav": "wav", "audio/amr": "amr", "audio/opus": "opus"}
+
+def _audio_ext(url, content_type):
+    ct = (content_type or "").split(";")[0].strip().lower()
+    if ct in _AUDIO_EXT_BY_TYPE:
+        return _AUDIO_EXT_BY_TYPE[ct]
+    m = re.search(r"\.(mp3|m4a|aac|ogg|wav|amr|opus)(?:\?|$)", url or "", re.I)
+    return m.group(1).lower() if m else "m4a"
+
+def download_comment_audio(audio_url, backup_url, author, cid, subdir=None):
+    """下载语音条原声到下载目录（或子文件夹），命名 作者_评论ID.扩展名。"""
+    urls = [u for u in (audio_url, backup_url) if u]
+    if not urls:
+        raise ValueError("没有语音条音频地址")
+    cfg = get_config()
+    out_dir = Path(cfg.get("download_dir") or DL_DIR)
+    if subdir:
+        out_dir = out_dir / safe_name(subdir, 80)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    last_err = None
+    for url in urls:
+        try:
+            req = urllib.request.Request(url, headers={
+                "User-Agent": UA, "Referer": "https://www.douyin.com/"})
+            with urllib.request.urlopen(req, timeout=30) as r:
+                data = r.read()
+                ext = _audio_ext(url, r.headers.get("Content-Type"))
+            if len(data) < 100:
+                raise ValueError("音频文件异常（太小）")
+            name = f"{safe_name(author or '抖音用户', 30)}_{safe_name(str(cid or 'comment'), 40)}.{ext}"
+            path = out_dir / name
+            path.write_bytes(data)
+            return {"path": str(path), "size": len(data), "ext": ext}
+        except Exception as e:
+            last_err = e
+    raise ValueError(f"语音条下载失败：{last_err}")
+
+_audio_jobs = {}  # job_id -> {status, found, downloaded, failed, dir, message}
+
+def extract_all_comment_audio(aweme_id, cookie, job_id):
+    """翻页拉全部一级+子评论，批量下载语音条原声到子文件夹。"""
+    job = _audio_jobs[job_id]
+    subdir = f"语音条_{aweme_id}"
+    seen_cids = set()
+    try:
+        cursor, pages = "0", 0
+        while pages < 50:
+            data = _comments_page_raw(aweme_id, cookie, cursor, 20)
+            comments = data.get("comments") or []
+            pages += 1
+            for c in comments:
+                if not isinstance(c, dict):
+                    continue
+                batch = [c] + [x for x in (c.get("reply_comment") or []) if isinstance(x, dict)]
+                # 子评论翻页
+                if (c.get("reply_comment_total") or 0) > len(batch) - 1 and c.get("cid"):
+                    rcursor, rpages = "0", 0
+                    while rpages < 20:
+                        try:
+                            rdata = _replies_page_raw(aweme_id, str(c["cid"]), cookie, rcursor, 20)
+                        except Exception:
+                            break
+                        rcomments = rdata.get("comments") or []
+                        batch += [x for x in rcomments if isinstance(x, dict)]
+                        rpages += 1
+                        if not rdata.get("has_more") or not rcomments:
+                            break
+                        rcursor = str(rdata.get("cursor") or "0")
+                for item in batch:
+                    cid = str(item.get("cid") or "")
+                    if cid and cid in seen_cids:
+                        continue
+                    seen_cids.add(cid)
+                    a = parse_comment_audio(item)
+                    if not a["audio_url"]:
+                        continue
+                    job["found"] += 1
+                    author = (item.get("user") or {}).get("nickname") or "抖音用户"
+                    try:
+                        download_comment_audio(a["audio_url"], a["audio_backup_url"],
+                                               author, cid, subdir=subdir)
+                        job["downloaded"] += 1
+                    except Exception:
+                        job["failed"] += 1
+                    job["message"] = (f"已扫描 {pages} 页评论，找到语音条 {job['found']} 条，"
+                                      f"已下载 {job['downloaded']} 条")
+            if not data.get("has_more") or not comments:
+                break
+            cursor = str(data.get("cursor") or "0")
+        cfg = get_config()
+        job["dir"] = str(Path(cfg.get("download_dir") or DL_DIR) / safe_name(subdir, 80))
+        job["status"] = "done"
+        if job["found"] == 0:
+            job["message"] = ("未找到语音条：网页接口可能未下发 comment_audio，"
+                              "或该视频评论区没有语音条。可先「导出原始数据」确认字段，"
+                              "若无字段需手机端抓包获取原声。")
+        else:
+            job["message"] = (f"完成：找到 {job['found']} 条，已下载 {job['downloaded']} 条"
+                              + (f"，失败 {job['failed']} 条" if job["failed"] else "")
+                              + f"，保存在 {job['dir']}")
+    except Exception as e:
+        job["status"] = "error"
+        job["message"] = f"提取失败：{e}"
 
 def mix_info(raw):
     raw = raw or {}
@@ -1109,7 +1339,7 @@ def remove_failed(aweme_id):
 
 
 # ---------- better-douyin 界面契约（contracts.ts 形状） ----------
-APP_VERSION = "1.1.0"
+APP_VERSION = "1.1.1"
 
 def _first_url(obj):
     if isinstance(obj, dict):
@@ -1820,6 +2050,11 @@ class Handler(BaseHTTPRequestHandler):
                                        "cookie_set": sess["status"] == "success",
                                        "nickname": sess.get("nickname", ""),
                                        "sec_uid": sess.get("sec_uid", "")})
+            if path == "/api/app/comment-audio/extract-status":
+                job = _audio_jobs.get((query.get("job_id") or [""])[0])
+                if not job:
+                    return self.fail(ValueError("提取任务不存在"))
+                return self.send_json({"success": True, **job})
             if path == "/api/app/tasks":
                 return self.send_json({"success": True, "tasks": task_list()})
             if path == "/api/app/history":
@@ -2066,6 +2301,32 @@ class Handler(BaseHTTPRequestHandler):
                                                   + (f"，跳过已下载 {skipped} 个" if skipped else ""),
                                        "task_id": queued[0],
                                        "total_videos": len(queued)})
+            if path == "/api/app/comment-audio/download":
+                result = download_comment_audio(
+                    str(body.get("audio_url") or ""), str(body.get("audio_backup_url") or ""),
+                    str(body.get("author") or ""), str(body.get("cid") or ""))
+                return self.send_json({"success": True,
+                                       "message": f"原声已保存：{result['path']}", **result})
+            if path == "/api/app/comment-audio/extract-all":
+                aweme_id = str(body.get("aweme_id") or "")
+                if not aweme_id:
+                    return self.fail(ValueError("缺少作品 ID"))
+                job_id = f"audio-{int(time.time() * 1000)}"
+                _audio_jobs[job_id] = {"status": "running", "found": 0, "downloaded": 0,
+                                       "failed": 0, "dir": "", "message": "正在扫描评论区…"}
+                threading.Thread(target=extract_all_comment_audio,
+                                 args=(aweme_id, cookie or anonymous_cookie(), job_id),
+                                 daemon=True).start()
+                return self.send_json({"success": True, "job_id": job_id,
+                                       "message": "已开始提取全部语音条"})
+            if path == "/api/app/comments/raw-export":
+                result = export_comment_raw(str(body.get("aweme_id") or ""),
+                                            cookie or anonymous_cookie())
+                msg = (f"原始数据已导出：{result['path']}；"
+                       + (f"检测到 comment_audio 字段，第一页语音条 {result['audio_url_count']} 条"
+                          if result["has_comment_audio_field"]
+                          else "第一页未检测到 comment_audio 字段，网页接口可能未下发语音条"))
+                return self.send_json({"success": True, "message": msg, **result})
             if path == "/api/app/tasks/cancel":
                 tid = str(body.get("task_id") or "")
                 cancelled_tasks.add(tid)
