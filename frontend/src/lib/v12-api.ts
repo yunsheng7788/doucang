@@ -269,13 +269,14 @@ export async function getProfileUsers(kind: "following" | "followers", secUid?: 
     hasMore: bool(data.has_more),
   };
 }
-export async function getProfileOverview(secUid?: string): Promise<{ stats: Rec; topVideos: VideoInfo[]; raw: Rec }> {
+export async function getProfileOverview(secUid?: string): Promise<{ stats: Rec; topVideos: VideoInfo[]; worksError: string; raw: Rec }> {
   const data = await apiGet(`/api/app/profile/overview${qs({ sec_uid: secUid })}`);
   const stats = asRec(data.stats || data.overview || data.user || data);
   const topRaw = (Array.isArray(data.top_videos) ? data.top_videos
     : Array.isArray(data.ranking) ? data.ranking
     : Array.isArray(data.videos) ? data.videos : []) as Rec[];
-  return { stats, topVideos: normalizeVideos(topRaw), raw: data };
+  // works_error：作品子接口失败时统计仍可用，只降级排行区域
+  return { stats, topVideos: normalizeVideos(topRaw), worksError: str(data.works_error), raw: data };
 }
 
 // ── 通知与私信 ──
@@ -283,34 +284,69 @@ export interface NoticeRow {
   id: string; type: string; type_label: string; actor_name: string; actor_avatar: string;
   actor_sec_uid: string; content: string; create_time: number; has_read: boolean;
   aweme_id: string; cover: string; raw: Rec;
+  action_text: string; content_text: string; aweme_title: string; unread: boolean;
+  /** 短类型标签：点赞/赞评论/评论/关注/@我/收藏/通知 */
+  type_tag: string;
+  /** 群聊相关通知才有；解析不到群名时为空字符串，不编造 */
+  is_group: boolean; group_name: string;
+}
+function noticeTypeTag(type: string, label: string): string {
+  const t = `${type} ${label}`.toLowerCase();
+  if (/comment_like|赞.*评论/.test(t)) return "赞评论";
+  if (/like|digg|点赞|赞了/.test(t)) return "点赞";
+  if (/collect|收藏/.test(t)) return "收藏";
+  if (/follow|关注/.test(t)) return "关注";
+  if (/mention|@|提到/.test(t)) return "@我";
+  if (/comment|reply|评论|回复/.test(t)) return "评论";
+  return "通知";
 }
 export function normNotice(r: Rec): NoticeRow {
   const users = Array.isArray(r.users) ? (r.users as Rec[]) : [];
   const actor = asRec(r.actor || r.user || r.from_user || users[0]);
   const aweme = asRec(r.aweme || r.video);
   const comment = asRec(r.comment);
+  // 群聊相关通知：只认显式群字段（group_name/group 对象/群聊会话），
+  // 解析不到就不标群名，避免把单聊/作品名误标成群。
+  const groupRec = asRec(r.group);
+  const convRec = asRec(r.conversation);
+  const explicitGroupName = str(r.group_name) || str(r.groupName)
+    || str(groupRec.name) || str(groupRec.title) || str(groupRec.group_name);
+  const convIsGroup = bool(r.is_group) || str(r.chat_type) === "group"
+    || str(convRec.chat_type) === "group" || num(convRec.conversation_type) === 2;
+  const groupName = explicitGroupName || (convIsGroup
+    ? str(r.conversation_name) || str(convRec.name) || str(convRec.group_name) : "");
   return {
     id: str(r.id) || str(r.notice_id) || `${str(r.type)}-${str(r.create_time)}-${str(actor.uid)}`,
     type: str(r.type) || str(r.notice_type),
     type_label: str(r.type_label) || str(r.label_text) || str(r.label),
-    actor_name: str(actor.nickname) || str(r.actor_name) || "抖音用户",
-    actor_avatar: str(actor.avatar) || str(actor.avatar_thumb) || str(actor.avatar_medium),
-    actor_sec_uid: str(actor.sec_uid),
-    content: str(r.content) || str(r.text) || str(comment.text) || str(r.label_text),
-    create_time: toMs(r.create_time ?? r.time ?? r.timestamp),
-    has_read: bool(r.has_read ?? r.read),
-    aweme_id: str(aweme.aweme_id) || str(r.aweme_id),
-    cover: str(aweme.cover) || str(aweme.cover_url) || str(r.cover),
+    actor_name: str(r.actor_name) || str(actor.nickname) || "抖音用户",
+    actor_avatar: str(r.actor_avatar) || str(actor.avatar) || str(actor.avatar_thumb) || str(actor.avatar_medium),
+    actor_sec_uid: str(r.actor_sec_uid) || str(actor.sec_uid),
+    content: str(r.content_text) || str(r.content) || str(r.text) || str(comment.text) || str(r.label_text),
+    create_time: toMs(r.create_time ?? r.created_at ?? r.time ?? r.timestamp),
+    has_read: r.unread !== undefined ? !bool(r.unread) : bool(r.has_read ?? r.read),
+    aweme_id: str(r.aweme_id) || str(aweme.aweme_id),
+    cover: str(r.aweme_cover) || str(r.cover) || str(aweme.cover) || str(aweme.cover_url),
+    action_text: str(r.action_text) || str(r.type_label),
+    content_text: str(r.content_text) || str(r.comment_text) || str(comment.text),
+    aweme_title: str(r.aweme_title) || str(aweme.desc) || str(aweme.title),
+    unread: r.unread !== undefined ? bool(r.unread) : !bool(r.has_read ?? r.read),
+    type_tag: noticeTypeTag(str(r.type) || str(r.notice_type),
+      str(r.type_label) || str(r.action_text)),
+    is_group: convIsGroup || Boolean(explicitGroupName),
+    group_name: groupName,
     raw: r,
   };
 }
 export async function getNoticesV12(cursor?: string): Promise<{ items: NoticeRow[]; cursor: string; hasMore: boolean; unread: number }> {
   const data = await apiGet(`/api/app/notices${qs({ cursor, max_time: cursor, count: 30 })}`);
+  const items = pickItems(data, ["notices"]).map(normNotice);
   return {
-    items: pickItems(data, ["notices"]).map(normNotice),
+    items,
     cursor: str(data.cursor_str) || str(data.cursor) || str(data.next_cursor) || str(data.max_time),
     hasMore: bool(data.has_more),
-    unread: num(data.unread_count),
+    // 后端未读总数优先；缺失/为 0 但本页有未读时用本页计数兜底，角标不能恒 0
+    unread: Math.max(num(data.unread_count), items.filter((n) => n.unread).length),
   };
 }
 export interface Conversation {
@@ -318,6 +354,9 @@ export interface Conversation {
   id: string; conversation_id: string; conversation_short_id: string; conversation_type: number;
   uid: string; sec_uid: string; peer_sec_uid: string; nickname: string; avatar: string;
   last_message: string; last_time: number; unread_count: number; raw: Rec;
+  /** 单聊/群聊语义（后端 chat_type 优先，旧后端按 type/成员数兜底） */
+  chat_type: "single" | "group"; is_group: boolean;
+  group_name: string; member_count: number; display_name: string;
 }
 export type ChatMessageKind = "text" | "image" | "video" | "voice" | "emoji" | "share" | "file" | "other";
 export interface ChatMessageMedia {
@@ -331,30 +370,54 @@ export interface ChatMessage {
   sender_uid: string; sender_sec_uid: string; is_self: boolean; create_time: number;
   media: ChatMessageMedia | null; aweme_id: string; aweme_url: string; raw: Rec;
 }
-export async function getConversations(): Promise<Conversation[]> {
+export async function getConversations(): Promise<{ items: Conversation[]; unreadTotal: number }> {
   const data = await apiGet("/api/app/messages/conversations");
-  return pickItems(data, ["conversations"]).map((r) => {
+  const items = pickItems(data, ["conversations"]).map((r) => {
     const u = asRec(r.user || r.peer || r.friend);
     const last = asRec(r.last_message);
     const convId = str(r.conversation_id) || str(r.id) || str(r.conv_id) || str(u.sec_uid) || str(u.uid);
     const peerSecUid = str(r.peer_sec_uid) || str(r.sec_uid) || str(u.sec_uid);
+    const memberCount = Math.max(0, num(r.member_count ?? r.participant_count
+      ?? (Array.isArray(r.participants) ? r.participants.length : 0)));
+    const rawChatType = str(r.chat_type).toLowerCase();
+    const isGroup = rawChatType === "group" || (rawChatType !== "single"
+      && (bool(r.is_group) || num(r.conversation_type ?? r.type, 1) === 2
+        || memberCount > 2));
+    const rawName = str(r.nickname) || str(u.nickname);
+    // group_name 只认后端显式字段；无群名时 display_name 兜底，不编造
+    const groupName = str(r.group_name);
+    const displayName = str(r.display_name) || (isGroup
+      ? groupName || rawName
+        || (memberCount > 2 ? `群聊（${memberCount}人）` : "未命名群聊")
+      : rawName || "抖音用户");
     return {
       id: convId,
       conversation_id: convId,
+      // short_id 是 int64 大整数，后端以字符串下发；只做字符串透传，
+      // 绝不能 Number() 转换，否则丢精度回传历史接口报 conversation not found
       conversation_short_id: str(r.conversation_short_id) || str(r.short_id),
       conversation_type: num(r.conversation_type ?? r.type, 1),
       uid: str(r.uid) || str(u.uid),
       sec_uid: peerSecUid,
       peer_sec_uid: peerSecUid,
-      nickname: str(r.nickname) || str(u.nickname) || "抖音用户",
+      nickname: displayName,
+      chat_type: isGroup ? "group" as const : "single" as const,
+      is_group: isGroup,
+      group_name: groupName,
+      member_count: memberCount,
+      display_name: displayName,
       avatar: str(r.avatar) || str(r.avatar_thumb) || str(u.avatar_thumb) || str(u.avatar),
       last_message: str(r.last_message_text) || str(last.text) || str(last.content) ||
         (typeof r.last_message === "string" ? r.last_message : ""),
       last_time: toMs(r.last_time ?? r.update_time ?? last.create_time),
-      unread_count: num(r.unread_count ?? r.unread),
+      unread_count: Math.max(0, num(r.unread_count ?? r.unread)),
       raw: r,
     };
   });
+  const unreadTotal = data.unread_total != null || data.unread_count != null
+    ? Math.max(0, num(data.unread_total ?? data.unread_count))
+    : items.reduce((sum, c) => sum + c.unread_count, 0);
+  return { items, unreadTotal };
 }
 const CHAT_KINDS: ChatMessageKind[] = ["text", "image", "video", "voice", "emoji", "share", "file", "other"];
 function normChatMedia(v: unknown): ChatMessageMedia | null {

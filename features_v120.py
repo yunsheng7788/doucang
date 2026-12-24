@@ -1033,17 +1033,27 @@ def _user_list(kind, query):
 
 def profile_overview():
     cookie = _require_login("主页概览")
-    data = srv.api_get("/aweme/v1/web/user/profile/self/", {}, cookie)
-    srv._check_status(data, "主页概览")
+    try:
+        data = srv.api_get("/aweme/v1/web/user/profile/self/", {}, cookie)
+    except Exception as e:
+        # 透传具体子接口名，前端只在概览区域内提示+重试
+        raise ValueError("主页数据概览加载失败"
+                         f"（/aweme/v1/web/user/profile/self/）：{e}") from e
+    srv._check_status(data, "主页数据概览")
     user = data.get("user") or {}
     if not user.get("sec_uid"):
-        raise ValueError("没拿到账号信息，Cookie 可能已失效，请重新扫码登录")
-    # 热门作品：拉自己最近最多 3 页作品按点赞数排序取前 5
-    works, cursor = [], "0"
+        raise ValueError("主页数据概览加载失败"
+                         "（/aweme/v1/web/user/profile/self/）："
+                         "没拿到账号信息，Cookie 可能已失效，请重新扫码登录")
+    # 热门作品：拉自己最近最多 3 页作品按点赞数排序取前 5。
+    # 作品子接口失败（如 HTTP 444）不拖垮概览：统计照常返回，
+    # works_error 透传具体子接口名，前端在排行区域内提示+重试。
+    works, cursor, works_error = [], "0", ""
     for _ in range(3):
         try:
             page = srv.fetch_user_videos(user["sec_uid"], cookie, cursor, 20)
-        except Exception:
+        except Exception as e:
+            works_error = str(e)
             break
         works.extend(page["items"])
         if not page["has_more"] or not page["items"]:
@@ -1070,33 +1080,296 @@ def profile_overview():
                       "follower_count": user.get("follower_count") or 0,
                       "aweme_count": user.get("aweme_count") or 0,
                       "favoriting_count": user.get("favoriting_count") or 0},
-            "top_works": top, "top_videos": top, "ranking": top}
+            "top_works": top, "top_videos": top, "ranking": top,
+            "works_error": works_error}
 
 
 # ---------------------------------------------------------------- 通知 / 私信
-_NOTICE_TYPE_BY_CODE = {1: "like", 2: "comment", 3: "follow", 4: "other",
-                        5: "other", 6: "other", 7: "follow", 8: "comment",
-                        9: "like"}
+# notice_list_v2 条目真实结构（协议事实，多方实测交叉确认）：
+#   {nid/nid_str, type: int, create_time, has_read, <业务块>: {...}}
+#   type: 1 点赞作品 / 41 赞评论 / 31 评论·回复 / 33 关注 / 45 @我。
+#   业务块按类型命名且多套一层：评论在 comment.comment{cid,text,aweme_id,
+#   user{nickname,uid,sec_uid,avatar_thumb{url_list}}}，点赞/关注在
+#   digg/follow 块内的 user/users + aweme{desc,video{cover{url_list}}}。
+# 旧解析只看 raw.user / (comment).user / raw.aweme.cover，全部落空 →
+# 前端只能显示「抖音用户」占位、无头像/评论/封面。且旧返回没有
+# unread_count，前端角标恒 0。下面做防御式多层提取（显式路径优先，
+# 再限深 BFS 兜底；跳过 aweme.author=自己、reply_to=被回复者，避免误认）。
+_NOTICE_KIND_BY_CODE = {1: "like", 41: "comment_like", 31: "comment",
+                        33: "follow", 45: "mention", 2: "collect",
+                        3: "follow", 7: "follow", 8: "comment", 9: "like"}
+_NOTICE_KIND_BY_BLOCK = (("digg", "like"), ("like", "like"),
+                         ("comment", "comment"), ("reply", "comment"),
+                         ("follow", "follow"), ("mention", "mention"),
+                         ("at", "mention"), ("collect", "collect"),
+                         ("share", "share"))
+_NOTICE_ACTION = {"like": "赞了你的作品", "comment_like": "赞了你的评论",
+                  "comment": "评论了你的作品", "follow": "关注了你",
+                  "mention": "提到了你", "collect": "收藏了你的作品",
+                  "share": "分享了你的作品", "other": "通知"}
+_NOTICE_SKIP_KEYS = {"author", "reply_to_user", "reply_user", "to_user",
+                     "owner", "self_user"}
+
+
+def _n_dict(v):
+    return v if isinstance(v, dict) else {}
+
+
+def _n_str(v):
+    return v.strip() if isinstance(v, str) else (str(v) if v not in (None, "") else "")
+
+
+def _n_url(v):
+    """avatar_thumb/cover 等 {url_list:[...]} 或纯字符串 → 首个 URL。"""
+    if isinstance(v, str):
+        return v
+    if isinstance(v, list):
+        for x in v:
+            u = _n_url(x)
+            if u:
+                return u
+        return ""
+    if isinstance(v, dict):
+        for k in ("url_list", "url", "uri", "main_url"):
+            u = _n_url(v.get(k))
+            if u:
+                return u
+    # srv._first_url 只认 {url_list}，与上面等价；保留兜底防形状漂移
+    try:
+        return srv._first_url(v) or ""
+    except Exception:
+        return ""
+
+
+def _n_walk(obj, depth=0):
+    """限深 BFS 产出 (key, dict)，跳过作者/被回复者子树。"""
+    if depth > 5 or not isinstance(obj, dict):
+        return
+    for k, v in obj.items():
+        if k in _NOTICE_SKIP_KEYS:
+            continue
+        if isinstance(v, dict):
+            yield k, v
+            yield from _n_walk(v, depth + 1)
+        elif isinstance(v, list):
+            for x in v:
+                if isinstance(x, dict):
+                    yield k, x
+                    yield from _n_walk(x, depth + 1)
+
+
+def _n_is_user(d):
+    return bool(d.get("nickname")) and bool(
+        d.get("sec_uid") or d.get("uid") or d.get("avatar_thumb")
+        or d.get("avatar_medium") or d.get("unique_id"))
+
+
+def _n_user_view(d):
+    avatar = (_n_url(d.get("avatar_thumb")) or _n_url(d.get("avatar_medium"))
+              or _n_url(d.get("avatar_larger")) or _n_url(d.get("avatar")))
+    return {"uid": _n_str(d.get("uid")), "sec_uid": _n_str(d.get("sec_uid")),
+            "nickname": _n_str(d.get("nickname")), "avatar": avatar,
+            "unique_id": _n_str(d.get("unique_id")),
+            "follow_status": d.get("follow_status") or 0,
+            "follower_status": d.get("follower_status") or 0}
+
+
+def _notice_kind_code(raw):
+    code = raw.get("type", raw.get("notice_type"))
+    if isinstance(code, str) and code.strip().isdigit():
+        code = int(code.strip())
+    if isinstance(code, int) and not isinstance(code, bool):
+        kind = _NOTICE_KIND_BY_CODE.get(code)
+        if kind:
+            return kind, code
+    if isinstance(code, str):
+        low = code.lower()
+        for key, kind in _NOTICE_KIND_BY_BLOCK + (("comment_like", "comment_like"),):
+            if key in low:
+                return kind, 0
+    for key, kind in _NOTICE_KIND_BY_BLOCK:
+        if isinstance(raw.get(key), dict) and raw[key]:
+            return kind, code if isinstance(code, int) else 0
+    return "other", code if isinstance(code, int) else 0
 
 
 def _notice_type(raw):
-    for key, kind in (("digg", "like"), ("like", "like"),
-                      ("comment", "comment"), ("reply", "comment"),
-                      ("follow", "follow")):
+    return _notice_kind_code(raw)[0]
+
+
+def _notice_unread(raw, block):
+    """返回 True/False；条目无任何已读字段时返回 None（由总数推断）。"""
+    for src in (raw, block):
+        for k in ("has_read", "is_read", "read", "hasRead"):
+            if k in src and src[k] is not None:
+                return not bool(src[k])
+        for k in ("unread", "is_unread", "has_unread"):
+            if k in src and src[k] is not None:
+                return bool(src[k])
+        if isinstance(src.get("unread_count"), (int, float)):
+            return src["unread_count"] > 0
+        if isinstance(src.get("read_status"), (int, float)):
+            return src["read_status"] == 0
+    return None
+
+
+def parse_notice_item(raw):
+    """单条 notice_list_v2 → 统一字段（新旧前端字段并存）。"""
+    raw = _n_dict(raw)
+    kind, code = _notice_kind_code(raw)
+    block = {}
+    for key, _k in _NOTICE_KIND_BY_BLOCK:
         if isinstance(raw.get(key), dict) and raw[key]:
-            return kind
-    t = raw.get("notice_type", raw.get("type"))
-    if isinstance(t, str):
-        low = t.lower()
-        for key, kind in (("digg", "like"), ("like", "like"),
-                          ("comment", "comment"), ("reply", "comment"),
-                          ("follow", "follow")):
-            if key in low:
-                return kind
-        return "other"
-    if isinstance(t, int):
-        return _NOTICE_TYPE_BY_CODE.get(t, "other")
-    return "other"
+            block = raw[key]
+            break
+    # 评论对象：comment.comment 优先，其次任意 {cid,text} 形状
+    comment_raw = {}
+    for cand in (_n_dict(block.get("comment")), _n_dict(raw.get("comment"))):
+        if cand.get("cid") or cand.get("text"):
+            comment_raw = cand
+            break
+    if not comment_raw:
+        for _k, d in _n_walk(raw):
+            if d.get("cid") and isinstance(d.get("text"), str):
+                comment_raw = d
+                break
+    # 触发用户：显式路径 → users 列表 → BFS 首个 user 形状
+    users, seen = [], set()
+
+    def add_user(d, explicit=False):
+        # 显式路径的用户只有昵称也认；BFS 兜底要求更强形状防误认
+        if isinstance(d, dict) and (_n_is_user(d)
+                                    or (explicit and d.get("nickname"))):
+            v = _n_user_view(d)
+            key = v["sec_uid"] or v["uid"] or v["nickname"]
+            if key not in seen:
+                seen.add(key)
+                users.append(v)
+
+    # 赞评论(41)的 comment.user 是自己，触发者在 digg.users，顺序不能反
+    for lst in (block.get("users"), raw.get("users"),
+                _n_dict(block.get("digg")).get("users")):
+        for u in lst if isinstance(lst, list) else []:
+            add_user(_n_dict(u), explicit=True)
+    cands = [block.get("user"), block.get("from_user"), block.get("actor"),
+             raw.get("user"), raw.get("from_user"), raw.get("actor")]
+    if kind in ("comment", "mention"):
+        cands.insert(0, comment_raw.get("user"))
+    for cand in cands:
+        add_user(_n_dict(cand), explicit=True)
+    if not users:
+        for k, d in _n_walk(raw):
+            if k in ("user", "from_user", "actor", "users"):
+                add_user(d)
+            if users:
+                break
+    actor = users[0] if users else {"uid": "", "sec_uid": "", "nickname": "",
+                                    "avatar": "", "unique_id": "",
+                                    "follow_status": 0, "follower_status": 0}
+    # 相关作品：显式 aweme → BFS {aweme_id, desc/video} → comment.aweme_id
+    aweme_raw = {}
+    for cand in (block.get("aweme"), raw.get("aweme"),
+                 _n_dict(block.get("comment")).get("aweme"),
+                 comment_raw.get("aweme")):
+        if isinstance(cand, dict) and (cand.get("aweme_id") or cand.get("desc")):
+            aweme_raw = cand
+            break
+    if not aweme_raw:
+        for k, d in _n_walk(raw):
+            if k == "aweme" and (d.get("aweme_id") or d.get("desc")):
+                aweme_raw = d
+                break
+    video = _n_dict(aweme_raw.get("video"))
+    cover = (_n_url(aweme_raw.get("cover")) or _n_url(video.get("cover"))
+             or _n_url(video.get("origin_cover"))
+             or _n_url(video.get("dynamic_cover"))
+             or _n_url(aweme_raw.get("cover_url"))
+             or _n_url(_n_dict(aweme_raw.get("images")).get("url_list"))
+             or _n_url((aweme_raw.get("images") or [None])[0]
+                       if isinstance(aweme_raw.get("images"), list) else None)
+             or _n_url(raw.get("cover")) or _n_url(block.get("cover")))
+    aweme_id = _n_str(aweme_raw.get("aweme_id") or comment_raw.get("aweme_id")
+                      or raw.get("aweme_id") or block.get("aweme_id")
+                      or raw.get("item_id"))
+    aweme_title = _n_str(aweme_raw.get("desc") or aweme_raw.get("title"))
+    content_text = _n_str(comment_raw.get("text") or comment_raw.get("content"))
+    is_reply = bool(comment_raw.get("reply_comment")
+                    or comment_raw.get("reply_to_user")
+                    or comment_raw.get("is_sub"))
+    action = _NOTICE_ACTION.get(kind, "通知")
+    if kind == "comment" and is_reply:
+        action = "回复了你的评论"
+    label_text = _n_str(raw.get("label_text") or block.get("label_text"))
+    content = content_text or aweme_title or _n_str(
+        raw.get("content") if isinstance(raw.get("content"), str) else "")
+    ts = raw.get("create_time") or block.get("create_time") \
+        or comment_raw.get("create_time") or raw.get("timestamp") or 0
+    try:
+        ts = int(float(ts))
+    except (TypeError, ValueError):
+        ts = 0
+    if ts > 10_000_000_000:  # 毫秒 → 秒
+        ts //= 1000
+    unread = _notice_unread(raw, block)
+    merge_count = raw.get("merge_count") or block.get("merge_count") \
+        or len(users) or 1
+    comment_view = None
+    if comment_raw:
+        cu = _n_user_view(_n_dict(comment_raw.get("user"))) \
+            if _n_is_user(_n_dict(comment_raw.get("user"))) else actor
+        reply_to = _n_dict(comment_raw.get("reply_to_user"))
+        comment_view = {
+            "cid": _n_str(comment_raw.get("cid") or comment_raw.get("id")),
+            "root_cid": _n_str(comment_raw.get("root_cid")),
+            "is_sub": bool(comment_raw.get("is_sub") or is_reply),
+            "text": content_text,
+            "digg_count": comment_raw.get("digg_count") or 0,
+            "create_time": comment_raw.get("create_time") or ts,
+            "user": cu,
+            "reply_to_user": _n_user_view(reply_to) if _n_is_user(reply_to) else None,
+            "reply_to_text": _n_str(
+                _n_dict(comment_raw.get("reply_comment")).get("text")
+                or comment_raw.get("reply_to_text")),
+        }
+    return {
+        "id": _n_str(raw.get("nid_str") or raw.get("nid") or raw.get("id")
+                     or raw.get("notice_id")),
+        "type": kind, "type_code": code, "notice_type": code or kind,
+        "type_label": action, "action_text": action, "label_text": label_text,
+        "actor_name": actor["nickname"], "actor_avatar": actor["avatar"],
+        "actor_sec_uid": actor["sec_uid"], "actor_uid": actor["uid"],
+        "actor": actor, "users": users, "merge_count": merge_count,
+        "content_text": content_text, "comment_text": content_text,
+        "content": content, "text": content,
+        "aweme_id": aweme_id, "aweme_title": aweme_title,
+        "aweme_cover": cover, "cover": cover,
+        "aweme": {"aweme_id": aweme_id, "desc": aweme_title,
+                  "title": aweme_title, "cover": cover} if aweme_id or cover else None,
+        "comment": comment_view, "is_reply": is_reply,
+        "unread": bool(unread), "has_read": not bool(unread),
+        "_unread_known": unread is not None,
+        "create_time": ts, "created_at": ts,
+    }
+
+
+def _notice_total_unread(data, items):
+    """顶层未读总数优先；无则数本页未读。条目无已读字段但有总数时，
+    按列表新→旧把前 N 条标未读（未读必然是最新的那批）。"""
+    total = None
+    for k in ("unread_count", "unread_notice_count", "notice_unread_count",
+              "unread", "count_unread"):
+        v = data.get(k) if isinstance(data, dict) else None
+        if isinstance(v, (int, float)) and not isinstance(v, bool):
+            total = int(v)
+            break
+    if total is None:
+        total = sum(1 for it in items if it["unread"])
+    elif total > 0 and items and not any(it["_unread_known"] for it in items):
+        for it in items[:total]:
+            it["unread"], it["has_read"] = True, False
+    for it in items:
+        it.pop("_unread_known", None)
+    return max(0, total)
 
 
 def notices_list(query):
@@ -1104,8 +1377,9 @@ def notices_list(query):
     # 参数形状对照成熟项目 cv-cat/DouYin_Spider 的通知实现（协议事实）：
     # notice_group 必须为合法分组（960 综合/700 全部/401 粉丝/601 @我/
     # 2 评论/3 点赞），传 0 服务端直接 status_code=5 参数不合法；
-    # is_new_notice/is_mark_read 必带。翻页用响应 min_time/max_time 成对回传，
-    # cursor 编码为 "min_time:max_time" 对前端保持不透明。
+    # is_new_notice/is_mark_read 必带（is_mark_read=1 打开即标已读，
+    # 未读状态以本次响应为准回传前端角标）。翻页用响应 min_time/max_time
+    # 成对回传，cursor 编码为 "min_time:max_time" 对前端保持不透明。
     cursor = str((query.get("cursor") or ["0"])[0] or "0")
     min_time, _, max_time = cursor.partition(":")
     params = {"count": "20", "notice_group": "960",
@@ -1120,41 +1394,16 @@ def notices_list(query):
     if isinstance(data, dict) and data.get("status_code") not in (0, None):
         raise ValueError(f"通知接口被拒绝 status_code={data.get('status_code')} "
                          f"{data.get('status_msg') or ''}（请确认已扫码登录）")
+    data = data if isinstance(data, dict) else {}
     raw_list = (data.get("notice_list_v2") or data.get("notice_list")
                 or data.get("notices") or [])
-    items = []
-    for raw in raw_list:
-        if not isinstance(raw, dict):
-            continue
-        actor = (raw.get("user") or raw.get("from_user") or raw.get("actor")
-                 or (raw.get("digg") or {}).get("user")
-                 or (raw.get("comment") or {}).get("user")
-                 or (raw.get("follow") or {}).get("user") or {})
-        aweme = raw.get("aweme") or {}
-        text = (raw.get("content") or raw.get("desc") or raw.get("text")
-                or (raw.get("comment") or {}).get("text") or "")
-        items.append({
-            "id": str(raw.get("id") or raw.get("notice_id") or ""),
-            "type": _notice_type(raw),
-            "actor_name": actor.get("nickname") or "",
-            "actor_avatar": srv._first_url(actor.get("avatar_thumb")),
-            "actor_sec_uid": actor.get("sec_uid") or "",
-            "text": text if isinstance(text, str) else "",
-            "aweme_id": str(raw.get("aweme_id") or aweme.get("aweme_id")
-                            or raw.get("item_id") or ""),
-            "create_time": raw.get("create_time") or raw.get("timestamp") or 0,
-            "type_label": {"like": "点赞", "comment": "评论", "follow": "关注"}.get(_notice_type(raw), "通知"),
-            "content": text if isinstance(text, str) else "",
-            "has_read": bool(raw.get("has_read") or raw.get("is_read")),
-            "cover": srv._first_url(aweme.get("cover")) if isinstance(aweme, dict) else "",
-            "actor": {"nickname": actor.get("nickname") or "",
-                      "avatar": srv._first_url(actor.get("avatar_thumb")),
-                      "sec_uid": actor.get("sec_uid") or ""},
-        })
+    items = [parse_notice_item(r) for r in raw_list if isinstance(r, dict)]
+    unread_count = _notice_total_unread(data, items)
     has_more = bool(data.get("has_more")) and bool(items)
     next_cursor = f"{data.get('min_time') or 0}:{data.get('max_time') or 0}"
-    return {"success": True, "items": items, "has_more": has_more,
-            **_cursor_pair(next_cursor)}
+    return {"success": True, "items": items, "notices": items,
+            "count": len(items), "unread_count": unread_count,
+            "has_more": has_more, **_cursor_pair(next_cursor)}
 
 
 def _messages_unavailable(what, detail=""):
@@ -1201,23 +1450,122 @@ def messages_history(query):
 
 
 # ---------------------------------------------------------------- 搜索增强
+# 参数对照 DouYin_Spider 搜索实现核对的协议事实自写（无许可证，不抄代码）：
+# - 视频频道走 /aweme/v1/web/search/item/ + aweme_video_web，
+#   不是 general/search/single（旧版拿综合接口查视频频道，
+#   status_code=0 但返回 0 条，自检还误判通过）；
+# - 综合频道 general/search/single 只认 aweme_general，筛选走
+#   filter_selected JSON，版本 190600/19.6.0；
+# - list_type=single（multi 静默空结果）、from_group_id/pc_search_top_1_params
+#   浏览器都发、need_filter_settings 首屏 1 翻页 0；
+# - uifid（UIFID_TEMP/UIFID Cookie，参数+请求头）与 verifyFp/fp
+#   （s_v_web_id）缺了会静默空结果。webid 本地 Cookie 里没有，不编造。
+def _search_identity(cookie):
+    cookies = srv.parse_cookie(cookie) if hasattr(srv, "parse_cookie") else {}
+    uifid = ""
+    for key in ("UIFID_TEMP", "UIFID"):
+        if str(cookies.get(key) or "").strip():
+            uifid = str(cookies[key]).strip()
+            break
+    params, headers = {}, {}
+    if uifid:
+        params["uifid"] = uifid
+        headers["uifid"] = uifid
+    fp = str(cookies.get("s_v_web_id") or "").strip()
+    if fp:
+        params["verifyFp"] = fp
+        params["fp"] = fp
+    return params, headers
+
+
+def _search_nil_detail(data):
+    """搜索为空的真实原因：status_code/msg、search_nil_type、容器条数。"""
+    if hasattr(srv, "_search_nil_detail"):
+        return srv._search_nil_detail(data)
+    if not isinstance(data, dict):
+        return f"响应不是对象（{type(data).__name__}）"
+    parts = [f"status_code={data.get('status_code')}"]
+    if str(data.get("status_msg") or "").strip():
+        parts.append(str(data["status_msg"]).strip())
+    nil = data.get("search_nil_info")
+    if isinstance(nil, dict) and nil:
+        nil_type = (nil.get("search_nil_type") or nil.get("nil_type")
+                    or nil.get("type") or "")
+        if nil_type:
+            parts.append(f"search_nil_type={nil_type}")
+    for key in ("data", "aweme_list", "user_list"):
+        v = data.get(key)
+        if isinstance(v, (list, dict)):
+            parts.append(f"{key}={len(v)}条")
+    if "has_more" in data:
+        parts.append(f"has_more={data.get('has_more')}")
+    return "，".join(parts)
+
+
+def _search_params(keyword, channel, offset, cookie):
+    """按频道组装 (path, params, headers, count)。
+    aweme_video_web -> search/item；aweme_general -> general/search/single；
+    其余频道（话题/音乐等无成熟对照）沿用 general/search/single，
+    只修正已确认的通用字段（list_type/from_group_id/身份参数）。"""
+    offset = int(offset or 0)
+    identity, headers = _search_identity(cookie)
+    need_filter = "1" if offset == 0 else "0"
+    if channel == "aweme_video_web":
+        params = {"keyword": keyword, "search_channel": channel,
+                  "enable_history": "1", "sort_type": "0",
+                  "publish_time": "0", "filter_duration": "",
+                  "search_range": "0", "search_source": "normal_search",
+                  "query_correct_type": "1", "is_filter_search": "1",
+                  "from_group_id": "", "offset": str(offset), "count": "16",
+                  "need_filter_settings": need_filter,
+                  "list_type": "single", "pc_search_top_1_params": "",
+                  "version_code": "170400", "version_name": "17.4.0",
+                  "round_trip_time": "50"}
+        params.update(identity)
+        return "/aweme/v1/web/search/item/", params, headers, 16
+    if channel == "aweme_general":
+        params = {"keyword": keyword, "search_channel": channel,
+                  "enable_history": "1",
+                  "filter_selected": ('{"sort_type":"0","publish_time":"0",'
+                                      '"filter_duration":"","search_range":"",'
+                                      '"content_type":""}'),
+                  "search_source": "tab_search", "query_correct_type": "1",
+                  "is_filter_search": "0", "from_group_id": "",
+                  "disable_rs": "0", "offset": str(offset), "count": "15",
+                  "need_filter_settings": need_filter,
+                  "list_type": "single",
+                  "pc_search_top_1_params": '{"enable_ai_search_top_1":1}',
+                  "search_id": "", "version_code": "190600",
+                  "version_name": "19.6.0", "round_trip_time": "0"}
+        params.update(identity)
+        return ("/aweme/v1/web/general/search/single/", params, headers, 15)
+    params = {"keyword": keyword, "search_channel": channel,
+              "search_source": "tab_search", "query_correct_type": "1",
+              "is_filter_search": "0", "from_group_id": "",
+              "disable_rs": "0", "offset": str(offset), "count": "20",
+              "need_filter_settings": need_filter, "list_type": "single",
+              "pc_search_top_1_params": '{"enable_ai_search_top_1":1}',
+              "sort_type": "0", "publish_time": "0", "search_id": "",
+              "version_code": "170400", "version_name": "17.4.0"}
+    params.update(identity)
+    return "/aweme/v1/web/general/search/single/", params, headers, 20
+
+
 def _search_single(keyword, channel, offset, cookie, referer_type="general"):
+    import uuid as _uuid
     referer = ("https://www.douyin.com/search/"
-               + urllib.parse.quote(keyword) + f"?type={referer_type}")
-    data = srv.api_get(
-        "/aweme/v1/web/general/search/single/",
-        {"keyword": keyword, "search_channel": channel,
-         "search_source": "tab_search", "query_correct_type": "1",
-         "is_filter_search": "0", "offset": str(offset), "count": "20",
-         "need_filter_settings": "1", "list_type": "multi",
-         "sort_type": "0", "publish_time": "0", "search_id": "",
-         "version_code": "170400", "version_name": "17.4.0"},
-        cookie, referer=referer)
+               + urllib.parse.quote(keyword)
+               + f"?aid={_uuid.uuid4()}&type={referer_type}")
+    path, params, headers, _count = _search_params(
+        keyword, channel, offset, cookie)
+    data = srv.api_get(path, params, cookie, referer=referer,
+                       extra_headers=headers or None)
     if isinstance(data, dict) and data.get("status_code") not in (0, None):
         msg = data.get("status_msg") or ""
         if data.get("status_code") == 2483 or "登录" in msg:
-            raise ValueError("搜索需要登录：请先在设置里扫码登录抖音账号再搜索")
-        raise ValueError(f"搜索接口 status_code={data.get('status_code')} {msg}"
+            raise ValueError("搜索需要登录：请先在设置里扫码登录抖音账号再搜索"
+                             f"（{_search_nil_detail(data)}）")
+        raise ValueError(f"搜索接口 {_search_nil_detail(data)}"
                          "（多半被风控，稍后再试）")
     return data
 
@@ -1236,6 +1584,44 @@ def _search_with_fallback(keyword, channels, offset, cookie, referer_type):
     raise ValueError("搜索失败（" + "；".join(errors) + "）")
 
 
+def _extract_search_awemes(data):
+    """提取搜索作品原始对象，兼容 DouYin_Spider 形态：
+    - search/item 与 general：data:[{aweme_info:{aweme_id,video,...}}, ...]
+      （混排用户/话题卡片，没有 aweme_info 的跳过）
+    - data:[{aweme_id,video,...}] 直挂、aweme_list:[...]、
+      data:{aweme_list:[...]} 变体
+    先结构化提取，提不到再全树兜底。"""
+    out, seen = [], set()
+    def add(node):
+        if isinstance(node, dict) and node.get("aweme_id") \
+                and isinstance(node.get("video"), dict):
+            aid = str(node["aweme_id"])
+            if aid not in seen:
+                seen.add(aid)
+                out.append(node)
+    def add_list(v):
+        if isinstance(v, list):
+            for item in v:
+                if isinstance(item, dict):
+                    add(item.get("aweme_info") or item)
+    if isinstance(data, dict):
+        add_list(data.get("aweme_list"))
+        inner = data.get("data")
+        if isinstance(inner, list):
+            add_list(inner)
+        elif isinstance(inner, dict):
+            add_list(inner.get("aweme_list"))
+            add_list(inner.get("list"))
+    if out:
+        return out
+    for node in _walk(data):
+        if isinstance(node.get("aweme_info"), dict):
+            add(node["aweme_info"])
+        else:
+            add(node)
+    return out
+
+
 def search_videos(query):
     keyword = ((query.get("keyword") or [""])[0] or "").strip()
     if not keyword:
@@ -1244,24 +1630,47 @@ def search_videos(query):
         offset = max(0, int((query.get("cursor") or ["0"])[0]))
     except (TypeError, ValueError):
         offset = 0
-    data = _search_with_fallback(keyword, ["aweme_video_web", "aweme_general"],
-                                 offset, _cookie_or_anon(), "video")
-    videos, seen = [], set()
-    for node in _walk(data.get("data") or data):
-        if node.get("aweme_id") and isinstance(node.get("video"), dict):
-            aid = str(node["aweme_id"])
-            if aid in seen:
-                continue
-            seen.add(aid)
+    cookie = _cookie_or_anon()
+    errors = []
+    # 主：视频频道 search/item；兜底：综合频道 general（aweme_info 混排）
+    for channel in ("aweme_video_web", "aweme_general"):
+        try:
+            data = _search_single(keyword, channel, offset, cookie, "video")
+        except ValueError as e:
+            if "需要登录" in str(e):
+                raise
+            errors.append(f"{channel}: {e}")
+            continue
+        videos = []
+        # 组装层过滤广告/直播/空壳条目，不动搜索请求与解析核心
+        for node in srv.filter_valid_awemes(_extract_search_awemes(data)):
             try:
                 videos.append(srv.video_info(srv.summarize(node)))
             except Exception:
                 continue
-    has_more = bool(data.get("has_more")) and bool(videos)
-    next_cursor = str(data.get("cursor") or (offset + 20 if has_more else offset))
-    return {"success": True, "items": videos, "videos": videos,
-            "count": len(videos), "has_more": has_more,
-            **_cursor_pair(next_cursor)}
+        if videos:
+            _path, _params, _headers, count = _search_params(
+                keyword, channel, offset, cookie)
+            has_more = bool(data.get("has_more"))
+            next_cursor = str(offset + count if has_more else offset)
+            return {"success": True, "items": videos, "videos": videos,
+                    "count": len(videos), "has_more": has_more,
+                    **_cursor_pair(next_cursor)}
+        errors.append(f"{channel} 返回 0 条视频"
+                      f"（{_search_nil_detail(data)}）")
+    if offset > 0:
+        # 翻页到末尾返回空是正常结束，不报错
+        return {"success": True, "items": [], "videos": [], "count": 0,
+                "has_more": False, **_cursor_pair(str(offset))}
+    joined = "；".join(errors)
+    low = joined.lower()
+    if any(k in low for k in ("antispam", "verify_check", "captcha",
+                              "风控", "人机", "验证码")):
+        raise ValueError(f"搜索被抖音风控/人机验证拦下（{joined}）。"
+                         "等几分钟、别连续重试，或在抖音网页版完成一次验证后再试")
+    raise ValueError(f"未搜到相关视频（{joined}）。"
+                     "关键词没问题的话多半是接口参数/解析失效，"
+                     "复制自检报告发给维护者")
 
 
 def search_topics(query):
@@ -1363,6 +1772,8 @@ def following_feed(query):
                         merged.append(v)
         merged.sort(key=lambda v: v.get("create_time") or 0, reverse=True)
         srv._cache_put(cache_key, merged, 120)
+    # 组装层同类过滤（缓存里可能还有旧的未过滤聚合结果）
+    merged = srv.filter_valid_items(merged)
     page_items = merged[offset:offset + 20]
     videos = [srv.video_info(v) for v in page_items]
     has_more = offset + 20 < len(merged)
@@ -1494,10 +1905,10 @@ def collections_download(body):
                            referer="https://www.douyin.com/user/self"
                                    "?showTab=favorite_collection")
         srv._check_status(data, "收藏夹作品")
-        page = [srv.summarize(a) for a in data.get("aweme_list") or []
-                if a.get("aweme_id")]
+        raw_page = data.get("aweme_list") or []
+        page = srv.summarize_list(raw_page)
         items.extend(page)
-        if not data.get("has_more") or not page:
+        if not data.get("has_more") or not raw_page:
             break
         cursor = str(data.get("cursor") or "0")
     if not items:

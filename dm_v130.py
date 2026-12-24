@@ -657,6 +657,75 @@ def message_summary(msg):
 
 
 # ---------------------------------------------------------------- 会话列表
+def _union_unread(union):
+    """ConvUnreadUnion 防御式解析：map 条目 {1:key, 2:ConvUnread{1:badge,
+    2:read_badge}}，未读 = Σ max(0, badge - read_badge)。无条目返回 None。"""
+    if not union:
+        return None
+    total, found = 0, False
+    for entry in pb_msgs(union, 1):
+        conv_unread = pb_msg(entry, 2)
+        if not conv_unread:
+            continue
+        found = True
+        total += max(0, pb_int(conv_unread, 1, 0)
+                     - pb_int(conv_unread, 2, 0))
+    return total if found else None
+
+
+def _unread_count(core):
+    """会话真实未读数（ConversationInfoV2 协议字段）。
+
+    主来源：core.badge_count(10) - setting(51).read_badge_count(16)
+    （badge 为累计角标数、read_badge 为已读角标数，与 ConvUnread
+    {badge_count, read_badge_count} 同构）。badge 字段缺失时依次退到
+    conv_unread_union(70)/setting.conv_unread_union(31)、
+    last_message_indexv2(52) - setting.read_index_v2(14)。
+    返回 (unread, badge_count, read_badge_count)，后两者供本机核对语义。
+    """
+    setting = pb_msg(core, 51)
+    read_badge = pb_int(setting, 16, 0)
+    badge_raw = pb_one(core, 10)
+    if isinstance(badge_raw, int):
+        return max(0, badge_raw - read_badge), badge_raw, read_badge
+    for union in (pb_msg(core, 70), pb_msg(setting, 31)):
+        unread = _union_unread(union)
+        if unread is not None:
+            return unread, 0, read_badge
+    last_index = pb_int(core, 52, 0)
+    read_index = pb_int(setting, 14, 0) or pb_int(setting, 5, 0)
+    if last_index and read_index:
+        return max(0, last_index - read_index), 0, read_badge
+    return 0, 0, read_badge
+
+
+def _chat_type(conv_type_raw, conv_id, participant_count):
+    """单聊/群聊语义判定，返回 (chat_type, 判定依据)。
+
+    协议事实（字节 IM ConversationCoreInfo）：conversation_type(3)
+    1=单聊、2=群聊；conversation_id 形如 "0:{type}:..."；core.name(5)
+    /metadata(50).name 为群名（单聊时多为空或备注名，不能单独作群聊
+    证据）。防御顺序：type=2 → 成员数>2（单聊不可能有 3 个不同成员，
+    可覆盖 type=1 的异常数据）→ type=1 → type 缺失/未知时看
+    conversation_id 第二段 → 成员数=2 → 默认单聊。群聊真实字段
+    （成员列表是否完整下发等）待本机登录态验证。
+    """
+    if conv_type_raw == 2:
+        return "group", "conversation_type=2"
+    if participant_count > 2:
+        return "group", f"participants={participant_count}>2"
+    if conv_type_raw == 1:
+        return "single", "conversation_type=1"
+    parts = str(conv_id or "").split(":")
+    if len(parts) >= 2 and parts[1] == "2":
+        return "group", "conversation_id type segment=2"
+    if len(parts) >= 2 and parts[1] == "1":
+        return "single", "conversation_id type segment=1"
+    if participant_count == 2:
+        return "single", "participants=2"
+    return "single", "default"
+
+
 def parse_conversations(data, self_uid="", self_sec_uid=""):
     """data = envelope body 内 2043 字段的解析 dict。"""
     items = []
@@ -666,16 +735,35 @@ def parse_conversations(data, self_uid="", self_sec_uid=""):
             continue
         conv_id = pb_str(core, 1)
         short_id = pb_int(core, 2, 0)
-        conv_type = pb_int(core, 3, 1)
+        conv_type_raw = pb_one(core, 3)  # 缺失时为 None，判定不能假装是 1
+        conv_type = conv_type_raw if isinstance(conv_type_raw, int) \
+            and conv_type_raw else 1
         name = pb_str(core, 5)
         metadata = pb_msg(core, 50)
         if not name:
             name = pb_str(metadata, 5) or pb_str(metadata, 6)
-        participants = []
+        participants, seen_participants = [], set()
         block = pb_msg(core, 6)
         for p in pb_msgs(block, 1):
-            participants.append({"uid": pb_str(p, 1),
-                                 "sec_uid": pb_str(p, 5)})
+            uid, sec = pb_str(p, 1), pb_str(p, 5)
+            key = sec or uid
+            if key and key in seen_participants:
+                continue
+            if key:
+                seen_participants.add(key)
+            participants.append({"uid": uid, "sec_uid": sec})
+        member_count = len(participants)
+        chat_type, chat_type_source = _chat_type(
+            conv_type_raw if isinstance(conv_type_raw, int) else None,
+            conv_id, member_count)
+        is_group = chat_type == "group"
+        group_name = name if is_group else ""
+        if is_group:
+            display_name = group_name or (
+                f"群聊（{member_count}人）" if member_count > 2
+                else "未命名群聊")
+        else:
+            display_name = name
         peer = {}
         for p in participants:
             if self_sec_uid and p["sec_uid"] == self_sec_uid:
@@ -690,17 +778,34 @@ def parse_conversations(data, self_uid="", self_sec_uid=""):
                   for m in pb_msgs(entry, 2)]
         last = max(recent, key=lambda m: (m["create_time"], m["index"]),
                    default=None)
+        unread, badge, read_badge = _unread_count(core)
         items.append({
             "conversation_id": conv_id,
-            "conversation_short_id": short_id,
+            # short_id 是 int64 大整数（常 >2^53）：必须以字符串过 JSON，
+            # 否则前端 JS Number 丢精度，回传历史/导出接口会报
+            # 「conversation not found」。后端编码 protobuf 时再转 int。
+            "conversation_short_id": str(short_id),
             "conversation_type": conv_type,
-            "nickname": name,
+            # 单聊/群聊语义字段：前端筛选与群标识只认 chat_type，
+            # 不要再靠 conversation_type 数值自行猜。
+            "chat_type": chat_type,
+            "is_group": is_group,
+            "chat_type_source": chat_type_source,
+            "group_name": group_name,
+            "member_count": member_count,
+            "participant_count": member_count,
+            "display_name": display_name,
+            # nickname 兼容旧前端/导出目录名：群聊=群名（或群聊（N人）），
+            # 单聊=对方昵称（后续 _fill_nicknames 补齐）。
+            "nickname": display_name,
             "avatar": "",
             "peer_sec_uid": peer.get("sec_uid", ""),
             "peer_uid": peer.get("uid", ""),
             "last_message": message_summary(last) if last else "",
             "last_time": last["create_time"] if last else 0,
-            "unread_count": 0,
+            "unread_count": unread,
+            "badge_count": badge,
+            "read_badge_count": read_badge,
         })
     items.sort(key=lambda x: x["last_time"], reverse=True)
     return items
@@ -710,6 +815,8 @@ def _fill_nicknames(items, cookie):
     """POST /aweme/v1/web/im/user/info/ 补对方昵称头像（失败不阻断列表）。"""
     secs = []
     for it in items:
+        if it.get("is_group") or it.get("chat_type") == "group":
+            continue  # 群聊显示群名，不能拿某个群成员的昵称/头像覆盖
         sec = it.get("peer_sec_uid")
         if sec and sec not in secs and (not it.get("nickname")
                                         or not it.get("avatar")):
@@ -742,11 +849,14 @@ def _fill_nicknames(items, cookie):
             if sec:
                 info[sec] = row
     for it in items:
+        if it.get("is_group") or it.get("chat_type") == "group":
+            continue
         row = info.get(it.get("peer_sec_uid") or "")
         if not row:
             continue
         if row.get("nickname"):
             it["nickname"] = row["nickname"]
+            it["display_name"] = row["nickname"]
         avatar = _first_url(row.get("avatar_thumb")) or \
             _first_url(row.get("avatar_medium")) or \
             _first_url(row.get("avatar_larger")) or \
@@ -766,9 +876,12 @@ def conversations():
     items = _fill_nicknames(items, cookie)
     for it in items:
         if not it["nickname"]:
-            it["nickname"] = "未命名会话"
+            it["nickname"] = "未命名群聊" if it.get("is_group") else "未命名会话"
+            it["display_name"] = it["nickname"]
+    unread_total = sum(max(0, it.get("unread_count") or 0) for it in items)
     return {"success": True, "items": items, "self_uid": self_uid,
-            "self_sec_uid": self_sec}
+            "self_sec_uid": self_sec,
+            "unread_total": unread_total, "unread_count": unread_total}
 
 
 # ---------------------------------------------------------------- 历史消息
@@ -781,16 +894,29 @@ def parse_history(data, self_uid="", self_sec_uid="", cursor=0):
     return msgs, next_cursor, has_more
 
 
+def build_history_body(conversation_id, conversation_type,
+                       conversation_short_id, cursor=0, count=50):
+    """get_by_conversation(301) 请求体（字段号为协议事实）。
+
+    1=conversation_id(string) 2=conversation_type 3=conversation_short_id
+    (int64) 4=1 5=cursor 6=count。short_id/cursor 可为前端回传的字符串，
+    在此转 Python int 编码，64 位精度不丢。
+    """
+    body = b""
+    body += pb_field_str(1, str(conversation_id))
+    body += pb_field_varint(2, _to_int(conversation_type, 1) or 1)
+    body += pb_field_varint(3, _to_int(conversation_short_id))
+    body += pb_field_varint(4, 1)
+    body += pb_field_varint(5, _to_int(cursor))
+    body += pb_field_varint(6, max(1, min(_to_int(count, 50) or 50, 50)))
+    return body
+
+
 def _history_page(cookie, conversation_id, conversation_type,
                   conversation_short_id, cursor, count,
                   self_uid="", self_sec_uid=""):
-    body = b""
-    body += pb_field_str(1, str(conversation_id))
-    body += pb_field_varint(2, int(conversation_type or 1))
-    body += pb_field_varint(3, int(conversation_short_id or 0))
-    body += pb_field_varint(4, 1)
-    body += pb_field_varint(5, int(cursor or 0))
-    body += pb_field_varint(6, max(1, min(int(count or 50), 50)))
+    body = build_history_body(conversation_id, conversation_type,
+                              conversation_short_id, cursor, count)
     data = _im_post("/v1/message/get_by_conversation", _CMD_HISTORY,
                     body, inbox_type=0, cookie=cookie)
     return parse_history(data, self_uid, self_sec_uid, int(cursor or 0))
@@ -816,8 +942,10 @@ def history(query):
     msgs, next_cursor, has_more = _history_page(
         cookie, conv_id, conv_type, short_id, cursor, count,
         self_uid, self_sec)
+    # cursor 可能是 64 位大整数：字符串过 JSON，前端原样回传不丢精度
     return {"success": True, "items": msgs, "messages": msgs,
-            "cursor": next_cursor, "has_more": has_more,
+            "cursor": str(next_cursor), "cursor_str": str(next_cursor),
+            "has_more": has_more,
             "self_uid": self_uid, "self_sec_uid": self_sec}
 
 

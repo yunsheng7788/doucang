@@ -57,6 +57,8 @@ export const useAppStore = create<AppState>((set) => ({
 
   noticeUnreadCount: 0,
   setNoticeUnreadCount: (count: number) => set({ noticeUnreadCount: Math.max(0, count) }),
+  dmUnreadCount: 0,
+  setDmUnreadCount: (count: number) => set({ dmUnreadCount: Math.max(0, count) }),
   noticeItems: [],
   setNoticeItems: (items) => set({ noticeItems: items }),
   noticeRefreshIntervalSeconds: 30,
@@ -153,6 +155,7 @@ export interface UpdateInfo {
   notes?: string;
   asset_name?: string;
   asset_size?: number;
+  asset_digest?: string;
   download_url?: string;
   install_mode?: string;
   portable?: boolean;
@@ -168,6 +171,9 @@ interface UpdateState {
   downloadedBytes: number;
   totalBytes: number;
   speedBps: number;
+  // 后端更新阶段：downloading / verifying / applying（旧后端无此字段时为空串）
+  progressStatus: string;
+  progressMessage: string;
   canRestart: boolean;
   setStatus: (status: UpdateStatus) => void;
   setMessage: (message: string | ((current: string) => string)) => void;
@@ -176,10 +182,13 @@ interface UpdateState {
   resetProgress: () => void;
   setProgress: (payload: {
     progress?: number | null;
+    percent?: number | null;
     downloaded?: number | null;
     total?: number | null;
     speed_bps?: number | null;
     speedBps?: number | null;
+    status?: string | null;
+    message?: string | null;
   }) => void;
 }
 
@@ -201,6 +210,8 @@ export const useUpdateStore = create<UpdateState>((set) => ({
   downloadedBytes: 0,
   totalBytes: 0,
   speedBps: 0,
+  progressStatus: "",
+  progressMessage: "",
   canRestart: false,
   setStatus: (status) => set({ status }),
   setMessage: (message) =>
@@ -213,7 +224,7 @@ export const useUpdateStore = create<UpdateState>((set) => ({
       totalBytes: finiteBytes(info?.asset_size) || state.totalBytes,
     })),
   setCanRestart: (canRestart) => set({ canRestart }),
-  resetProgress: () => set((state) => ({ progress: 0, downloadedBytes: 0, totalBytes: finiteBytes(state.info?.asset_size), speedBps: 0 })),
+  resetProgress: () => set((state) => ({ progress: 0, downloadedBytes: 0, totalBytes: finiteBytes(state.info?.asset_size), speedBps: 0, progressStatus: "", progressMessage: "" })),
   setProgress: (payload) =>
     set((state) => {
       const downloadedBytes = Math.max(finiteBytes(payload.downloaded), state.downloadedBytes);
@@ -222,7 +233,8 @@ export const useUpdateStore = create<UpdateState>((set) => ({
         finiteBytes(state.info?.asset_size),
         state.totalBytes,
       );
-      const explicitProgress = typeof payload.progress === "number" ? payload.progress : null;
+      const explicitProgress = typeof payload.progress === "number" ? payload.progress
+        : typeof payload.percent === "number" ? payload.percent : null;
       const derivedProgress = totalBytes > 0 ? (downloadedBytes / totalBytes) * 100 : null;
       const nextProgress = Math.max(
         state.progress,
@@ -230,11 +242,21 @@ export const useUpdateStore = create<UpdateState>((set) => ({
         derivedProgress === null ? 0 : clampProgress(derivedProgress),
       );
 
+      const speedValue = payload.speed_bps ?? payload.speedBps;
       return {
         progress: nextProgress,
         downloadedBytes,
         totalBytes,
-        speedBps: finiteBytes(payload.speed_bps ?? payload.speedBps) || state.speedBps,
+        // 显式传 0 时清零（校验/安装阶段不再显示残留速度），未传才保留旧值
+        speedBps: speedValue === undefined || speedValue === null
+          ? state.speedBps
+          : finiteBytes(speedValue),
+        progressStatus: typeof payload.status === "string" && payload.status
+          ? payload.status
+          : state.progressStatus,
+        progressMessage: typeof payload.message === "string"
+          ? payload.message
+          : state.progressMessage,
       };
     }),
 }));

@@ -101,6 +101,10 @@ export function Sidebar() {
   const cookieLoggedIn = useAppStore((s) => s.cookieLoggedIn);
   const friendUnreadCount = useAppStore((s) => s.friendUnreadCount);
   const noticeUnreadCount = useAppStore((s) => s.noticeUnreadCount);
+  const dmUnreadCount = useAppStore((s) => s.dmUnreadCount);
+  // 「通知与私信」角标 = 通知未读 + 私信未读；私信侧取不到时降级只显示通知未读
+  const inboxUnreadCount = (Number.isFinite(noticeUnreadCount) ? Math.max(0, noticeUnreadCount) : 0)
+    + (Number.isFinite(dmUnreadCount) ? Math.max(0, dmUnreadCount) : 0);
   const activeCount = useDownloadStore((s) => s.activeCount);
   const [activeAccount, setActiveAccount] = useState<AccountInfo | null>(null);
   const [allAccounts, setAllAccounts] = useState<AccountInfo[]>([]);
@@ -324,9 +328,10 @@ export function Sidebar() {
                   {friendUnreadCount > 99 ? "99+" : friendUnreadCount}
                 </Badge>
               )}
-              {item.id === "inbox" && noticeUnreadCount + friendUnreadCount > 0 && (
-                <Badge variant="default" size="sm" className={cn(isCollapsed ? "absolute -right-1 -top-1" : "ml-auto")}>
-                  {noticeUnreadCount + friendUnreadCount > 99 ? "99+" : noticeUnreadCount + friendUnreadCount}
+              {item.id === "inbox" && inboxUnreadCount > 0 && (
+                <Badge variant="default" size="sm" className={cn(isCollapsed ? "absolute -right-1 -top-1" : "ml-auto")}
+                  title={`通知未读 ${Math.max(0, noticeUnreadCount || 0)} · 私信未读 ${Math.max(0, dmUnreadCount || 0)}`}>
+                  {inboxUnreadCount > 99 ? "99+" : inboxUnreadCount}
                 </Badge>
               )}
               {item.id === "notices" && noticeUnreadCount > 0 && (

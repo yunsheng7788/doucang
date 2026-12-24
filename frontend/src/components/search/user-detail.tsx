@@ -119,8 +119,18 @@ export function UserDetail() {
         )}
 
         {error && (
-          <InlineStatus tone="danger" className="mt-3">
-            {error}
+          <InlineStatus tone="danger" className="mt-3 flex flex-wrap items-center gap-3">
+            <span className="min-w-0 flex-1 break-words">
+              {error}。已显示的资料与下方作品不受影响。
+            </span>
+            <Button
+              variant="danger-outline"
+              size="sm"
+              disabled={loadingUser}
+              onClick={() => void openUser(currentUser, { forceRefresh: true, loadVideos: false })}
+            >
+              重试加载资料
+            </Button>
           </InlineStatus>
         )}
       </div>

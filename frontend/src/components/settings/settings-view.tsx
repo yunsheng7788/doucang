@@ -214,6 +214,11 @@ export function SettingsView() {
   const updateMessage = useUpdateStore((s) => s.message);
   const updateInfo = useUpdateStore((s) => s.info);
   const updateProgress = useUpdateStore((s) => s.progress);
+  const updateDownloadedBytes = useUpdateStore((s) => s.downloadedBytes);
+  const updateTotalBytes = useUpdateStore((s) => s.totalBytes);
+  const updateSpeedBps = useUpdateStore((s) => s.speedBps);
+  const updateProgressStatus = useUpdateStore((s) => s.progressStatus);
+  const updateProgressMessage = useUpdateStore((s) => s.progressMessage);
   const updateCanRestart = useUpdateStore((s) => s.canRestart);
 
   const cleanup = useCallback(() => {
@@ -1042,7 +1047,7 @@ export function SettingsView() {
           return;
         }
         store.setStatus("available");
-        store.setInfo({ version: result.version, current_version: result.current_version, notes: result.notes, asset_name: result.asset_name, asset_size: result.asset_size, install_mode: result.install_mode, portable: result.portable });
+        store.setInfo({ version: result.version, current_version: result.current_version, notes: result.notes, asset_name: result.asset_name, asset_size: result.asset_size, asset_digest: result.asset_digest, install_mode: result.install_mode, portable: result.portable });
         store.setCanRestart(false);
         store.setMessage(`发现新版本 ${result.version || ""}`.trim());
       } else {
@@ -1057,7 +1062,14 @@ export function SettingsView() {
     const store = useUpdateStore.getState();
     store.setStatus("downloading"); store.resetProgress();
     try {
-      const result = await downloadUpdate((percent) => store.setProgress({ progress: percent, speed_bps: 0 }));
+      const result = await downloadUpdate((p) => store.setProgress({
+        progress: p.percent,
+        speed_bps: p.speed_bps,
+        downloaded: p.downloaded,
+        total: p.total,
+        status: p.status,
+        message: p.message,
+      }));
       if (!result.success) throw new Error(result.message || "更新下载失败");
       const autoClosing = result.message.includes("自动关闭");
       if (!autoClosing) store.setStatus("ready");
@@ -1228,7 +1240,7 @@ export function SettingsView() {
               )}
               {activeTab === "mcp" && <SettingsMcpTab />}
               {activeTab === "selfcheck" && <SettingsSelfcheckTab />}
-              {activeTab === "about" && (<SettingsAboutTab appVersion={appVersion} updateStatus={updateStatus} updateMessage={updateMessage} updateInfo={updateInfo} updateProgress={updateProgress} updateCanRestart={updateCanRestart} handleCheckUpdate={handleCheckUpdate} handleDownloadUpdate={handleDownloadUpdate} handleRestart={handleRestart} updateProxy={updateProxy} savingProxy={savingProxy} handleSaveUpdateProxy={handleSaveUpdateProxy} />)}
+              {activeTab === "about" && (<SettingsAboutTab appVersion={appVersion} updateStatus={updateStatus} updateMessage={updateMessage} updateInfo={updateInfo} updateProgress={updateProgress} updateDownloadedBytes={updateDownloadedBytes} updateTotalBytes={updateTotalBytes} updateSpeedBps={updateSpeedBps} updateProgressStatus={updateProgressStatus} updateProgressMessage={updateProgressMessage} updateCanRestart={updateCanRestart} handleCheckUpdate={handleCheckUpdate} handleDownloadUpdate={handleDownloadUpdate} handleRestart={handleRestart} updateProxy={updateProxy} savingProxy={savingProxy} handleSaveUpdateProxy={handleSaveUpdateProxy} />)}
             </motion.div>
           </AnimatePresence>
         </div>

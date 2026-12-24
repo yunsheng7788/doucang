@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
   AtSign, Bell, BellRing, Download, ExternalLink, File, FolderDown, Heart, Loader2,
-  MessageCircle, MessageSquareText, Pause, Play, Radio, RefreshCw, ShieldCheck, Star, UserPlus,
+  MessageCircle, MessageSquareText, Pause, Play, Radio, RefreshCw, ShieldCheck, Star, User, UserPlus, Users,
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
@@ -30,6 +30,7 @@ function noticeMeta(n: NoticeRow): { icon: React.ElementType; tone: string; labe
 
 export function InboxView() {
   const [tab, setTab] = useState<"notices" | "messages">("notices");
+  const [dmUnreadTotal, setDmUnreadTotal] = useState(0);
   return (
     <div className="mx-auto w-full max-w-[1120px]">
       <PageHeader icon={BellRing} title="通知与私信" desc="点赞、评论、关注通知与私信会话（私信只读查看，可保存图片/视频/语音）">
@@ -41,11 +42,16 @@ export function InboxView() {
                 tab === key ? "bg-accent-soft text-accent" : "text-text-muted hover:text-text")}
             >
               <Icon className="h-3.5 w-3.5" /> {label}
+              {key === "messages" && dmUnreadTotal > 0 && (
+                <span className="flex h-4 min-w-4 items-center justify-center rounded-full bg-red-500 px-1 text-[0.62rem] font-bold leading-none text-white">
+                  {dmUnreadTotal > 99 ? "99+" : dmUnreadTotal}
+                </span>
+              )}
             </button>
           ))}
         </div>
       </PageHeader>
-      {tab === "notices" ? <NoticesPanel /> : <MessagesPanel />}
+      {tab === "notices" ? <NoticesPanel /> : <MessagesPanel onUnreadTotal={setDmUnreadTotal} />}
     </div>
   );
 }
@@ -79,10 +85,22 @@ function NoticesPanel() {
 
   useEffect(() => { void load(true); }, []); // eslint-disable-line react-hooks/exhaustive-deps
 
+  const unreadCount = items.filter((n) => n.unread).length;
+  const openNotice = (n: NoticeRow) => {
+    if (n.unread) {
+      setItems((cur) => cur.map((x) => (x === n ? { ...x, unread: false, has_read: true } : x)));
+      setNoticeUnreadCount(Math.max(0, useAppStore.getState().noticeUnreadCount - 1));
+    }
+    if (n.aweme_id) void openExternalUrl(`https://www.douyin.com/video/${n.aweme_id}`);
+    else if (n.actor_sec_uid) void openUser({ sec_uid: n.actor_sec_uid, nickname: n.actor_name } as never);
+  };
+
   return (
     <div>
       <div className="mb-3 flex items-center justify-between">
-        <span className="text-[0.8rem] text-text-muted">{items.length > 0 ? `共 ${items.length} 条通知` : ""}</span>
+        <span className="text-[0.8rem] text-text-muted">
+          {items.length > 0 ? `共 ${items.length} 条通知${unreadCount > 0 ? ` · ${unreadCount} 条未读` : ""}` : ""}
+        </span>
         <Button variant="outline" size="sm" onClick={() => void load(true)} disabled={loading}>
           <RefreshCw className={loading ? "h-3.5 w-3.5 animate-spin" : "h-3.5 w-3.5"} /> 刷新通知
         </Button>
@@ -100,10 +118,15 @@ function NoticesPanel() {
             const meta = noticeMeta(n);
             const Icon = meta.icon;
             return (
-              <div key={`${n.id}-${i}`} className={cn("flex items-center gap-3 px-4 py-3", i > 0 && "border-t border-border/50", !n.has_read && "bg-accent-soft/40")}>
+              <div
+                key={`${n.id}-${i}`}
+                onClick={() => openNotice(n)}
+                className={cn("flex items-center gap-3 px-4 py-3", i > 0 && "border-t border-border/50",
+                  n.unread && "bg-accent-soft/40", (n.aweme_id || n.actor_sec_uid) && "cursor-pointer hover:bg-surface-raised/60")}
+              >
                 <button
                   type="button" className="relative shrink-0 cursor-pointer" title="进入对方主页"
-                  onClick={() => n.actor_sec_uid && void openUser({ sec_uid: n.actor_sec_uid, nickname: n.actor_name } as never)}
+                  onClick={(e) => { e.stopPropagation(); if (n.actor_sec_uid) void openUser({ sec_uid: n.actor_sec_uid, nickname: n.actor_name } as never); }}
                 >
                   <Avatar src={n.actor_avatar} name={n.actor_name} className="h-11 w-11" />
                   <span className={cn("absolute -bottom-1 -right-1 flex h-5 w-5 items-center justify-center rounded-full border-2 border-surface-solid", meta.tone)}>
@@ -111,20 +134,37 @@ function NoticesPanel() {
                   </span>
                 </button>
                 <div className="min-w-0 flex-1">
-                  <div className="flex flex-wrap items-baseline gap-x-2">
-                    <span className="text-[0.85rem] font-semibold text-text">{n.actor_name}</span>
-                    <span className="text-[0.78rem] text-text-secondary">{meta.label}</span>
-                    {!n.has_read && <span className="h-1.5 w-1.5 rounded-full bg-accent" />}
+                  <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
+                    <span className={cn("text-[0.85rem] text-text", n.unread ? "font-bold" : "font-semibold")}>{n.actor_name}</span>
+                    <span className={cn("flex shrink-0 items-center gap-1 rounded-full px-1.5 py-0.5 text-[0.64rem] font-bold", meta.tone)}>
+                      <Icon className="h-3 w-3" />{n.type_tag || "通知"}
+                    </span>
+                    {n.is_group && (
+                      <span className="flex shrink-0 items-center gap-1 rounded-full bg-accent-soft px-1.5 py-0.5 text-[0.64rem] font-bold text-accent"
+                        title={n.group_name ? `来自群聊「${n.group_name}」` : "来自群聊"}>
+                        <Users className="h-3 w-3" />{n.group_name ? `群聊 · ${n.group_name}` : "群聊"}
+                      </span>
+                    )}
+                    <span className={cn("text-[0.78rem] text-text-secondary", n.unread && "font-semibold text-text")}>{n.action_text || meta.label}</span>
+                    {n.unread && <span className="h-2 w-2 shrink-0 self-center rounded-full bg-danger" title="未读" />}
                   </div>
-                  {n.content && n.content !== meta.label && (
+                  {n.content_text ? (
+                    <p className={cn("mt-0.5 line-clamp-2 text-[0.78rem] leading-relaxed", n.unread ? "font-medium text-text" : "text-text-secondary")}>
+                      “{n.content_text}”
+                    </p>
+                  ) : n.content && n.content !== meta.label && n.content !== n.aweme_title ? (
                     <p className="mt-0.5 line-clamp-2 text-[0.78rem] leading-relaxed text-text-secondary">{n.content}</p>
+                  ) : null}
+                  {n.aweme_title && (
+                    <p className="mt-0.5 truncate text-[0.72rem] text-text-muted">作品：{n.aweme_title}</p>
                   )}
                   <div className="mt-0.5 text-[0.68rem] text-text-muted" title={fmtDateTime(n.create_time)}>
                     {n.create_time ? fmtAgo(n.create_time) : ""}
                   </div>
                 </div>
                 {n.cover && (
-                  <img src={mediaProxyUrl(n.cover, "image")} alt="" className="h-14 w-11 shrink-0 rounded-[8px] object-cover" loading="lazy" />
+                  <img src={mediaProxyUrl(n.cover, "image")} alt={n.aweme_title || "作品封面"} title={n.aweme_id ? "打开作品" : undefined}
+                    className="h-14 w-11 shrink-0 rounded-[8px] object-cover" loading="lazy" />
                 )}
               </div>
             );
@@ -431,8 +471,46 @@ function MessageRow({ msg, saving, onSave, onSaveAs, onOpenImage }: {
 
 interface ExportState { convId: string; jobId: string; status: ExportStatus | null; running: boolean }
 
-function MessagesPanel() {
+function ChatTypeBadge({ conv }: { conv: Conversation }) {
+  if (conv.is_group) {
+    return (
+      <span className="flex shrink-0 items-center gap-1 rounded-full bg-accent-soft px-1.5 py-0.5 text-[0.64rem] font-bold text-accent">
+        <Users className="h-3 w-3" />群聊{conv.member_count > 2 ? ` · ${conv.member_count}人` : ""}
+      </span>
+    );
+  }
+  return (
+    <span className="flex shrink-0 items-center gap-1 rounded-full bg-surface-raised px-1.5 py-0.5 text-[0.64rem] font-bold text-text-muted">
+      <User className="h-3 w-3" />单聊
+    </span>
+  );
+}
+
+function ConvAvatar({ conv, className }: { conv: Conversation; className?: string }) {
+  if (conv.is_group && !conv.avatar) {
+    return (
+      <span className={cn("flex shrink-0 items-center justify-center rounded-full bg-accent-soft text-accent", className)}
+        title={conv.group_name ? `群聊「${conv.group_name}」` : "群聊"}>
+        <Users className="h-1/2 w-1/2" />
+      </span>
+    );
+  }
+  return (
+    <span className="relative shrink-0">
+      <Avatar src={conv.avatar} name={conv.display_name || conv.nickname} className={className} />
+      {conv.is_group && (
+        <span className="absolute -bottom-1 -right-1 flex h-4 w-4 items-center justify-center rounded-full border border-surface-solid bg-accent-soft text-accent">
+          <Users className="h-2.5 w-2.5" />
+        </span>
+      )}
+    </span>
+  );
+}
+
+function MessagesPanel({ onUnreadTotal }: { onUnreadTotal?: (total: number) => void }) {
   const [convs, setConvs] = useState<Conversation[]>([]);
+  const [chatFilter, setChatFilter] = useState<"all" | "single" | "group">("all");
+  const [unreadTotal, setUnreadTotal] = useState(0);
   const [selected, setSelected] = useState<Conversation | null>(null);
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [cursor, setCursor] = useState("");
@@ -459,14 +537,18 @@ function MessagesPanel() {
   const load = useCallback(async () => {
     setLoading(true);
     try {
-      setConvs(await getConversations());
+      const { items, unreadTotal: total } = await getConversations();
+      setConvs(items);
+      setUnreadTotal(total);
+      onUnreadTotal?.(total);
+      useAppStore.getState().setDmUnreadCount(total);
       setError("");
     } catch (e) {
       setError(e instanceof Error ? e.message : "获取私信会话失败");
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [onUnreadTotal]);
 
   useEffect(() => { void load(); }, [load]);
   useEffect(() => () => {
@@ -595,13 +677,30 @@ function MessagesPanel() {
   const exportPct = exportForSelected?.status && exportForSelected.status.total > 0
     ? Math.min(100, Math.round((exportForSelected.status.done / exportForSelected.status.total) * 100))
     : 0;
+  const groupCount = convs.filter((c) => c.is_group).length;
+  const singleCount = convs.length - groupCount;
+  const visibleConvs = chatFilter === "all" ? convs
+    : convs.filter((c) => c.chat_type === chatFilter);
 
   return (
     <div>
       <ListenBar />
-      <div className="mb-3 flex items-center justify-between">
+      <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+        <div className="flex items-center gap-1 rounded-[12px] border border-border bg-surface-solid/70 p-1">
+          {([["all", "全部", convs.length], ["single", "单聊", singleCount], ["group", "群聊", groupCount]] as const).map(([key, label, count]) => (
+            <button
+              key={key} type="button" onClick={() => setChatFilter(key)}
+              className={cn("flex h-7 items-center gap-1.5 rounded-[9px] px-3 text-[0.78rem] font-semibold transition-colors cursor-pointer",
+                chatFilter === key ? "bg-accent-soft text-accent" : "text-text-muted hover:text-text")}
+            >
+              {key === "group" ? <Users className="h-3.5 w-3.5" /> : key === "single" ? <User className="h-3.5 w-3.5" /> : null}
+              {label}
+              <span className="text-[0.68rem] tabular-nums opacity-75">{count}</span>
+            </button>
+          ))}
+        </div>
         <span className="text-[0.8rem] text-text-muted">
-          {convs.length > 0 ? `共 ${convs.length} 个会话 · 只读查看，不发送消息，可保存媒体` : "只读查看，不发送消息，可保存媒体"}
+          {convs.length > 0 ? `共 ${convs.length} 个会话（单聊 ${singleCount} · 群聊 ${groupCount}）${unreadTotal > 0 ? ` · ${unreadTotal} 条未读` : ""} · 只读查看，可保存媒体` : "只读查看，不发送消息，可保存媒体"}
         </span>
         <Button variant="outline" size="sm" onClick={() => void load()} disabled={loading}>
           <RefreshCw className={loading ? "h-3.5 w-3.5 animate-spin" : "h-3.5 w-3.5"} /> 刷新会话
@@ -617,17 +716,28 @@ function MessagesPanel() {
       ) : (
         <div className="grid gap-3 lg:grid-cols-[340px_1fr]">
           <div className="max-h-[640px] overflow-y-auto rounded-[18px] border border-border bg-surface-solid/70 shadow-[var(--shadow-sm)]">
-            {convs.map((c) => (
+            {visibleConvs.length === 0 ? (
+              <div className="px-4 py-10 text-center text-[0.8rem] text-text-muted">
+                {chatFilter === "group" ? "暂无群聊会话" : chatFilter === "single" ? "暂无单聊会话" : "暂无会话"}
+              </div>
+            ) : visibleConvs.map((c) => (
               <button
                 key={c.id} type="button" onClick={() => void openConv(c)}
                 className={cn("flex w-full items-center gap-3 px-4 py-3 text-left transition-colors cursor-pointer hover:bg-surface-raised",
                   selected?.id === c.id && "bg-accent-soft/60")}
               >
-                <Avatar src={c.avatar} name={c.nickname} className="h-11 w-11" />
+                <ConvAvatar conv={c} className="h-11 w-11" />
                 <span className="min-w-0 flex-1">
-                  <span className="flex items-center gap-2">
-                    <span className="truncate text-[0.85rem] font-semibold text-text">{c.nickname}</span>
-                    {c.unread_count > 0 && <Badge variant="default" size="sm">{c.unread_count}</Badge>}
+                  <span className="flex items-center gap-1.5">
+                    <span className="min-w-0 truncate text-[0.85rem] font-semibold text-text">
+                      {c.is_group ? (c.group_name || c.display_name) : c.nickname}
+                    </span>
+                    <ChatTypeBadge conv={c} />
+                    {c.unread_count > 0 && (
+                      <span className="flex h-4 min-w-4 shrink-0 items-center justify-center rounded-full bg-red-500 px-1 text-[0.62rem] font-bold leading-none text-white">
+                        {c.unread_count > 99 ? "99+" : c.unread_count}
+                      </span>
+                    )}
                   </span>
                   <span className="mt-0.5 block truncate text-[0.74rem] text-text-muted">{c.last_message || "暂无消息预览"}</span>
                 </span>
@@ -644,10 +754,19 @@ function MessagesPanel() {
             ) : (
               <>
                 <div className="flex flex-wrap items-center gap-3 border-b border-border/60 px-4 py-3">
-                  <Avatar src={selected.avatar} name={selected.nickname} className="h-9 w-9" />
+                  <ConvAvatar conv={selected} className="h-9 w-9" />
                   <div className="min-w-0 flex-1">
-                    <div className="truncate text-[0.88rem] font-semibold text-text">{selected.nickname}</div>
-                    <div className="text-[0.68rem] text-text-muted">只读对话查看 · 历史范围以接口实际返回为准</div>
+                    <div className="flex items-center gap-1.5">
+                      <span className="min-w-0 truncate text-[0.88rem] font-semibold text-text">
+                        {selected.is_group ? (selected.group_name || selected.display_name) : selected.nickname}
+                      </span>
+                      <ChatTypeBadge conv={selected} />
+                    </div>
+                    <div className="text-[0.68rem] text-text-muted">
+                      {selected.is_group
+                        ? `群聊对话${selected.member_count > 2 ? ` · ${selected.member_count} 位成员` : ""} · 只读查看 · 历史范围以接口实际返回为准`
+                        : "单聊对话 · 只读查看 · 历史范围以接口实际返回为准"}
+                    </div>
                   </div>
                   <input
                     value={saveDir} onChange={(e) => rememberDir(e.target.value)}

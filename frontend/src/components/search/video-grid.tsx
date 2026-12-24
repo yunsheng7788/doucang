@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { CheckSquare, Download, Grid3x3, Loader2, RefreshCw, Sparkles, Square } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
-import { PageState } from "@/components/common/page-state";
+import { InlineStatus, PageState } from "@/components/common/page-state";
 import { VideoGridSkeleton, VirtualVideoGrid } from "./virtual-video-grid";
 import { VideoDetailModal } from "@/components/modals/video-detail";
 import { FullscreenPlayer } from "@/components/player/lazy-fullscreen-player";
@@ -20,6 +20,7 @@ export function VideoGrid() {
   const loadingVideos = useSearchStore((s) => s.loadingVideos);
   const loadingMore = useSearchStore((s) => s.loadingMore);
   const hasMore = useSearchStore((s) => s.hasMore);
+  const videosError = useSearchStore((s) => s.videosError);
   const openUser = useSearchStore((s) => s.openUser);
   const loadVideos = useSearchStore((s) => s.loadVideos);
   const loadMore = useSearchStore((s) => s.loadMore);
@@ -170,6 +171,19 @@ export function VideoGrid() {
 
         {loadingVideos && videos.length === 0 ? (
           <VideoGridSkeleton />
+        ) : showPlaceholder && videosError ? (
+          <PageState
+            tone="danger"
+            title="作品列表加载失败"
+            description={`${videosError}。主页资料与其余 tab 不受影响，可稍后重试。`}
+            action={{
+              label: "重试加载作品",
+              icon: RefreshCw,
+              onClick: () => void loadVideos(),
+              variant: "danger-outline",
+            }}
+            className="min-h-[320px]"
+          />
         ) : showPlaceholder ? (
           <PageState
             title="开启你的精彩发现"
@@ -185,6 +199,19 @@ export function VideoGrid() {
           />
         ) : (
           <>
+            {videosError && (
+              <InlineStatus tone="danger" className="mb-3 flex flex-wrap items-center gap-3">
+                <span className="min-w-0 flex-1 break-words">{videosError}</span>
+                <Button
+                  variant="danger-outline"
+                  size="sm"
+                  disabled={loadingVideos || loadingMore}
+                  onClick={() => void (hasMore ? loadMore() : loadVideos())}
+                >
+                  <RefreshCw className="w-3.5 h-3.5" /> 重试
+                </Button>
+              </InlineStatus>
+            )}
             <VirtualVideoGrid
               videos={videos}
               onSelect={openPlayer}

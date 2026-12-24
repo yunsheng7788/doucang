@@ -12,17 +12,19 @@ import { useAppStore } from "@/stores/app-store";
 import { useSearchStore } from "@/stores/search-store";
 import { NOTICE_REFRESH_OPTIONS, runNoticeAutomation } from "@/hooks/use-global-notice-monitor";
 
-// 通知类型 → 图标/配色（实测 notice_list_v2 的 type 值）。
-const TYPE_META: Record<number, { icon: React.ElementType; tone: string }> = {
-  1: { icon: Heart, tone: "text-danger" },
-  41: { icon: Heart, tone: "text-danger" },
-  31: { icon: MessageSquare, tone: "text-success" },
-  33: { icon: UserPlus, tone: "text-accent" },
-  45: { icon: AtSign, tone: "text-warning" },
+// 通知类型 → 图标/配色/短标签（实测 notice_list_v2 的 type 值）。
+const TYPE_META: Record<number, { icon: React.ElementType; tone: string; chip: string; tag: string }> = {
+  1: { icon: Heart, tone: "text-danger", chip: "text-danger bg-danger-soft", tag: "点赞" },
+  41: { icon: Heart, tone: "text-danger", chip: "text-danger bg-danger-soft", tag: "赞评论" },
+  31: { icon: MessageSquare, tone: "text-success", chip: "text-success bg-success-soft", tag: "评论" },
+  33: { icon: UserPlus, tone: "text-accent", chip: "text-accent bg-accent-soft", tag: "关注" },
+  45: { icon: AtSign, tone: "text-warning", chip: "text-warning bg-warning-soft", tag: "@我" },
+  2: { icon: Bell, tone: "text-warning", chip: "text-warning bg-warning-soft", tag: "收藏" },
 };
 
 function typeMeta(type: number) {
-  return TYPE_META[type] || { icon: Bell, tone: "text-text-muted" };
+  return TYPE_META[type]
+    || { icon: Bell, tone: "text-text-muted", chip: "text-text-muted bg-surface-raised", tag: "通知" };
 }
 
 // create_time 是秒级时间戳，转成相对时间文案。
@@ -142,17 +144,25 @@ function NoticeCard({
               {notice.label_text}
             </span>
           )}
-          <span className={cn("text-[0.7rem] font-semibold", meta.tone)}>{notice.type_label}</span>
+          <span className={cn("truncate text-[0.78rem] text-text", notice.has_read ? "font-semibold" : "font-bold")}>
+            {notice.users[0]?.nickname || "抖音用户"}
+          </span>
+          <span className={cn("flex shrink-0 items-center gap-1 rounded-full px-1.5 py-0.5 text-[0.62rem] font-bold", meta.chip)}>
+            <Icon className="h-3 w-3" />{meta.tag}
+          </span>
+          <span className={cn("shrink-0 text-[0.7rem] font-semibold", meta.tone)}>{notice.type_label}</span>
           {!notice.has_read && (
-            <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-accent" title="未读" />
+            <span className="h-2 w-2 shrink-0 rounded-full bg-danger" title="未读" />
           )}
           <span className="ml-auto shrink-0 text-[0.66rem] text-text-muted">
             {formatNoticeTime(notice.create_time)}
           </span>
         </div>
-        <p className="mt-0.5 line-clamp-2 text-[0.78rem] leading-snug text-text">
-          {notice.content}
-        </p>
+        {notice.content && notice.content !== notice.comment_text && (
+          <p className={cn("mt-0.5 line-clamp-2 text-[0.78rem] leading-snug text-text", !notice.has_read && "font-medium")}>
+            {notice.content}
+          </p>
+        )}
         {notice.comment_text && (
           <p className="mt-0.5 truncate rounded-[var(--radius-sm)] bg-surface-raised/60 px-1.5 py-0.5 text-[0.7rem] text-text-secondary">
             “{notice.comment_text}”

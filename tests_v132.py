@@ -43,7 +43,7 @@ def make_srv(fail_keys=()):
     dm = SimpleNamespace(
         conversations=lambda: maybe("dm", {"items": [1, 2]}))
     return SimpleNamespace(
-        APP_VERSION="1.3.2",
+        APP_VERSION="1.3.3",
         get_config=lambda: {},
         current_cookie=lambda cfg=None: FAKE_COOKIE,
         current_sec_uid=lambda cfg=None: FAKE_SEC,
@@ -65,7 +65,7 @@ def make_srv(fail_keys=()):
 # ---- 全部通过 ----
 sc.init(vars(make_srv()))
 res = sc.run_checks()
-check("自检 16 项齐全", len(res) == 16, str([r["key"] for r in res]))
+check("自检 17 项齐全", len(res) == 17, str([r["key"] for r in res]))
 check("全部通过", all(r["ok"] for r in res),
       str([(r["name"], r["error"]) for r in res if not r["ok"]]))
 check("每项带耗时", all(r["elapsed_ms"] >= 0 for r in res))
@@ -77,8 +77,8 @@ for want in ("推荐视频", "搜索用户", "搜索视频", "用户主页", "�
     check(f"含检查项 {want}", want in names)
 
 report = sc.build_report(res)
-check("报告含版本号", "v1.3.2" in report)
-check("报告汇总 16/16", "16/16" in report)
+check("报告含版本号", "v1.3.3" in report)
+check("报告汇总 17/17", "17/17" in report)
 check("报告明说只读不测写操作", "写操作" in report)
 check("报告不含 sessionid 值", "SECRETSESSION123" not in report)
 check("报告不含 UIFID 值", "SECRETUIFID456" not in report)
@@ -94,7 +94,7 @@ sc.init(vars(make_srv(fail_keys={
 })))
 res2 = sc.run_checks()
 by_key = {r["key"]: r for r in res2}
-check("失败不中断其余项", len(res2) == 16
+check("失败不中断其余项", len(res2) == 17
       and by_key["feed"]["ok"] and by_key["parse"]["ok"])
 check("通知失败标记", not by_key["notices"]["ok"])
 check("参数问题建议", "参数" in by_key["notices"]["advice"])
@@ -105,7 +105,7 @@ check("错误信息脱敏 sec_uid", "MS4w" not in by_key["dm"]["error"])
 check("错误信息脱敏长ID", "1234567890123456789" not in by_key["dm"]["error"])
 check("错误信息脱敏用户名", "gao" not in by_key["dm"]["error"])
 report2 = sc.build_report(res2)
-check("失败报告汇总", "12/16" in report2 and "4 项失败" in report2)
+check("失败报告汇总", "13/17" in report2 and "4 项失败" in report2)
 check("失败报告含错误与建议", "错误：" in report2 and "建议：" in report2)
 check("失败报告无敏感值", all(s not in report2 for s in
       ("SECRETSESSION123", "SECRETUIFID456", FAKE_SEC, "MS4w")))
@@ -147,7 +147,7 @@ check("advice 兜底", "报告" in sc.advice_for("莫名错误"))
 sc.init(vars(make_srv()))
 started = sc.handle_post("/api/app/selfcheck/start", {})
 check("start 返回 job", started["success"] and started["job_id"]
-      and started["total"] == 16)
+      and started["total"] == 17)
 deadline = time.time() + 10
 payload = started
 while payload["status"] != "done" and time.time() < deadline:
@@ -155,7 +155,7 @@ while payload["status"] != "done" and time.time() < deadline:
     payload = sc.handle_get("/api/app/selfcheck/status",
                             {"job_id": [started["job_id"]]})
 check("任务跑完 done", payload["status"] == "done")
-check("任务汇总字段", payload["passed"] == 16 and payload["failed"] == 0
+check("任务汇总字段", payload["passed"] == 17 and payload["failed"] == 0
       and "全部正常" in payload["summary"])
 check("任务带脱敏报告", "一键自检报告" in payload["report"]
       and "SECRET" not in payload["report"])

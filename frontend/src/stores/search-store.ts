@@ -135,6 +135,9 @@ interface SearchStoreState {
   cursor: number;
   hasMore: boolean;
   error: string | null;
+  // 主页作品子接口（aweme/post）专属错误：只在作品区域内提示+重试，
+  // 不整页弹错、不拖垮主页资料与其余 tab（v1.3.3 HTTP 444 降级）。
+  videosError: string | null;
   pendingVerifySearch: PendingVerifySearch | null;
   search: (keyword: string) => Promise<void>;
   resumeVerifySearch: () => Promise<void>;
@@ -158,6 +161,7 @@ const initialState = {
   cursor: 0,
   hasMore: false,
   error: null as string | null,
+  videosError: null as string | null,
   pendingVerifySearch: null as PendingVerifySearch | null,
 };
 
@@ -443,6 +447,7 @@ export const useSearchStore = create<SearchStoreState>((set, get) => ({
       cursor: 0,
       hasMore: false,
       error: null,
+      videosError: null,
     });
     saveRecentSearchUser(user);
     addLog(`加载用户详情: ${user.nickname}`, "info");
@@ -474,15 +479,11 @@ export const useSearchStore = create<SearchStoreState>((set, get) => ({
       }
 
       if (!detail.success || !detail.user) {
+        // 资料子接口失败只在主页资料区域内提示+重试，不整页弹错；
+        // 已有种子资料与其余 tab 照常可用。
         const message = detail.message || "获取用户详情失败";
         set({ loadingUser: false, error: message, currentUser: user });
         addLog(message, "error");
-
-        if (checkQuotaError(message)) {
-          showQuotaAlert(message);
-        } else {
-          toast(message, "error", "加载失败");
-        }
         return;
       }
 
@@ -500,12 +501,6 @@ export const useSearchStore = create<SearchStoreState>((set, get) => ({
       const message = error instanceof Error ? error.message : "获取用户详情失败";
       set({ loadingUser: false, error: message, currentUser: user });
       addLog(message, "error");
-
-      if (checkQuotaError(message)) {
-        showQuotaAlert(message);
-      } else {
-        toast(message, "error", "加载异常");
-      }
     }
   },
 
@@ -532,7 +527,7 @@ export const useSearchStore = create<SearchStoreState>((set, get) => ({
       loadingVideos: true,
       loadingMore: false,
       ...(keepExistingVideos ? {} : { videos: [], cursor: 0, hasMore: false }),
-      error: null,
+      videosError: null,
     });
     addLog(`加载作品列表: ${state.currentUser.nickname}`, "info");
     const loadingToastId = toast(`正在获取 ${state.currentUser.nickname} 的作品列表`, "loading");
@@ -544,7 +539,7 @@ export const useSearchStore = create<SearchStoreState>((set, get) => ({
 
       if (result.need_login) {
         const message = result.message || "获取作品列表需要登录";
-        set({ loadingVideos: false, error: message });
+        set({ loadingVideos: false, videosError: message });
         addLog(message, "warning");
         return;
       }
@@ -557,21 +552,17 @@ export const useSearchStore = create<SearchStoreState>((set, get) => ({
           title: "作品列表需要验证",
           onResume: () => void get().loadVideos(),
         });
-        set({ loadingVideos: false, error: message });
+        set({ loadingVideos: false, videosError: message });
         addLog(message, "warning");
         return;
       }
 
       if (!result.success) {
+        // 作品子接口失败（如 HTTP 444）只降级作品区域：区域内
+        // 提示+重试，主页资料与其余 tab 正常，不再整页弹错。
         const message = result.message || "获取作品列表失败";
-        set({ loadingVideos: false, error: message });
+        set({ loadingVideos: false, videosError: message });
         addLog(message, "error");
-        
-        if (checkQuotaError(message)) {
-          showQuotaAlert(message);
-        } else {
-          toast(message, "error", "加载失败");
-        }
         return;
       }
 
@@ -581,7 +572,7 @@ export const useSearchStore = create<SearchStoreState>((set, get) => ({
         videos,
         cursor: result.cursor || 0,
         hasMore: result.has_more ?? false,
-        error: null,
+        videosError: null,
       });
       addLog(`已加载 ${videos.length} 个作品`, "success");
       toast(`成功加载 ${videos.length} 个作品`, "success");
@@ -589,14 +580,8 @@ export const useSearchStore = create<SearchStoreState>((set, get) => ({
       useToastStore.getState().dismiss(loadingToastId);
       if (requestId !== latestVideoRequestId) return;
       const message = error instanceof Error ? error.message : "获取作品列表失败";
-      set({ loadingVideos: false, error: message });
+      set({ loadingVideos: false, videosError: message });
       addLog(message, "error");
-      
-      if (checkQuotaError(message)) {
-        showQuotaAlert(message);
-      } else {
-        toast(message, "error", "加载异常");
-      }
     }
   },
 
@@ -610,7 +595,7 @@ export const useSearchStore = create<SearchStoreState>((set, get) => ({
     const requestId = ++latestLoadMoreRequestId;
     const secUid = state.currentUser.sec_uid;
     const cursor = state.cursor;
-    set({ loadingMore: true, error: null });
+    set({ loadingMore: true, videosError: null });
 
     try {
       const result = await getUserVideos(secUid, PAGE_SIZE, cursor);
@@ -624,14 +609,14 @@ export const useSearchStore = create<SearchStoreState>((set, get) => ({
           title: "加载更多作品需要验证",
           onResume: () => void get().loadMore(),
         });
-        set({ loadingMore: false, error: message });
+        set({ loadingMore: false, videosError: message });
         addLog(message, "warning");
         return;
       }
 
       if (!result.success) {
         const message = result.message || "加载更多失败";
-        set({ loadingMore: false, error: message });
+        set({ loadingMore: false, videosError: message });
         addLog(message, "error");
         return;
       }
@@ -644,13 +629,13 @@ export const useSearchStore = create<SearchStoreState>((set, get) => ({
           videos: nextVideos,
           cursor: result.cursor || current.cursor,
           hasMore: addedCount > 0 && (result.has_more ?? false),
-          error: null,
+          videosError: null,
         };
       });
     } catch (error) {
       if (requestId !== latestLoadMoreRequestId || get().currentUser?.sec_uid !== secUid) return;
       const message = error instanceof Error ? error.message : "加载更多失败";
-      set({ loadingMore: false, error: message });
+      set({ loadingMore: false, videosError: message });
       addLog(message, "error");
     }
   },

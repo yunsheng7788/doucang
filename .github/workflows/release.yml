@@ -23,7 +23,7 @@ jobs:
           pyinstaller --noconfirm --noconsole --onefile --name DouCang --icon assets/icon.ico
           --distpath dist-exe --add-data "dist;dist"
           --hidden-import signing.abogus --hidden-import signing.xbogus
-          --hidden-import signing.websign --hidden-import signing.sm3 --hidden-import capture_proxy --hidden-import features_v120 --hidden-import dm_v130 --hidden-import selfcheck_v132 desktop.py
+          --hidden-import signing.websign --hidden-import signing.sm3 --hidden-import capture_proxy --hidden-import features_v120 --hidden-import dm_v130 --hidden-import selfcheck_v132 --hidden-import updater_v133 desktop.py
       - name: 打包安装包 DouCang-Setup.exe（NSIS，根目录 exe+uninstall 并排，配置进 data）
         shell: pwsh
         run: |

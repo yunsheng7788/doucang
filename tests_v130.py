@@ -215,7 +215,7 @@ def main():
     items = dm.parse_conversations(data, "2002", "SEC_ME")
     it = items[0] if items else {}
     check("会话解析字段", it.get("conversation_id") == "0:1:1001:2002"
-          and it.get("conversation_short_id") == 777
+          and it.get("conversation_short_id") == "777"
           and it.get("conversation_type") == 1
           and it.get("peer_sec_uid") == "SEC_PEER"
           and it.get("last_message") == "[图片]"
@@ -434,7 +434,7 @@ def main():
                 break
             except Exception:
                 time.sleep(0.3)
-        check("集成 健康检查 version 1.3.2", d.get("version") == "1.3.2",
+        check("集成 健康检查 version 1.3.3", d.get("version") == "1.3.3",
               str(d)[:80])
         s, d = req("GET", "/api/app/messages/conversations")
         check("集成 匿名会话 need_login", not d.get("success")

@@ -69,6 +69,15 @@ def advice_for(error):
         return "未登录或登录已过期：到「设置→账号管理」重新扫码登录后再自检"
     if "参数" in msg or "status_code=5" in msg or "status_code=4" in msg:
         return "接口参数问题（多半是抖音改了参数要求）：复制自检报告发给维护者修"
+    if any(k in low for k in ("antispam", "verify_check", "captcha")) \
+            or "人机" in msg:
+        return "被抖音风控/人机验证拦下：等几分钟、别连续重试，或在抖音网页版完成一次验证后再自检"
+    if "返回 0" in msg or "search_nil" in low or "未搜到" in msg:
+        return ("搜索接口返回 0 条（关键词「抖音」应有结果，疑似搜索参数/解析"
+                "失效或被静默拦截）：复制自检报告发给维护者对照修")
+    if "444" in msg:
+        return ("接口 HTTP 444（多为风控或请求参数/签名形状被拒）："
+                "等几分钟再自检，仍失败就复制自检报告发给维护者")
     if any(k in msg for k in ("风控", "403", "429", "频繁", "验证码")):
         return "被抖音风控限流：等几分钟、别连续重试，稍后再自检"
     if any(k in low for k in ("timeout", "timed out", "connection",
@@ -116,18 +125,37 @@ def _build_checks():
 
     def check_search_user():
         users = srv.fetch_search_user(_SEARCH_KEYWORD, cookie or anon())
+        if not users:
+            # 关键词「抖音」必然有用户，0 条是接口静默空结果/解析失效，
+            # 不能再算通过（v1.3.2 搜索视频 0 条误判通过就是这个坑）
+            raise ValueError(
+                f"搜索用户返回 0 位用户（关键词「{_SEARCH_KEYWORD}」应有"
+                "结果，疑似搜索接口参数/解析失效或被静默拦截）")
         return _count_detail(len(users), "位用户")
 
     def check_search_video():
         r = need_module(f120, "搜索增强").search_videos(
             {"keyword": [_SEARCH_KEYWORD]})
-        return _count_detail(len(r.get("items") or []), "条视频")
+        items = r.get("items") or []
+        if not items:
+            raise ValueError(
+                f"搜索视频返回 0 条视频（关键词「{_SEARCH_KEYWORD}」应有"
+                "结果，疑似搜索接口参数/解析失效或被静默拦截）")
+        return _count_detail(len(items), "条视频")
 
     def check_profile():
         if not sec:
             raise ValueError("尚未登录，拿不到自己的主页标识")
         srv.fetch_user_detail(sec, cookie or anon())
         return "主页资料可拉取"
+
+    def check_profile_works():
+        # v1.3.3 主页 HTTP 444 就出在这条路径（aweme/post 作品列表），
+        # 资料正常不代表作品正常，必须单独覆盖、单独报。
+        if not sec:
+            raise ValueError("尚未登录，拿不到自己的主页标识")
+        r = srv.fetch_user_videos(sec, cookie or anon(), "0", 6)
+        return _count_detail(len(r["items"]), "条主页作品")
 
     def check_liked():
         r = srv.fetch_list("liked", cookie, sec, "0", 6)
@@ -199,6 +227,7 @@ def _build_checks():
         ("search_user", "搜索用户", check_search_user),
         ("search_video", "搜索视频", check_search_video),
         ("profile", "用户主页", check_profile),
+        ("profile_works", "主页作品列表", check_profile_works),
         ("liked", "点赞作品", check_liked),
         ("collected", "收藏作品", check_collected),
         ("collections", "收藏夹", check_collections),

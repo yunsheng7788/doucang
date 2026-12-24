@@ -52,6 +52,8 @@ export interface AppState {
   setFriendUnreadCount: (count: number) => void;
   noticeUnreadCount: number;
   setNoticeUnreadCount: (count: number) => void;
+  dmUnreadCount: number;
+  setDmUnreadCount: (count: number) => void;
   noticeItems: NoticeItem[];
   setNoticeItems: (items: NoticeItem[]) => void;
   noticeRefreshIntervalSeconds: number;

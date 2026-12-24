@@ -264,7 +264,8 @@ function OverviewPanel({ user }: { user: UserInfo }) {
       const data = await getProfileOverview(user.sec_uid);
       setStats(data.stats);
       setTop(data.topVideos);
-      setError("");
+      // 作品子接口失败只降级排行区域：统计照常显示，区域内提示+重试
+      setError(data.worksError || "");
     } catch (e) {
       setError(e instanceof Error ? e.message : "获取数据概览失败");
     } finally {

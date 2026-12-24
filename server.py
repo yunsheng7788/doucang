@@ -449,21 +449,155 @@ def playback_candidate(cands):
     return max(pool, key=lambda c: (_cand_rank(c), c.get("bit_rate") or 0,
                                     c.get("data_size") or 0))
 
+# ---------- 无效条目过滤（v1.3.3） ----------
+# 推荐流/各列表会混入广告卡、直播占位、已删除/失效作品的空壳条目，
+# 渲染出来就是「未知/无标题/未知作者」空白卡。列表组装层统一剔除；
+# 单条解析（fetch_detail）不走过滤，用户粘的链接照常解析/报错。
+_VALID_AWEME_TYPES = {0, 68}  # 0=视频 68=图文；其余多为直播/广告/活动卡
+
+
+def _url_list_first(obj):
+    if isinstance(obj, dict):
+        for u in obj.get("url_list") or []:
+            if u:
+                return str(u)
+    elif isinstance(obj, str) and obj:
+        return obj
+    return ""
+
+
+def _aweme_images(aweme):
+    images = []
+    for img in aweme.get("images") or []:
+        if isinstance(img, dict):
+            urls = img.get("url_list") or []
+            if urls:
+                images.append(no_watermark(urls[0]))
+    return images
+
+
+def _aweme_cover(aweme):
+    video = aweme.get("video") or {}
+    for key in ("origin_cover", "cover", "dynamic_cover"):
+        url = _url_list_first(video.get(key))
+        if url:
+            return url
+    images = _aweme_images(aweme)
+    return images[0] if images else ""
+
+
+def _is_ad_aweme(aweme):
+    if aweme.get("is_ads") or aweme.get("is_ad"):
+        return True
+    return any(aweme.get(k) for k in ("ad_info", "raw_ad_data", "ads_info"))
+
+
+def _is_live_placeholder(aweme, has_media):
+    if aweme.get("is_live") or aweme.get("is_living"):
+        return True
+    for key in ("live_room", "room", "cell_room", "live_info"):
+        room = aweme.get(key)
+        if isinstance(room, dict) and room:
+            rid = room.get("room_id") or room.get("id") or room.get("id_str")
+            if (rid and str(rid) != "0") or room.get("status") in (1, 2, "1", "2"):
+                return True
+    # 裸 room_id：直播回放等可播条目也可能带，有可播媒体时不误杀
+    if not has_media:
+        for key in ("room_id", "live_room_id"):
+            v = aweme.get(key)
+            if v and str(v) != "0":
+                return True
+    return False
+
+
+def aweme_invalid_reason(aweme):
+    """原始 aweme 是否为无效占位条目；有效返回 None，否则返回原因码。"""
+    if not isinstance(aweme, dict):
+        return "not_dict"
+    aid = str(aweme.get("aweme_id") or "").strip()
+    if not aid or aid == "0":
+        return "no_aweme_id"
+    if _is_ad_aweme(aweme):
+        return "ad"
+    atype = aweme.get("aweme_type")
+    if atype is not None:
+        try:
+            if int(atype) not in _VALID_AWEME_TYPES:
+                return "aweme_type"
+        except (TypeError, ValueError):
+            return "aweme_type"
+    status = aweme.get("status") if isinstance(aweme.get("status"), dict) else {}
+    if status.get("is_delete") or aweme.get("is_deleted"):
+        return "deleted"
+    images = _aweme_images(aweme)
+    has_media = bool(images) or bool(candidates_from_aweme(aweme))
+    if _is_live_placeholder(aweme, has_media):
+        return "live"
+    if not has_media:
+        return "no_media"
+    author = aweme.get("author") or {}
+    has_author = bool(str(author.get("nickname") or "").strip()
+                      or author.get("sec_uid") or author.get("uid"))
+    if not has_author and not _aweme_cover(aweme):
+        return "no_author_no_cover"
+    return None
+
+
+def is_valid_aweme(aweme):
+    return aweme_invalid_reason(aweme) is None
+
+
+def filter_valid_awemes(awemes):
+    return [a for a in awemes or [] if is_valid_aweme(a)]
+
+
+def summarize_list(awemes):
+    """列表组装统一入口：过滤无效条目后再 summarize。"""
+    return [summarize(a) for a in filter_valid_awemes(awemes)]
+
+
+def is_valid_item(item):
+    """summarize() 结果的同类过滤（关注动态等已组装列表用）。"""
+    if not isinstance(item, dict):
+        return False
+    aid = str(item.get("aweme_id") or "").strip()
+    if not aid or aid == "0" or item.get("is_ads"):
+        return False
+    atype = item.get("aweme_type")
+    if atype is not None:
+        try:
+            if int(atype) not in _VALID_AWEME_TYPES:
+                return False
+        except (TypeError, ValueError):
+            return False
+    images = item.get("images") or []
+    if not images and not (item.get("candidates") or item.get("best")):
+        return False
+    has_author = bool(str(item.get("author") or "").strip()
+                      or item.get("sec_uid"))
+    if not has_author and not (item.get("cover") or images):
+        return False
+    return True
+
+
+def filter_valid_items(items):
+    return [it for it in items or [] if is_valid_item(it)]
+
+
 def summarize(aweme):
     author = aweme.get("author") or {}
     video = aweme.get("video") or {}
-    cover = ((video.get("origin_cover") or video.get("cover") or {}).get("url_list") or [None])[0]
-    images = []
-    for img in aweme.get("images") or []:
-        urls = img.get("url_list") or []
-        if urls:
-            images.append(no_watermark(urls[0]))
+    images = _aweme_images(aweme)
+    cover = _aweme_cover(aweme) or None
     cands = candidates_from_aweme(aweme)
     stats = aweme.get("statistics") or {}
     music = aweme.get("music") or {}
+    desc = aweme.get("desc") or ""
     return {
         "aweme_id": str(aweme.get("aweme_id") or ""),
-        "title": aweme.get("desc") or "无标题",
+        "title": desc if desc.strip() else "（无标题作品）",
+        "aweme_type": aweme.get("aweme_type"),
+        "is_ads": _is_ad_aweme(aweme),
         "desc": aweme.get("desc") or "",
         "author_raw": author,
         "statistics": stats,
@@ -546,22 +680,66 @@ def _feed_once(cookie, count):
     data = api_get("/aweme/v1/web/tab/feed/",
                    {"count": count, "refresh_index": str(idx), "aweme_ids": "",
                     "insert_ids": "", "pull_type": "0"}, cookie or anonymous_cookie())
-    return [a for a in data.get("aweme_list") or [] if a.get("aweme_id")]
+    return [a for a in data.get("aweme_list") or []
+            if isinstance(a, dict) and a.get("aweme_id")]
+
+
+def _feed_page(fetch_batches, want, max_refill=3):
+    """推荐流凑满一页：首轮 fetch_batches(True)（可并发多批合并），
+    过滤广告/直播/空壳并去重后不足 want，再逐批补拉
+    fetch_batches(False)，最多补 max_refill 批防死循环/风控；
+    补拉失败时已有条目照常返回，一条都没有才抛错。"""
+    raw, seen = [], set()
+
+    def absorb(items):
+        for a in items or []:
+            if not isinstance(a, dict):
+                continue
+            aid = str(a.get("aweme_id") or "")
+            if not aid or aid in seen:
+                continue
+            seen.add(aid)
+            if is_valid_aweme(a):
+                raw.append(a)
+
+    absorb(fetch_batches(True))
+    refills = 0
+    while len(raw) < want and refills < max_refill:
+        refills += 1
+        try:
+            items = fetch_batches(False)
+        except Exception:
+            if raw:
+                break
+            raise
+        if not items:
+            break
+        absorb(items)
+    return raw[:want]
+
 
 def fetch_list(kind, cookie, sec_uid, cursor="0", count=20):
     """kind: liked 点赞 / collected 收藏 / feed 推荐"""
     count = max(1, min(int(count or 20), 50))
     if kind == "feed":
-        # tab/feed 单次只回几条：并发拉 3 批去重补齐一页，避免前端串行 loadMore 等半天
+        # tab/feed 单次只回几条：首轮并发拉 3 批去重，过滤无效条目后
+        # 不足一页再逐批补拉（上限见 _feed_page），避免前端串行 loadMore
         want = count
         batches = 3 if want > 6 else 1
-        raw, seen = [], set()
-        with ThreadPoolExecutor(max_workers=batches) as ex:
-            for items in ex.map(lambda _: _feed_once(cookie, want), range(batches)):
-                for a in items:
-                    if a["aweme_id"] not in seen:
-                        seen.add(a["aweme_id"]); raw.append(a)
-        return {"items": [summarize(a) for a in raw[:want]],
+
+        def fetch_batches(first):
+            n = batches if first else 1
+            if n == 1:
+                return _feed_once(cookie, want)
+            merged = []
+            with ThreadPoolExecutor(max_workers=n) as ex:
+                for items in ex.map(lambda _: _feed_once(cookie, want),
+                                    range(n)):
+                    merged.extend(items)
+            return merged
+
+        raw = _feed_page(fetch_batches, want)
+        return {"items": [summarize(a) for a in raw],
                 "cursor": "0", "has_more": True}
     if not sec_uid:
         raise ValueError("先在设置里填你的 sec_uid（主页链接 user/ 后面那串），或点「自动获取」")
@@ -569,24 +747,42 @@ def fetch_list(kind, cookie, sec_uid, cursor="0", count=20):
     hit = _cache_get(cache_key)
     if hit is not None:
         return hit
-    if kind == "liked":
-        data = api_get("/aweme/v1/web/aweme/favorite/",
-                       {"sec_user_id": sec_uid, "max_cursor": cursor, "min_cursor": "0",
-                        "count": count, "whale_cut_token": "", "cut_version": "1",
-                        "publish_video_strategy_type": "2"}, cookie)
-    elif kind == "collected":
-        # 收藏接口是 POST，cursor/count 在表单体里
-        data = api_request("/aweme/v1/web/aweme/listcollection/",
-                           {"publish_video_strategy_type": "2",
-                            "version_code": "170400", "version_name": "17.4.0"},
-                           cookie, method="POST",
-                           data={"count": count, "cursor": cursor},
-                           referer="https://www.douyin.com/user/self?showTab=favorite_collection")
-    else:
-        raise ValueError("未知列表类型")
-    _check_status(data, "点赞列表" if kind == "liked" else "收藏列表")
+    # 主页喜欢/收藏 tab：Referer 与 XHR 头对齐主页形状（见
+    # _PROFILE_XHR_HEADERS 处 v1.3.3 444 说明），失败透传子接口名，
+    # 前端只在该 tab 区域内提示、不整页弹错。
+    try:
+        if kind == "liked":
+            data = api_get("/aweme/v1/web/aweme/favorite/",
+                           {"sec_user_id": sec_uid, "max_cursor": str(cursor),
+                            "min_cursor": "0", "count": str(count),
+                            "whale_cut_token": "", "cut_version": "1",
+                            "publish_video_strategy_type": "2",
+                            "round_trip_time": "0"}, cookie,
+                           referer=_profile_referer(sec_uid, "like"),
+                           extra_headers=dict(_PROFILE_XHR_HEADERS))
+        elif kind == "collected":
+            # 收藏接口是 POST，cursor/count 在表单体里
+            data = api_request("/aweme/v1/web/aweme/listcollection/",
+                               {"publish_video_strategy_type": "2",
+                                "version_code": "170400", "version_name": "17.4.0",
+                                "round_trip_time": "0"},
+                               cookie, method="POST",
+                               data={"count": count, "cursor": cursor},
+                               referer="https://www.douyin.com/user/self?showTab=favorite_collection",
+                               extra_headers=dict(_PROFILE_XHR_HEADERS))
+        else:
+            raise ValueError("未知列表类型")
+    except ValueError as e:
+        if kind == "liked":
+            raise _profile_api_error(
+                "主页喜欢列表", "/aweme/v1/web/aweme/favorite/", e) from e
+        if kind == "collected":
+            raise _profile_api_error(
+                "主页收藏列表", "/aweme/v1/web/aweme/listcollection/", e) from e
+        raise
+    _check_status(data, "主页喜欢列表" if kind == "liked" else "主页收藏列表")
     items = data.get("aweme_list") or []
-    result = {"items": [summarize(a) for a in items if a.get("aweme_id")],
+    result = {"items": summarize_list(items),
               "cursor": str(data.get("max_cursor") or data.get("cursor") or "0"),
               "has_more": bool(data.get("has_more"))}
     return _cache_put(cache_key, result, 60)
@@ -683,23 +879,103 @@ def _check_status(data, what):
                          f" {data.get('status_msg') or ''}（可能被风控或 Cookie 失效）")
     return data
 
+def _search_identity(cookie):
+    """搜索接口的身份参数（对照 DouYin_Spider 搜索实现核对的协议事实，
+    自写实现）：uifid 取 UIFID_TEMP/UIFID Cookie 且要同时放请求头，
+    verifyFp/fp 取 s_v_web_id。缺了搜索接口会静默返回空列表，
+    这是旧版「主搜索接口未返回用户」的根因之一。
+    webid 本地 Cookie 里没有（在页面里），拿不到就不编造。"""
+    cookies = parse_cookie(cookie)
+    uifid = ""
+    for key in ("UIFID_TEMP", "UIFID"):
+        if str(cookies.get(key) or "").strip():
+            uifid = str(cookies[key]).strip()
+            break
+    params, headers = {}, {}
+    if uifid:
+        params["uifid"] = uifid
+        headers["uifid"] = uifid
+    fp = str(cookies.get("s_v_web_id") or "").strip()
+    if fp:
+        params["verifyFp"] = fp
+        params["fp"] = fp
+    return params, headers
+
+def _search_nil_detail(data):
+    """从搜索响应提取「为什么为空」的真实原因，不笼统报错：
+    status_code/status_msg、search_nil_info.search_nil_type、
+    结果容器是否存在及条数、has_more。"""
+    if not isinstance(data, dict):
+        return f"响应不是对象（{type(data).__name__}）"
+    parts = [f"status_code={data.get('status_code')}"]
+    msg = str(data.get("status_msg") or "").strip()
+    if msg:
+        parts.append(msg)
+    nil = data.get("search_nil_info")
+    if isinstance(nil, dict) and nil:
+        nil_type = (nil.get("search_nil_type") or nil.get("nil_type")
+                    or nil.get("type") or "")
+        if nil_type:
+            parts.append(f"search_nil_type={nil_type}")
+        elif nil.get("is_nil") or nil.get("text_type") is not None:
+            parts.append(f"search_nil_info={ {k: nil.get(k) for k in ('is_nil', 'text_type') if k in nil} }")
+    elif nil:
+        parts.append(f"search_nil_info={nil}")
+    for key in ("user_list", "data", "aweme_list"):
+        if key in data:
+            v = data.get(key)
+            parts.append(f"{key}={len(v) if isinstance(v, (list, dict)) else v}条"
+                         if isinstance(v, (list, dict)) else f"{key}={v}")
+    if "has_more" in data:
+        parts.append(f"has_more={data.get('has_more')}")
+    return "，".join(parts)
+
+def _search_is_antispam(data_or_text):
+    text = (data_or_text if isinstance(data_or_text, str)
+            else _search_nil_detail(data_or_text))
+    low = text.lower()
+    return any(k in low for k in ("antispam", "verify_check", "verifycheck",
+                                  "captcha", "风控", "人机", "验证码"))
+
 def _extract_search_users(data):
-    """兼容 general/search/single 的多种结构：
-    data:[{user_list:[{user_info}]}] / data:{user_list} / user_list / search_user_list"""
+    """兼容多种搜索响应结构（对照 DouYin_Spider 形态）：
+    - discover/search 用户频道：顶层 user_list:[{user_info:{...}}]
+    - general/search/single 综合频道：data:[{user_list:[{user_info}]}, ...]
+      或 data:[{type:.., user_info:{...}}]
+    - data:{user_list:[...]} / search_user_list / users 变体
+    先按已知容器结构化提取，提不到再全树兜底找 user_list。"""
     users, seen = [], set()
+    def add(info):
+        if isinstance(info, dict) and info.get("sec_uid") \
+                and info["sec_uid"] not in seen:
+            seen.add(info["sec_uid"])
+            users.append(user_info(info))
+    def add_list(v):
+        if isinstance(v, list):
+            for entry in v:
+                if isinstance(entry, dict):
+                    add(entry.get("user_info") or entry.get("user") or entry)
+    if isinstance(data, dict):
+        for key in ("user_list", "search_user_list", "users"):
+            add_list(data.get(key))
+        inner = data.get("data")
+        if isinstance(inner, dict):
+            for key in ("user_list", "search_user_list", "users"):
+                add_list(inner.get(key))
+        elif isinstance(inner, list):
+            for card in inner:
+                if not isinstance(card, dict):
+                    continue
+                for key in ("user_list", "search_user_list", "users"):
+                    add_list(card.get(key))
+                if isinstance(card.get("user_info"), dict):
+                    add(card["user_info"])
+    if users:
+        return users
     def walk(obj):
         if isinstance(obj, dict):
             for key in ("user_list", "search_user_list", "users"):
-                v = obj.get(key)
-                if isinstance(v, list):
-                    for entry in v:
-                        if not isinstance(entry, dict):
-                            continue
-                        info = entry.get("user_info") or entry.get("user") or entry
-                        if isinstance(info, dict) and info.get("sec_uid") \
-                                and info["sec_uid"] not in seen:
-                            seen.add(info["sec_uid"])
-                            users.append(user_info(info))
+                add_list(obj.get(key))
             for v in obj.values():
                 walk(v)
         elif isinstance(obj, list):
@@ -707,6 +983,55 @@ def _extract_search_users(data):
                 walk(v)
     walk(data)
     return users
+
+def _search_user_params(keyword, cookie):
+    """用户频道参数：discover/search + aweme_user_web（网页版用户 tab
+    的现行接口；general/search/single 只认 aweme_general 综合频道，
+    拿它查 aweme_user_web 会 status_code=0 但不返回用户）。
+    list_type=single（multi 是旧写法，同样静默空结果）、count=25、
+    from_group_id/disable_rs/pc_search_top_1_params 浏览器都发。"""
+    params = {"keyword": keyword, "search_channel": "aweme_user_web",
+              "search_source": "normal_search", "query_correct_type": "1",
+              "is_filter_search": "0", "from_group_id": "",
+              "disable_rs": "0", "offset": "0", "count": "25",
+              "need_filter_settings": "1", "list_type": "single",
+              "pc_search_top_1_params": '{"enable_ai_search_top_1":1}',
+              "version_code": "170400", "version_name": "17.4.0",
+              "round_trip_time": "50"}
+    identity, headers = _search_identity(cookie)
+    params.update(identity)
+    return params, headers
+
+def _search_general_params(keyword, cookie):
+    """综合频道参数（兜底找用户卡片）：general/search/single +
+    aweme_general，筛选条件走 filter_selected JSON，版本 190600/19.6.0
+    与主站通用版本不同。"""
+    params = {"keyword": keyword, "search_channel": "aweme_general",
+              "enable_history": "1",
+              "filter_selected": ('{"sort_type":"0","publish_time":"0",'
+                                  '"filter_duration":"","search_range":"",'
+                                  '"content_type":""}'),
+              "search_source": "tab_search", "query_correct_type": "1",
+              "is_filter_search": "0", "from_group_id": "",
+              "disable_rs": "0", "offset": "0", "count": "15",
+              "need_filter_settings": "1", "list_type": "single",
+              "pc_search_top_1_params": '{"enable_ai_search_top_1":1}',
+              "search_id": "", "version_code": "190600",
+              "version_name": "19.6.0", "round_trip_time": "0"}
+    identity, headers = _search_identity(cookie)
+    params.update(identity)
+    return params, headers
+
+
+def _search_user_sort_key(keyword):
+    def key(u):
+        if keyword in (u.get("unique_id"), u.get("short_id"),
+                       u.get("nickname")):
+            return 0
+        if keyword and keyword in (u.get("nickname") or ""):
+            return 1
+        return 2
+    return key
 
 def fetch_search_user(keyword, cookie):
     keyword = (keyword or "").strip()
@@ -719,48 +1044,55 @@ def fetch_search_user(keyword, cookie):
     referer = ("https://www.douyin.com/search/" +
                urllib.parse.quote(keyword) + "?type=user")
     errors = []
-    # 主接口 general/search/single（网页版用户搜索现行接口；旧 discover/search 已空响应）
+    # 主接口 discover/search 用户频道（对照 DouYin_Spider search_user）
     try:
-        data = api_get("/aweme/v1/web/general/search/single/",
-                       {"keyword": keyword, "search_channel": "aweme_user_web",
-                        "search_source": "tab_search", "query_correct_type": "1",
-                        "is_filter_search": "0", "offset": "0", "count": "20",
-                        "need_filter_settings": "1", "list_type": "multi",
-                        "search_id": "", "version_code": "170400",
-                        "version_name": "17.4.0"}, cookie, referer=referer)
-        if data.get("status_code") not in (0, None):
-            msg = data.get("status_msg") or ""
-            raise ValueError(f"搜索接口 status_code={data.get('status_code')} {msg}".strip())
+        params, headers = _search_user_params(keyword, cookie)
+        data = api_get("/aweme/v1/web/discover/search/", params, cookie,
+                       referer=referer, extra_headers=headers or None)
+        if isinstance(data, dict) and data.get("status_code") not in (0, None):
+            raise ValueError(f"用户搜索接口 {_search_nil_detail(data)}")
         users = _extract_search_users(data)
         if users:
             # 抖音号/昵称精确命中排最前
-            users.sort(key=lambda u: 0 if keyword in (u.get("unique_id"), u.get("short_id"),
-                                                      u.get("nickname")) else 1)
+            users.sort(key=_search_user_sort_key(keyword))
             return _cache_put(cache_key, users, 120)
-        errors.append("主搜索接口未返回用户")
+        errors.append(f"用户搜索接口返回 0 位用户（{_search_nil_detail(data)}）")
     except Exception as e:
+        if "请先登录" in str(e) or "status_code=2483" in str(e):
+            raise ValueError("搜索需要登录：请先在设置里扫码登录抖音账号再搜索"
+                             f"（{e}）")
         errors.append(str(e))
-    # 兜底 discover/search
+    # 兜底 general/search/single 综合频道（结果里可能带用户卡片）
     try:
-        data = api_get("/aweme/v1/web/discover/search/",
-                       {"keyword": keyword, "search_channel": "aweme_user_web",
-                        "search_source": "normal_search", "query_correct_type": "1",
-                        "is_filter_search": "0", "offset": "0", "count": "20",
-                        "need_filter_settings": "1", "list_type": "multi"},
-                       cookie, referer=referer)
-        users = _extract_search_users(data)
-        if users:
-            return _cache_put(cache_key, users, 120)
-        if data.get("status_code") not in (0, None):
-            errors.append(f"兜底接口 status_code={data.get('status_code')} "
-                          f"{data.get('status_msg') or ''}".strip())
+        import uuid as _uuid
+        params, headers = _search_general_params(keyword, cookie)
+        data = api_get("/aweme/v1/web/general/search/single/", params, cookie,
+                       referer=("https://www.douyin.com/search/" +
+                                urllib.parse.quote(keyword) +
+                                f"?aid={_uuid.uuid4()}&type=general"),
+                       extra_headers=headers or None)
+        if isinstance(data, dict) and data.get("status_code") not in (0, None):
+            errors.append(f"综合搜索接口 {_search_nil_detail(data)}")
+        else:
+            users = _extract_search_users(data)
+            if users:
+                users.sort(key=_search_user_sort_key(keyword))
+                return _cache_put(cache_key, users, 120)
+            errors.append(
+                f"综合搜索接口也未返回用户（{_search_nil_detail(data)}）")
     except Exception as e:
         errors.append(str(e))
-    # 明确区分「没搜到」与「接口被拒」，不再把风控/未登录说成未找到用户
+    # 明确区分「没搜到 / 被风控 / 需要登录」，透传真实原因
     joined = "；".join(errors)
     if "请先登录" in joined or "status_code=2483" in joined:
-        raise ValueError("搜索需要登录：请先在设置里扫码登录抖音账号再搜索")
-    raise ValueError(f"搜索失败（{joined}）。多半是被风控，稍后再试")
+        raise ValueError("搜索需要登录：请先在设置里扫码登录抖音账号再搜索"
+                         f"（{joined}）")
+    if _search_is_antispam(joined):
+        raise ValueError(f"搜索被抖音风控/人机验证拦下（{joined}）。"
+                         "等几分钟、别连续重试，或在抖音网页版完成一次验证后再试")
+    raise ValueError(f"未搜到相关用户（{joined}）。"
+                     "关键词没问题的话多半是接口参数/解析失效，"
+                     "复制自检报告发给维护者")
 
 def fetch_liked_authors(cookie, sec_uid, max_pages=10):
     """点赞作者：聚合点赞视频去重作者（原版无独立接口证据，走聚合），
@@ -793,6 +1125,58 @@ def fetch_liked_authors(cookie, sec_uid, max_pages=10):
                     key=lambda a: a["liked_video_count"], reverse=True)
     return _cache_put(cache_key, result, 300)
 
+# 主页子接口（资料/作品/喜欢/收藏）共用的浏览器 XHR 头与 Referer。
+# v1.3.3 修复主页 HTTP 444：此前作品列表等子接口用默认 Referer
+# （?recommend=1 推荐页）且缺 sec-ch-ua/sec-fetch-* 头、缺
+# from_user_page 参数，与浏览器在主页发出的请求形状不一致，被风控
+# 直接以 444 拒绝（资料接口宽容所以顶部正常、只有作品列表弹错）。
+# 参数/头形状对照成熟项目 cv-cat/DouYin_Spider 的用户作品/资料/喜欢
+# 接口协议事实自写（该项目无许可证，只参考协议事实、不抄代码）。
+_PROFILE_XHR_HEADERS = {
+    "Accept": "application/json, text/plain, */*",
+    "sec-ch-ua": '"Chromium";v="139", "Google Chrome";v="139", "Not-A.Brand";v="99"',
+    "sec-ch-ua-mobile": "?0",
+    "sec-ch-ua-platform": '"Windows"',
+    "priority": "u=1, i",
+    "sec-fetch-dest": "empty",
+    "sec-fetch-mode": "cors",
+    "sec-fetch-site": "same-origin",
+}
+
+def _profile_referer(sec_uid, tab=""):
+    url = "https://www.douyin.com/user/" + urllib.parse.quote(
+        str(sec_uid or ""), safe="")
+    return url + (f"?showTab={tab}" if tab else "")
+
+def _profile_api_error(what, path, exc):
+    """子接口失败透传具体名称+路径，前端据此只降级对应区域。"""
+    msg = str(exc or "").strip() or type(exc).__name__
+    if path in msg:
+        return ValueError(msg)
+    return ValueError(f"{what}加载失败（{path}）：{msg}")
+
+def _user_works_params(sec_uid, cursor="0", count=20, own_sec_uid=""):
+    """aweme/post 参数形状：值全为字符串；need_time_list 只在第一页
+    为 1；from_user_page 自己主页 0 / 他人主页 1（浏览器实录形状，
+    此前整项缺失）；count 钳到浏览器一页的量级。locate_item_id
+    浏览器不发（只有 locate_query=false），不编造。"""
+    cursor = str(cursor if cursor not in (None, "") else "0")
+    try:
+        count = int(count or 18)
+    except (TypeError, ValueError):
+        count = 18
+    count = max(1, min(count, 20))
+    return {"sec_user_id": str(sec_uid), "max_cursor": cursor,
+            "locate_query": "false", "show_live_replay_strategy": "1",
+            "need_time_list": "1" if cursor == "0" else "0",
+            "time_list_query": "0",
+            "whale_cut_token": "", "cut_version": "1",
+            "count": str(count),
+            "publish_video_strategy_type": "2",
+            "from_user_page": "0" if own_sec_uid
+            and str(own_sec_uid) == str(sec_uid) else "1",
+            "round_trip_time": "0"}
+
 def fetch_user_detail(sec_uid, cookie):
     if not sec_uid:
         raise ValueError("缺少 sec_uid")
@@ -800,12 +1184,25 @@ def fetch_user_detail(sec_uid, cookie):
     hit = _cache_get(cache_key)
     if hit is not None:
         return hit
-    data = api_get("/aweme/v1/web/user/profile/other/",
-                   {"sec_user_id": sec_uid, "publish_video_strategy_type": "2"}, cookie)
-    _check_status(data, "用户主页")
+    try:
+        data = api_get("/aweme/v1/web/user/profile/other/",
+                       {"sec_user_id": sec_uid,
+                        "publish_video_strategy_type": "2",
+                        "source": "channel_pc_web",
+                        "personal_center_strategy": "1",
+                        "profile_other_record_enable": "1",
+                        "land_to": "1", "round_trip_time": "0"}, cookie,
+                       referer=_profile_referer(sec_uid),
+                       extra_headers=dict(_PROFILE_XHR_HEADERS))
+    except Exception as e:
+        raise _profile_api_error(
+            "用户主页资料", "/aweme/v1/web/user/profile/other/", e) from e
+    _check_status(data, "用户主页资料")
     user = data.get("user") or {}
     if not user.get("sec_uid"):
-        raise ValueError("没拿到用户资料，可能被风控或用户不存在")
+        raise ValueError("用户主页资料加载失败"
+                         "（/aweme/v1/web/user/profile/other/）："
+                         "没拿到用户资料，可能被风控或用户不存在")
     return _cache_put(cache_key, user_info(user), 300)
 
 def fetch_user_videos(sec_uid, cookie, cursor="0", count=20):
@@ -815,14 +1212,21 @@ def fetch_user_videos(sec_uid, cookie, cursor="0", count=20):
     hit = _cache_get(cache_key)
     if hit is not None:
         return hit
-    data = api_get("/aweme/v1/web/aweme/post/",
-                   {"sec_user_id": sec_uid, "max_cursor": cursor, "count": count,
-                    "locate_query": "false", "show_live_replay_strategy": "1",
-                    "need_time_list": "1", "time_list_query": "0",
-                    "whale_cut_token": "", "cut_version": "1",
-                    "publish_video_strategy_type": "2"}, cookie)
-    _check_status(data, "作者作品")
-    items = [summarize(a) for a in data.get("aweme_list") or [] if a.get("aweme_id")]
+    try:
+        own_sec_uid = current_sec_uid(get_config())
+    except Exception:
+        own_sec_uid = ""
+    try:
+        data = api_get("/aweme/v1/web/aweme/post/",
+                       _user_works_params(sec_uid, cursor, count,
+                                          own_sec_uid), cookie,
+                       referer=_profile_referer(sec_uid),
+                       extra_headers=dict(_PROFILE_XHR_HEADERS))
+    except Exception as e:
+        raise _profile_api_error(
+            "主页作品列表", "/aweme/v1/web/aweme/post/", e) from e
+    _check_status(data, "主页作品列表")
+    items = summarize_list(data.get("aweme_list"))
     return _cache_put(cache_key, {"items": items,
                                   "cursor": str(data.get("max_cursor") or "0"),
                                   "has_more": bool(data.get("has_more"))}, 60)
@@ -1152,7 +1556,7 @@ def fetch_mix_videos(mix_id, cookie, cursor="0", count=20):
         try:
             data = api_get(path, params, cookie)
             _check_status(data, "合集视频")
-            items = [summarize(a) for a in data.get("aweme_list") or [] if a.get("aweme_id")]
+            items = summarize_list(data.get("aweme_list"))
             if items or not data.get("has_more"):
                 return {"items": items, "cursor": str(data.get("cursor") or "0"),
                         "has_more": bool(data.get("has_more"))}
@@ -1383,7 +1787,7 @@ def remove_failed(aweme_id):
 
 
 # ---------- better-douyin 界面契约（contracts.ts 形状） ----------
-APP_VERSION = "1.3.2"
+APP_VERSION = "1.3.3"
 
 def _first_url(obj):
     if isinstance(obj, dict):
@@ -1420,8 +1824,16 @@ def video_info(item):
     h264 = playback_candidate([c for c in cands if not c.get("is_h265")]) or play
     stats = item.get("statistics") or {}
     music = item.get("music") or {}
-    cover = item.get("cover") or ""
     images = item.get("images") or []
+    # 封面缺失时用图集首图顶上；仍没有则 cover_missing 标记，
+    # 前端 VideoCover 已有占位渲染，不再出现空白卡
+    cover = item.get("cover") or (images[0] if images else "")
+    author = author_info(item.get("author_raw") or
+                         {"nickname": item.get("author"),
+                          "sec_uid": item.get("sec_uid")})
+    author_missing = not str(author.get("nickname") or "").strip()
+    if author_missing:
+        author["nickname"] = "作者信息缺失"
     # 播放候选链：H264 档位从高到低的全部地址，再接其余档位
     chain = []
     for c in sorted(cands, key=lambda c: (bool(c.get("is_h265")),
@@ -1431,10 +1843,11 @@ def video_info(item):
             if u not in chain:
                 chain.append(u)
     return {
-        "aweme_id": item["aweme_id"], "desc": item.get("desc") or item.get("title") or "",
+        "aweme_id": item["aweme_id"],
+        "desc": item.get("desc") or item.get("title") or "（无标题作品）",
         "create_time": item.get("create_time") or 0,
-        "author": author_info(item.get("author_raw") or
-                              {"nickname": item.get("author"), "sec_uid": item.get("sec_uid")}),
+        "author": author, "author_missing": author_missing,
+        "cover_missing": not cover,
         "video": {
             "preview_addr": play.get("url"), "play_addr": play.get("url") or "",
             "play_addr_candidates": chain,
@@ -1508,7 +1921,8 @@ def item_from_video_info(v):
                       "quality_type": 0, "data_size": 0, "is_h265": False})
     cands.sort(key=lambda c: (min(c["width"], c["height"]), c["bit_rate"]), reverse=True)
     images = v.get("images") or v.get("image_urls") or []
-    return {"aweme_id": str(v.get("aweme_id") or ""), "title": v.get("desc") or "无标题",
+    return {"aweme_id": str(v.get("aweme_id") or ""),
+            "title": v.get("desc") or "（无标题作品）",
             "author": author.get("nickname") or "", "sec_uid": author.get("sec_uid") or "",
             "cover": v.get("cover_url") or video.get("cover"),
             "duration": video.get("duration") or 0, "candidates": cands,

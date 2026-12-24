@@ -548,7 +548,16 @@ function cmpVersion(a: string, b: string): number {
   return 0;
 }
 
-export async function checkUpdate(): Promise<{ success: boolean; has_update: boolean; version?: string; current_version?: string; notes?: string; message?: string; html_url?: string; download_url?: string; asset_name?: string; asset_size?: number; portable?: boolean; install_mode?: string; manual_only?: boolean; check_source?: string }> {
+export interface UpdateProgressInfo {
+  percent: number;
+  speed_bps: number;
+  downloaded: number;
+  total: number;
+  status: string;
+  message: string;
+}
+
+export async function checkUpdate(): Promise<{ success: boolean; has_update: boolean; version?: string; current_version?: string; notes?: string; message?: string; html_url?: string; download_url?: string; asset_name?: string; asset_size?: number; asset_digest?: string; portable?: boolean; install_mode?: string; manual_only?: boolean; check_source?: string }> {
   const releasesUrl = `${GITHUB_URL}/releases/latest`;
   try {
     const repo = GITHUB_URL.replace("https://github.com/", "");
@@ -563,31 +572,71 @@ export async function checkUpdate(): Promise<{ success: boolean; has_update: boo
       notes: String(rel.body || ""), message: has ? `发现新版本 v${latest}` : "已是最新版本",
       html_url: rel.html_url || releasesUrl, download_url: asset?.browser_download_url || "",
       asset_name: asset?.name || "", asset_size: asset?.size || 0,
+      asset_digest: typeof asset?.digest === "string" ? asset.digest : "",
       portable: true, install_mode: "manual", manual_only: !asset, check_source: "github" };
   } catch {
     // 私有仓库未登录时 API 不可读：降级为打开 Release 页面手动下载
     return { success: true, has_update: false, version: APP_VERSION, current_version: APP_VERSION,
       notes: "点「打开 Release 页面」查看并下载最新 DouCang.exe（私有仓库需在浏览器登录 GitHub）。",
       message: "无法自动检查（私有仓库），可手动查看最新版", html_url: releasesUrl,
-      download_url: "", asset_name: "", asset_size: 0, portable: true,
+      download_url: "", asset_name: "", asset_size: 0, asset_digest: "", portable: true,
       install_mode: "manual", manual_only: true, check_source: "github-manual" };
   }
 }
 
-export async function downloadUpdate(onProgress?: (percent: number) => void) {
+function normalizeUpdateProgress(p: any, fallbackTotal: number): UpdateProgressInfo | null {
+  if (!p || typeof p !== "object") return null;
+  const num = (v: unknown) => {
+    const n = Number(v);
+    return Number.isFinite(n) && n > 0 ? n : 0;
+  };
+  const total = num(p.total ?? p.total_bytes ?? p.totalBytes) || fallbackTotal;
+  let downloaded = num(p.downloaded ?? p.downloaded_bytes ?? p.downloadedBytes);
+  let percent = Number(p.percent ?? p.progress);
+  if (!Number.isFinite(percent)) {
+    percent = total > 0 ? (downloaded / total) * 100 : 0;
+  }
+  percent = Math.max(0, Math.min(100, percent));
+  // 旧后端只回 percent：用 asset_size 推算已下载量，状态默认下载中
+  if (!downloaded && total > 0 && percent > 0) {
+    downloaded = Math.round((percent / 100) * total);
+  }
+  return {
+    percent,
+    speed_bps: num(p.speed_bps ?? p.speedBps),
+    downloaded,
+    total,
+    status: typeof p.status === "string" && p.status ? p.status : "downloading",
+    message: typeof p.message === "string" ? p.message : "",
+  };
+}
+
+export async function downloadUpdate(onProgress?: (info: UpdateProgressInfo) => void) {
   const info = await checkUpdate();
   const pyApi = (window as any).pywebview?.api;
-  // 桌面版内置更新：自动下载新 exe、覆盖替换、重启（data 配置不动）
+  // 桌面版内置更新：页面内显示进度，跑满后静默安装并自动重启（data 配置不动）
   if (pyApi?.download_and_apply_update && info.download_url) {
+    const expectedSize = info.asset_size || 0;
+    const expectedSha256 = info.asset_digest || "";
+    onProgress?.({ percent: 0, speed_bps: 0, downloaded: 0, total: expectedSize, status: "downloading", message: "" });
     let poller: ReturnType<typeof setInterval> | null = null;
+    let polling = false;
     if (onProgress && pyApi.get_update_progress) {
       poller = setInterval(async () => {
-        try { const p = await pyApi.get_update_progress(); if (p?.percent != null) onProgress(p.percent); } catch {}
+        if (polling) return;
+        polling = true;
+        try {
+          const progress = normalizeUpdateProgress(await pyApi.get_update_progress(), expectedSize);
+          if (progress) onProgress(progress);
+        } catch {} finally {
+          polling = false;
+        }
       }, 400);
     }
     try {
-      const res = await pyApi.download_and_apply_update(info.download_url);
+      const res = await pyApi.download_and_apply_update(info.download_url, expectedSize, expectedSha256);
       if (res?.success) {
+        onProgress?.({ percent: 100, speed_bps: 0, downloaded: expectedSize, total: expectedSize, status: "applying", message: res.message || "" });
         return { success: true, message: res.message || "更新已下载，软件将自动关闭并重启到新版本", restart_required: false };
       }
       return { success: false, message: res?.message || "内置更新失败，可改用浏览器手动下载", restart_required: false };
@@ -1088,8 +1137,9 @@ export async function getNotices(payload?: Record<string, unknown>): Promise<Not
     follow: 33, mention: 45, at: 45, collect: 2,
   };
   const notices = rawItems.map((r: any, i: number) => {
-    const usersRaw: any[] = Array.isArray(r.users) ? r.users
-      : [r.actor || r.user || r.from_user].filter(Boolean);
+    const usersRaw: any[] = Array.isArray(r.users) && r.users.length ? r.users
+      : [r.actor || r.user || r.from_user
+         || (r.actor_name ? { nickname: r.actor_name, avatar: r.actor_avatar, sec_uid: r.actor_sec_uid, uid: r.actor_uid } : null)].filter(Boolean);
     const typeNum = Number(r.type) || typeMap[String(r.type || r.notice_type || "").toLowerCase()] || 0;
     const ct = Number(r.create_time ?? r.time ?? r.timestamp) || 0;
     return {
@@ -1097,8 +1147,9 @@ export async function getNotices(payload?: Record<string, unknown>): Promise<Not
       type: typeNum,
       type_label: String(r.type_label || r.label_text || r.label || ""),
       create_time: ct > 1e12 ? Math.floor(ct / 1000) : ct,
-      has_read: Boolean(r.has_read ?? r.read),
-      content: String(r.content || r.text || r.comment?.text || ""),
+      has_read: r.unread !== undefined ? !r.unread : Boolean(r.has_read ?? r.read),
+      content: String(r.content || r.text || r.content_text || r.comment?.text || ""),
+      comment_text: String(r.comment_text || r.content_text || r.comment?.text || ""),
       merge_count: Number(r.merge_count) || 1,
       label_text: String(r.label_text || r.type_label || ""),
       users: usersRaw.map((u: any) => ({
@@ -1112,8 +1163,8 @@ export async function getNotices(payload?: Record<string, unknown>): Promise<Not
       })),
       aweme: (r.aweme || r.video || r.aweme_id) ? {
         aweme_id: String(r.aweme?.aweme_id || r.video?.aweme_id || r.aweme_id || ""),
-        desc: String(r.aweme?.desc || r.video?.desc || ""),
-        cover: String(r.aweme?.cover || r.aweme?.cover_url || r.video?.cover_url || r.cover || ""),
+        desc: String(r.aweme_title || r.aweme?.desc || r.video?.desc || ""),
+        cover: String(r.aweme_cover || r.aweme?.cover || r.aweme?.cover_url || r.video?.cover_url || r.cover || ""),
       } : null,
       comment: r.comment ? {
         cid: String(r.comment.cid || r.comment.id || ""),
@@ -1143,7 +1194,9 @@ export async function getNotices(payload?: Record<string, unknown>): Promise<Not
     message: String(data.message || ""),
     notices,
     count: notices.length,
-    unread_count: Number(data.unread_count) || 0,
+    // 后端未读总数优先；缺失时按本页未读计数兜底，角标不能恒 0
+    unread_count: Math.max(Number(data.unread_count) || 0,
+      notices.filter((n: any) => !n.has_read).length),
     cursor: Number(data.cursor ?? data.next_cursor ?? data.max_time) || 0,
     has_more: Boolean(data.has_more),
   };

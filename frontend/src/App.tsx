@@ -148,7 +148,14 @@ export default function App() {
     });
 
     try {
-      const result = await downloadUpdate();
+      const result = await downloadUpdate((p) => useUpdateStore.getState().setProgress({
+        progress: p.percent,
+        speed_bps: p.speed_bps,
+        downloaded: p.downloaded,
+        total: p.total,
+        status: p.status,
+        message: p.message,
+      }));
       if (!result.success) {
         throw new Error(result.message || "更新下载失败");
       }
@@ -460,6 +467,7 @@ export default function App() {
             notes: updateNotes || undefined,
             asset_name: update.asset_name,
             asset_size: update.asset_size,
+            asset_digest: update.asset_digest,
             download_url: update.download_url,
             install_mode: update.install_mode,
             portable: update.portable,
@@ -589,10 +597,13 @@ export default function App() {
     const setup = async () => {
       removeProgress = await listenEvent<{
         progress?: number | null;
+        percent?: number | null;
         downloaded?: number | null;
         total?: number | null;
         speed_bps?: number | null;
         speedBps?: number | null;
+        status?: string | null;
+        message?: string | null;
       }>("update-download-progress", (payload) => {
         if (disposed) return;
         const updateStore = useUpdateStore.getState();

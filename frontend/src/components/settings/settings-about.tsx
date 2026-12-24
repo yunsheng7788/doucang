@@ -33,12 +33,31 @@ function formatBytes(bytes?: number) {
   return `${value.toFixed(unitIndex === 0 ? 0 : 1)} ${units[unitIndex]}`;
 }
 
+function formatMB(bytes?: number) {
+  return `${(Math.max(0, bytes || 0) / 1024 / 1024).toFixed(1)} MB`;
+}
+
+function formatSpeedMBps(bytesPerSecond?: number) {
+  return `${(Math.max(0, bytesPerSecond || 0) / 1024 / 1024).toFixed(1)} MB/s`;
+}
+
+const UPDATE_PHASE_LABELS: Record<string, string> = {
+  downloading: "下载中",
+  verifying: "校验中",
+  applying: "正在静默安装并重启…",
+};
+
 interface SettingsAboutTabProps {
   appVersion: string;
   updateStatus: UpdateStatus;
   updateMessage: string;
   updateInfo: UpdateInfo | null;
   updateProgress: number;
+  updateDownloadedBytes?: number;
+  updateTotalBytes?: number;
+  updateSpeedBps?: number;
+  updateProgressStatus?: string;
+  updateProgressMessage?: string;
   updateCanRestart: boolean;
   handleCheckUpdate: () => void;
   handleDownloadUpdate: () => void;
@@ -54,6 +73,11 @@ export function SettingsAboutTab({
   updateMessage,
   updateInfo,
   updateProgress,
+  updateDownloadedBytes = 0,
+  updateTotalBytes = 0,
+  updateSpeedBps = 0,
+  updateProgressStatus = "",
+  updateProgressMessage = "",
   updateCanRestart,
   handleCheckUpdate,
   handleDownloadUpdate,
@@ -86,6 +110,14 @@ export function SettingsAboutTab({
     const saved = await handleSaveUpdateProxy(nextProxy || null);
     if (saved) setProxyOpen(false);
   };
+
+  const updatePhase = updateProgressStatus || "downloading";
+  const updatePhaseLabel = UPDATE_PHASE_LABELS[updatePhase] || updateProgressMessage || "下载中";
+  const updateTotal = updateTotalBytes || updateInfo?.asset_size || 0;
+  const updateDownloaded = updateTotal > 0
+    ? Math.min(updateDownloadedBytes, updateTotal)
+    : updateDownloadedBytes;
+  const clampedProgress = Math.max(0, Math.min(100, updateProgress));
 
   return (
     <div className="space-y-4">
@@ -133,12 +165,24 @@ export function SettingsAboutTab({
           {updateStatus === "downloading" && (
             <div className="rounded-[8px] bg-white/[0.02] border border-white/[0.04] p-3">
               <div className="mb-1 flex items-center justify-between text-[0.68rem] text-text-muted">
-                <span>正在下载更新文件</span>
-                <span className="font-mono">{Math.round(updateProgress)}%</span>
+                <span>{updatePhaseLabel}</span>
+                <span className="font-mono">{Math.round(clampedProgress)}%</span>
               </div>
               <div className="h-1.5 overflow-hidden rounded-full bg-white/[0.08]">
-                <div className="h-full rounded-full bg-accent transition-[width]" style={{ width: `${updateProgress}%` }} />
+                <div className="h-full rounded-full bg-accent transition-[width]" style={{ width: `${clampedProgress}%` }} />
               </div>
+              <div className="mt-1.5 flex items-center justify-between gap-3 text-[0.68rem] text-text-muted">
+                <span className="font-mono">
+                  {formatMB(updateDownloaded)}
+                  {updateTotal > 0 ? ` / ${formatMB(updateTotal)}` : ""}
+                </span>
+                {updatePhase === "downloading" && (
+                  <span className="shrink-0 font-mono">{formatSpeedMBps(updateSpeedBps)}</span>
+                )}
+              </div>
+              {updateProgressMessage && updateProgressMessage !== updatePhaseLabel && (
+                <div className="mt-1 text-[0.68rem] text-text-muted">{updateProgressMessage}</div>
+              )}
             </div>
           )}
 
