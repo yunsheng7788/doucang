@@ -597,6 +597,7 @@ def fetch_self(cookie):
     if not user.get("sec_uid"):
         raise ValueError("没拿到账号信息，Cookie 可能已失效，请重新登录抖音网页版后复制")
     return {"nickname": user.get("nickname"), "sec_uid": user.get("sec_uid"),
+            "uid": str(user.get("uid") or ""),
             "unique_id": user.get("unique_id"),
             "avatar_thumb": _first_url(user.get("avatar_thumb")) if "_first_url" in globals() else ""}
 
@@ -1382,7 +1383,7 @@ def remove_failed(aweme_id):
 
 
 # ---------- better-douyin 界面契约（contracts.ts 形状） ----------
-APP_VERSION = "1.3.0"
+APP_VERSION = "1.3.1"
 
 def _first_url(obj):
     if isinstance(obj, dict):
@@ -1803,7 +1804,15 @@ class Handler(BaseHTTPRequestHandler):
         return json.loads(self.rfile.read(n) or b"{}")
 
     def fail(self, e):
-        msg = str(e)
+        # 程序内部异常（KeyError 等）不把 Python 原文抛给用户，改人话；
+        # 详情打到服务端日志方便排查。ValueError 是我们写好的业务提示，透传。
+        if isinstance(e, (KeyError, IndexError, TypeError, AttributeError)):
+            print(f"[douyin] 内部字段异常 {type(e).__name__}: {e!r}",
+                  file=sys.stderr)
+            msg = "接口返回的数据格式变了，这块暂时解析不了，请稍后重试；" \
+                  "反复出现请截图反馈"
+        else:
+            msg = str(e)
         need_login = any(k in msg for k in ("Cookie", "sec_uid", "登录"))
         self.send_json({"success": False, "message": msg, "error": msg,
                         "need_login": need_login})

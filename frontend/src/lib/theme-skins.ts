@@ -47,6 +47,26 @@ export function customAccent(): string {
   return readString(CUSTOM_KEY, "#FE2C55") || "#FE2C55";
 }
 
+/** 桌面版标题栏跟随主题：通知 pywebview 调 DWM 染色（原生按钮保留）。
+ *  caption=背景色，文字按亮暗，边框=强调色；网页版无 api 静默跳过。 */
+function notifyTitlebar(accent: string, forceDark: boolean) {
+  try {
+    const api = (window as unknown as {
+      pywebview?: { api?: { set_titlebar_theme?: (
+        c: string, t: string, b: string, d: boolean) => void } };
+    }).pywebview?.api;
+    if (!api?.set_titlebar_theme) return;
+    const light = !forceDark &&
+      document.documentElement.dataset.theme === "light";
+    api.set_titlebar_theme(
+      light ? "#f5f5f7" : forceDark ? "#050508" : "#0e0e14",
+      light ? "#1a1a22" : "#f2f2f5",
+      accent,
+      !light,
+    );
+  } catch { /* 降级不报错 */ }
+}
+
 export function applySkin(skinId: string, accentOverride?: string) {
   const root = document.documentElement;
   const skin = SKINS.find((s) => s.id === skinId);
@@ -67,6 +87,7 @@ export function applySkin(skinId: string, accentOverride?: string) {
     root.style.removeProperty("--color-background-soft");
     root.style.removeProperty("--color-surface-solid");
   }
+  notifyTitlebar(accent, !!skin?.forceDark);
 }
 
 export function selectSkin(skinId: string) {
@@ -85,4 +106,6 @@ export function selectCustomAccent(hex: string) {
 /** 启动时恢复皮肤（在 initTheme 之后调用，深色皮肤可覆盖亮色） */
 export function initSkin() {
   applySkin(currentSkinId());
+  // pywebview api 注入可能晚于首屏，ready 后补发一次标题栏染色
+  window.addEventListener("pywebviewready", () => applySkin(currentSkinId()));
 }

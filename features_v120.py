@@ -82,6 +82,16 @@ def _self_sec_uid(cookie):
     return sec
 
 
+def _self_uid(cookie):
+    """自己的数字 uid（关注/粉丝接口 user_id 参数）；拿不到返回空串，
+    服务端可凭 sec_user_id 识别，不阻断列表。"""
+    try:
+        me = srv.fetch_self(cookie)
+        return str(me.get("uid") or "")
+    except Exception:
+        return ""
+
+
 def _cursor_pair(cursor):
     s = str(cursor if cursor is not None else "0")
     return {"cursor": int(s) if s.lstrip("-").isdigit() else s,
@@ -980,20 +990,23 @@ def profile_work_action(body):
 def _user_list(kind, query):
     cookie = _require_login("关注/粉丝列表")
     sec = _self_sec_uid(cookie)
-    cursor = (query.get("cursor") or ["0"])[0]
-    try:
-        offset = max(0, int(cursor))
-    except (TypeError, ValueError):
-        offset = 0
+    # 分页对照 DouYin_Spider：offset 恒 0，靠 max_time 游标翻页，
+    # 首屏 source_type=2、翻页=1，is_top 仅关注列表带；走主站域名。
+    max_time = str((query.get("cursor") or ["0"])[0] or "0")
+    if not max_time.lstrip("-").isdigit():
+        max_time = "0"
     count = 20
     path = ("/aweme/v1/web/user/following/list/" if kind == "following"
             else "/aweme/v1/web/user/follower/list/")
-    data = srv.api_get(path,
-                       {"user_id": "", "sec_user_id": sec, "offset": offset,
-                        "count": count, "source_type": "1", "gps_access": "0",
-                        "address_book_access": "0", "is_top": "1"},
-                       cookie, host="www-hj.douyin.com",
-                       referer="https://www.douyin.com/user/self")
+    params = {"user_id": _self_uid(cookie), "sec_user_id": sec,
+              "offset": "0", "min_time": "0", "max_time": max_time,
+              "count": str(count),
+              "source_type": "2" if max_time == "0" else "1",
+              "gps_access": "0", "address_book_access": "0"}
+    if kind == "following":
+        params["is_top"] = "1"
+    data = srv.api_get(path, params, cookie,
+                       referer=f"https://www.douyin.com/user/{sec}")
     srv._check_status(data, "关注列表" if kind == "following" else "粉丝列表")
     raw_list = (data.get("followings") or data.get("followers")
                 or data.get("users") or data.get("user_list") or [])
@@ -1002,19 +1015,21 @@ def _user_list(kind, query):
         if not isinstance(raw, dict):
             continue
         info = srv.user_info(raw)
-        items.append({"sec_uid": info["sec_uid"], "nickname": info["nickname"],
-                      "avatar": info["avatar_thumb"],
-                      "signature": info["signature"],
-                      "unique_id": info["unique_id"],
-                      "follower_count": info["follower_count"],
-                      "following_count": info["following_count"],
-                      "is_follow": info["is_follow"]})
+        items.append({"sec_uid": info.get("sec_uid") or "",
+                      "nickname": info.get("nickname") or "",
+                      "avatar": info.get("avatar_thumb") or "",
+                      "signature": info.get("signature") or "",
+                      "unique_id": info.get("unique_id") or "",
+                      "follower_count": info.get("follower_count") or 0,
+                      "following_count": info.get("following_count") or 0,
+                      "is_follow": bool(info.get("is_follow"))})
     has_more = bool(data.get("has_more")) and bool(items)
-    next_cursor = str(offset + len(items)) if has_more else str(offset)
+    next_cursor = str(data.get("max_time") or max_time)
+    if has_more and next_cursor == max_time:
+        has_more = False  # 游标不前进则停，避免死循环翻页
     return {"success": True, "items": items, "notices": items,
-            "unread_count": sum(1 for x in items if not x["has_read"]),
+            "unread_count": 0,
             "has_more": has_more, **_cursor_pair(next_cursor)}
-
 
 def profile_overview():
     cookie = _require_login("主页概览")
@@ -1086,12 +1101,19 @@ def _notice_type(raw):
 
 def notices_list(query):
     cookie = _require_login("通知列表")
-    cursor = (query.get("cursor") or ["0"])[0]
-    params = {"count": "20", "notice_group": "0", "min_time": "0",
-              "max_time": str(cursor or "0")}
+    # 参数形状对照成熟项目 cv-cat/DouYin_Spider 的通知实现（协议事实）：
+    # notice_group 必须为合法分组（960 综合/700 全部/401 粉丝/601 @我/
+    # 2 评论/3 点赞），传 0 服务端直接 status_code=5 参数不合法；
+    # is_new_notice/is_mark_read 必带。翻页用响应 min_time/max_time 成对回传，
+    # cursor 编码为 "min_time:max_time" 对前端保持不透明。
+    cursor = str((query.get("cursor") or ["0"])[0] or "0")
+    min_time, _, max_time = cursor.partition(":")
+    params = {"count": "20", "notice_group": "960",
+              "is_new_notice": "1", "is_mark_read": "1",
+              "min_time": min_time or "0", "max_time": max_time or "0"}
     try:
         data = srv.api_get("/aweme/v1/web/notice/", params, cookie,
-                           referer="https://www.douyin.com/")
+                           referer="https://www.douyin.com/?recommend=1")
     except Exception as e:
         raise ValueError(f"通知接口获取失败：{e}（notice 接口可能需要完整登录态，"
                          "请本机扫码登录后重试）")
@@ -1130,8 +1152,7 @@ def notices_list(query):
                       "sec_uid": actor.get("sec_uid") or ""},
         })
     has_more = bool(data.get("has_more")) and bool(items)
-    next_cursor = str(data.get("max_time") or data.get("min_time")
-                      or (items[-1]["create_time"] if items else cursor))
+    next_cursor = f"{data.get('min_time') or 0}:{data.get('max_time') or 0}"
     return {"success": True, "items": items, "has_more": has_more,
             **_cursor_pair(next_cursor)}
 
@@ -1317,14 +1338,13 @@ def following_feed(query):
     cache_key = srv._ck("following-feed", sec)
     merged = srv._cache_get(cache_key)
     if merged is None:
-        followings, foffset = [], 0
+        followings, fcursor = [], "0"
         while len(followings) < 50:
-            page = _user_list("following",
-                              {"cursor": [str(foffset)]})
+            page = _user_list("following", {"cursor": [fcursor]})
             followings.extend(page["items"])
             if not page["has_more"] or not page["items"]:
                 break
-            foffset = int(page["cursor_str"])
+            fcursor = str(page["cursor_str"])
         secs = [u["sec_uid"] for u in followings if u.get("sec_uid")][:50]
         if not secs:
             raise ValueError("关注列表为空，先关注几位作者再看动态")
@@ -1369,13 +1389,19 @@ def _collection_info(raw):
 
 def collections_list():
     cookie = _require_login("收藏夹列表")
-    data = srv.api_get("/aweme/v1/web/collects/list/",
-                       {"cursor": "0", "count": "50"}, cookie,
-                       referer="https://www.douyin.com/user/self"
-                               "?showTab=favorite_collection")
-    srv._check_status(data, "收藏夹列表")
-    raw_list = (data.get("collects_list") or data.get("collects")
+    # count 对照 DouYin_Spider 为 20，靠 cursor 翻页拉全（上限 10 页）
+    raw_list, ccursor = [], "0"
+    for _ in range(10):
+        data = srv.api_get("/aweme/v1/web/collects/list/",
+                           {"cursor": ccursor, "count": "20"}, cookie,
+                           referer="https://www.douyin.com/?recommend=1")
+        srv._check_status(data, "收藏夹列表")
+        page = (data.get("collects_list") or data.get("collects")
                 or data.get("list") or [])
+        raw_list.extend(page)
+        if not data.get("has_more") or not page:
+            break
+        ccursor = str(data.get("cursor") or "0")
     items = [_collection_info(c) for c in raw_list if isinstance(c, dict)]
     items = [c for c in items if c["id"]]
     return {"success": True, "items": items, "count": len(items)}
@@ -1433,13 +1459,17 @@ def collections_move(body):
         raise ValueError("action 需为 add|remove")
     # 入夹形状证据：collects/video/move/ 参数全在 query、body 为空；
     # 移出用 from_collects_id（形状待本机验证）
+    # 对照 DouYin_Spider：入夹带 move_collects_list+to_collects_id，
+    # 移出只带 from_collects_id（不带 to_collects_id=0），均带 collects_name
     params = {"item_ids": aweme_id, "item_type": "2",
-              "update_collects_sort": "true"}
+              "collects_name": str(body.get("name") or
+                                   body.get("collects_name") or "")}
     if action == "add":
+        params["move_collects_list"] = cid
         params["to_collects_id"] = cid
+        params["update_collects_sort"] = "true"
     else:
         params["from_collects_id"] = cid
-        params["to_collects_id"] = "0"
     result = _write_request(
         "/aweme/v1/web/collects/video/move/", params, {}, cookie,
         "加入收藏夹" if action == "add" else "移出收藏夹",

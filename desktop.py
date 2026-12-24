@@ -20,6 +20,51 @@ import server
 PORT = None
 
 
+
+def _hex_to_colorref(hex_color):
+    """#RRGGBB -> COLORREF(0x00BBGGRR)；非法返回 None。"""
+    try:
+        h = str(hex_color).lstrip("#")
+        if len(h) == 3:
+            h = "".join(c * 2 for c in h)
+        n = int(h, 16)
+        return ((n & 0xFF) << 16) | (n & 0xFF00) | ((n >> 16) & 0xFF)
+    except Exception:
+        return None
+
+
+def apply_titlebar_theme(caption, text, border, dark):
+    """Windows DWM 标题栏染色：caption/文字/边框跟随主题，保留原生
+    最小化/最大化/关闭按钮（不做假窗口按钮）。Win11 支持
+    DWMWA_CAPTION_COLOR(35)/TEXT_COLOR(36)/BORDER_COLOR(34)，
+    Win10 仅暗色模式属性(20)；不支持的系统静默降级不报错。"""
+    if os.name != "nt":
+        return {"success": False, "message": "仅 Windows 桌面版"}
+    try:
+        import ctypes
+        hwnd = ctypes.windll.user32.FindWindowW(None, "抖藏 DouCang")
+        if not hwnd:
+            return {"success": False, "message": "窗口未就绪"}
+        dwm = ctypes.windll.dwmapi
+        applied = []
+        dark_val = ctypes.c_int(1 if dark else 0)
+        if dwm.DwmSetWindowAttribute(hwnd, 20, ctypes.byref(dark_val),
+                                     ctypes.sizeof(dark_val)) == 0:
+            applied.append("dark")
+        for attr, color, name in ((35, caption, "caption"),
+                                  (36, text, "text"),
+                                  (34, border, "border")):
+            ref = _hex_to_colorref(color)
+            if ref is None:
+                continue
+            val = ctypes.c_uint(ref)
+            if dwm.DwmSetWindowAttribute(hwnd, attr, ctypes.byref(val),
+                                         ctypes.sizeof(val)) == 0:
+                applied.append(name)
+        return {"success": bool(applied), "applied": applied}
+    except Exception as exc:
+        return {"success": False, "message": str(exc)}
+
 class Api:
     """暴露给前端 window.pywebview.api 的桌面能力。"""
 
@@ -30,6 +75,10 @@ class Api:
 
     def get_update_progress(self):
         return dict(self._update_progress)
+
+    def set_titlebar_theme(self, caption, text, border, dark):
+        """前端主题切换时通知：标题栏颜色跟随主题+亮暗模式。"""
+        return apply_titlebar_theme(caption, text, border, bool(dark))
 
     def get_clipboard_text(self):
         """读系统剪贴板文本（仅 Windows，ctypes 直读 CF_UNICODETEXT）。
