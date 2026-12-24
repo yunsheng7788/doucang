@@ -1383,7 +1383,7 @@ def remove_failed(aweme_id):
 
 
 # ---------- better-douyin 界面契约（contracts.ts 形状） ----------
-APP_VERSION = "1.3.1"
+APP_VERSION = "1.3.2"
 
 def _first_url(obj):
     if isinstance(obj, dict):
@@ -1785,6 +1785,15 @@ except Exception as _e:  # 私信模块坏了只影响私信接口，不拖垮�
     _dm = None
     _dm_error = str(_e)
 
+# ---------- v1.3.2 内置一键自检（本机登录态跑只读接口+脱敏报告） ----------
+try:
+    import selfcheck_v132 as _selfcheck
+    _selfcheck.init(globals())
+    _selfcheck_error = ""
+except Exception as _e:  # 自检模块坏了只影响自检，不拖垮主功能
+    _selfcheck = None
+    _selfcheck_error = str(_e)
+
 # ---------- Web 服务 ----------
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"  # 本地 keep-alive，封面/接口复用连接
@@ -2146,6 +2155,13 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send_json({"items": get_library()})
             if path == "/api/tasks":
                 return self.send_json({"tasks": tasks})
+            if path.startswith("/api/app/selfcheck/"):
+                if _selfcheck is None:
+                    return self.fail(ValueError(
+                        "v1.3.2 自检模块不可用：" + _selfcheck_error))
+                result = _selfcheck.handle_get(path, query)
+                if result is not None:
+                    return self.send_json(result)
             if path.startswith("/api/app/messages/"):
                 if _dm is None:
                     return self.fail(ValueError(
@@ -2172,6 +2188,13 @@ class Handler(BaseHTTPRequestHandler):
             body = self.read_json()
             cfg = get_config()
             cookie = current_cookie(cfg)
+            if path.startswith("/api/app/selfcheck/"):
+                if _selfcheck is None:
+                    return self.fail(ValueError(
+                        "v1.3.2 自检模块不可用：" + _selfcheck_error))
+                result = _selfcheck.handle_post(path, body)
+                if result is not None:
+                    return self.send_json(result)
             if path.startswith("/api/app/messages/"):
                 if _dm is None:
                     return self.fail(ValueError(

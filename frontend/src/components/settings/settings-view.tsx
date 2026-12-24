@@ -2,7 +2,7 @@ import { useState, useEffect, useRef, useCallback } from "react";
 import { useAppStore, useLogStore, useAlertStore, useUpdateStore } from "@/stores/app-store";
 import { useToast } from "@/components/ui/toast";
 import { motion, AnimatePresence } from "framer-motion";
-import { Palette, Key, FolderOpen, Info } from "lucide-react";
+import { Palette, Key, FolderOpen, Info, ShieldCheck } from "lucide-react";
 import { cn } from "@/lib/utils";
 import {
   cancelCookieBrowserLogin,
@@ -42,6 +42,7 @@ import { AccountListSection, LoginSection, CookieInputSection } from "./settings
 import { SettingsDownloadTab } from "./settings-download";
 import { SettingsAppearanceTab } from "./settings-appearance";
 import { SettingsAboutTab } from "./settings-about";
+import { SettingsSelfcheckTab } from "./settings-selfcheck";
 import { SettingsAiTab } from "./settings-ai";
 import { SettingsMcpTab } from "./settings-mcp";
 
@@ -1117,13 +1118,14 @@ export function SettingsView() {
     }
   };
 
-  const [activeTab, setActiveTab] = useState<"accounts" | "download" | "preferences" | "ai" | "mcp" | "about">("accounts");
+  const [activeTab, setActiveTab] = useState<"accounts" | "download" | "preferences" | "ai" | "mcp" | "selfcheck" | "about">("accounts");
 
   const TABS = [
     { id: "accounts", label: "账号管理", icon: Key },
     { id: "download", label: "下载配置", icon: FolderOpen },
     { id: "preferences", label: "外观偏好", icon: Palette },
     // 无 AI 版：AI 互动 / AI 工具接入 tab 已隐藏（功能本就禁用）
+    { id: "selfcheck", label: "一键自检", icon: ShieldCheck },
     { id: "about", label: "关于更新", icon: Info },
   ] as const;
 
@@ -1225,6 +1227,7 @@ export function SettingsView() {
                 />
               )}
               {activeTab === "mcp" && <SettingsMcpTab />}
+              {activeTab === "selfcheck" && <SettingsSelfcheckTab />}
               {activeTab === "about" && (<SettingsAboutTab appVersion={appVersion} updateStatus={updateStatus} updateMessage={updateMessage} updateInfo={updateInfo} updateProgress={updateProgress} updateCanRestart={updateCanRestart} handleCheckUpdate={handleCheckUpdate} handleDownloadUpdate={handleDownloadUpdate} handleRestart={handleRestart} updateProxy={updateProxy} savingProxy={savingProxy} handleSaveUpdateProxy={handleSaveUpdateProxy} />)}
             </motion.div>
           </AnimatePresence>

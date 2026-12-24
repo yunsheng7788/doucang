@@ -1,0 +1,337 @@
+"""抖藏 DouCang v1.3.2 内置一键自检。
+
+背景：云端无登录 Cookie 测不了登录态接口，又不能让用户发 Cookie。
+自检在用户本机用他自己的登录态一次跑完全部只读接口，逐项给出
+通过/失败+原因+耗时，并生成脱敏报告供粘贴反馈，一次修全。
+
+只测只读接口：不点赞/收藏/关注/评论/发私信，不触发订阅自动下载
+（订阅项只读拉一位订阅作者最新作品验证通道，不写状态）。
+报告绝不含 Cookie、sec_uid、账号 ID、昵称。
+"""
+import platform
+import re
+import threading
+import time
+import uuid
+from datetime import datetime
+
+srv = None  # server.py 注入的命名空间
+
+_EXAMPLE_AWEME_ID = "7602962834913927898"  # 示例作品（评论语音教程）
+_SEARCH_KEYWORD = "抖音"
+
+_jobs = {}
+_jobs_lock = threading.Lock()
+
+
+def init(ns):
+    global srv
+    import types
+    srv = types.SimpleNamespace(**{k: v for k, v in ns.items()
+                                   if not k.startswith("__")})
+    return True
+
+
+# ---------------------------------------------------------------- 脱敏
+_SENSITIVE_PATTERNS = [
+    # Cookie 键值（sessionid=xxx; UIFID=xxx 等）
+    (re.compile(r"(?i)\b(sessionid(?:_ss)?|uifid(?:_temp)?|ttwid|msToken|"
+                r"s_v_web_id|verifyFp|passport_csrf_token|sid_tt|uid_tt|"
+                r"odin_tt|bd_ticket_guard[^=\s]*|dy_relation_signer|"
+                r"cookie)\s*[:=]\s*[^\s;,\"']+"), r"\1=<已脱敏>"),
+    # sec_uid 形态
+    (re.compile(r"MS4w[A-Za-z0-9_\-]{10,}"), "<sec_uid已脱敏>"),
+    # 长数字 ID（账号 uid / 作品 id 等，>=15 位）
+    (re.compile(r"\b\d{15,}\b"), "<长ID已脱敏>"),
+    # URL 查询串里的 token 类参数
+    (re.compile(r"(?i)([?&](?:token|sign|a_bogus|x_bogus|msToken|"
+                r"access_key|ticket)=)[^&\s]+"), r"\1<已脱敏>"),
+    # 本机路径里的用户名
+    (re.compile(r"(?i)([A-Za-z]:\\Users\\)[^\\/\s]+"), r"\1<用户>"),
+    (re.compile(r"(/home/)[^/\s]+"), r"\1<用户>"),
+]
+
+
+def sanitize(text):
+    """把任意文本里的敏感信息脱敏，报告与界面错误都走这里。"""
+    out = str(text or "")
+    for pat, repl in _SENSITIVE_PATTERNS:
+        out = pat.sub(repl, out)
+    return out
+
+
+def advice_for(error):
+    """失败原因 -> 人话建议。"""
+    msg = str(error or "")
+    low = msg.lower()
+    if any(k in msg for k in ("登录", "Cookie", "sec_uid", "sessionid")) \
+            or "status_code=8" in msg or "2483" in msg:
+        return "未登录或登录已过期：到「设置→账号管理」重新扫码登录后再自检"
+    if "参数" in msg or "status_code=5" in msg or "status_code=4" in msg:
+        return "接口参数问题（多半是抖音改了参数要求）：复制自检报告发给维护者修"
+    if any(k in msg for k in ("风控", "403", "429", "频繁", "验证码")):
+        return "被抖音风控限流：等几分钟、别连续重试，稍后再自检"
+    if any(k in low for k in ("timeout", "timed out", "connection",
+                              "network", "urlopen", "eof")) \
+            or "连接" in msg or "超时" in msg:
+        return "网络问题：检查本机网络/代理能否打开 douyin.com 后再自检"
+    if any(k in msg for k in ("格式变了", "解析不了", "KeyError",
+                              "IndexError", "TypeError")):
+        return "接口返回格式可能变了：复制自检报告发给维护者对照修"
+    if "模块不可用" in msg or "不可用" in msg:
+        return "功能模块没加载成功：重装最新版或复制报告反馈"
+    return "复制自检报告发给维护者，附上失败项名称即可定位"
+
+
+# ---------------------------------------------------------------- 检查项
+def _count_detail(n, unit="条"):
+    return f"返回 {n} {unit}"
+
+
+def _build_checks():
+    """返回 [(key, 名称, fn)]，fn() -> detail 字符串，抛异常即失败。
+    每次构建时从 srv 动态取函数，方便测试注入假实现。"""
+    cfg = srv.get_config()
+    cookie = srv.current_cookie(cfg)
+    sec = srv.current_sec_uid(cfg)
+    anon = srv.anonymous_cookie
+    f120 = getattr(srv, "_f120", None)
+    dm = getattr(srv, "_dm", None)
+
+    def need_module(mod, name):
+        if mod is None:
+            raise ValueError(f"{name}模块不可用："
+                             f"{getattr(srv, '_f120_error', '') or getattr(srv, '_dm_error', '')}")
+        return mod
+
+    def check_login():
+        if not cookie or "sessionid" not in srv.parse_cookie(cookie):
+            raise ValueError("尚未登录：请先在设置里扫码登录抖音账号")
+        srv.fetch_self(cookie)  # 只验证有效，不回传昵称/ID
+        return "登录态有效"
+
+    def check_feed():
+        r = srv.fetch_list("feed", cookie or anon(), sec, "0", 6)
+        return _count_detail(len(r["items"]), "条推荐")
+
+    def check_search_user():
+        users = srv.fetch_search_user(_SEARCH_KEYWORD, cookie or anon())
+        return _count_detail(len(users), "位用户")
+
+    def check_search_video():
+        r = need_module(f120, "搜索增强").search_videos(
+            {"keyword": [_SEARCH_KEYWORD]})
+        return _count_detail(len(r.get("items") or []), "条视频")
+
+    def check_profile():
+        if not sec:
+            raise ValueError("尚未登录，拿不到自己的主页标识")
+        srv.fetch_user_detail(sec, cookie or anon())
+        return "主页资料可拉取"
+
+    def check_liked():
+        r = srv.fetch_list("liked", cookie, sec, "0", 6)
+        return _count_detail(len(r["items"]), "条点赞作品")
+
+    def check_collected():
+        r = srv.fetch_list("collected", cookie, sec, "0", 6)
+        return _count_detail(len(r["items"]), "条收藏作品")
+
+    def check_collections():
+        r = need_module(f120, "收藏夹").collections_list()
+        return _count_detail(len(r.get("items") or []), "个收藏夹")
+
+    def check_following():
+        r = need_module(f120, "关注列表")._user_list("following", {})
+        return _count_detail(len(r.get("items") or []), "位关注")
+
+    def check_followers():
+        r = need_module(f120, "粉丝列表")._user_list("followers", {})
+        return _count_detail(len(r.get("items") or []), "位粉丝")
+
+    def check_following_feed():
+        try:
+            r = need_module(f120, "关注动态").following_feed({})
+        except ValueError as e:
+            if "关注列表为空" in str(e):
+                return "关注列表为空，无动态可聚合（接口本身正常）"
+            raise
+        return _count_detail(len(r.get("items") or []), "条动态")
+
+    def check_notices():
+        r = need_module(f120, "通知").notices_list({})
+        return _count_detail(len(r.get("items") or []), "条通知")
+
+    def check_dm():
+        r = need_module(dm, "私信").conversations()
+        return _count_detail(len(r.get("items") or []), "个会话")
+
+    def check_subscriptions():
+        mod = need_module(f120, "订阅监控")
+        data = mod._load_subs()
+        items = data.get("items") or []
+        if not items:
+            return "暂无订阅作者，订阅数据可读（添加订阅后再验检查通道）"
+        # 只读验证：拉第一位订阅作者最新作品，不写状态、不自动下载
+        first = next((i for i in items if i.get("sec_uid")), None)
+        if not first:
+            return f"{len(items)} 位订阅作者，数据可读"
+        page = srv.fetch_user_videos(first["sec_uid"], cookie or anon(),
+                                     "0", 5)
+        return (f"{len(items)} 位订阅作者，抽查一位最新作品"
+                f"返回 {len(page['items'])} 条")
+
+    def check_parse():
+        item = srv.fetch_detail(_EXAMPLE_AWEME_ID, cookie or anon())
+        if not item.get("aweme_id"):
+            raise ValueError("示例链接解析没拿到作品信息")
+        return "示例作品解析成功"
+
+    def check_comments():
+        r = srv.fetch_comments(_EXAMPLE_AWEME_ID, cookie or anon(),
+                               "0", 6)
+        return _count_detail(len(r.get("comments") or r.get("items") or []),
+                             "条评论")
+
+    return [
+        ("login", "登录状态", check_login),
+        ("feed", "推荐视频", check_feed),
+        ("search_user", "搜索用户", check_search_user),
+        ("search_video", "搜索视频", check_search_video),
+        ("profile", "用户主页", check_profile),
+        ("liked", "点赞作品", check_liked),
+        ("collected", "收藏作品", check_collected),
+        ("collections", "收藏夹", check_collections),
+        ("following", "关注列表", check_following),
+        ("followers", "粉丝列表", check_followers),
+        ("following_feed", "关注动态", check_following_feed),
+        ("notices", "通知", check_notices),
+        ("dm", "私信会话", check_dm),
+        ("subscriptions", "订阅检查", check_subscriptions),
+        ("parse", "解析示例链接", check_parse),
+        ("comments", "评论", check_comments),
+    ]
+
+
+def run_checks(on_item=None):
+    """顺序跑全部检查，返回结果列表。on_item(item) 每项完成时回调。"""
+    results = []
+    for key, name, fn in _build_checks():
+        t0 = time.time()
+        try:
+            detail = fn()
+            item = {"key": key, "name": name, "ok": True,
+                    "detail": sanitize(detail), "error": "", "advice": ""}
+        except Exception as e:  # 单项失败不中断其余项
+            err = sanitize(str(e)) or type(e).__name__
+            item = {"key": key, "name": name, "ok": False, "detail": "",
+                    "error": err, "advice": advice_for(err)}
+        item["elapsed_ms"] = int((time.time() - t0) * 1000)
+        results.append(item)
+        if on_item:
+            on_item(item)
+    return results
+
+
+def build_report(results, version=""):
+    """生成脱敏文本报告：版本号+每项结果+错误，绝不含敏感信息。"""
+    passed = sum(1 for r in results if r["ok"])
+    lines = [
+        "抖藏 DouCang 一键自检报告",
+        f"版本：v{version or getattr(srv, 'APP_VERSION', '?')}",
+        f"时间：{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}",
+        f"系统：{platform.system()} {platform.release()}",
+        f"结果：{passed}/{len(results)} 项通过"
+        + ("，全部正常" if passed == len(results)
+           else f"，{len(results) - passed} 项失败"),
+        "说明：只测只读接口，未执行点赞/收藏/关注/评论等写操作；"
+        "报告已脱敏，不含 Cookie 与账号信息。",
+        "-" * 40,
+    ]
+    for r in results:
+        mark = "通过" if r["ok"] else "失败"
+        line = f"[{mark}] {r['name']}（{r['elapsed_ms']}ms）"
+        if r["ok"] and r.get("detail"):
+            line += f"：{r['detail']}"
+        lines.append(line)
+        if not r["ok"]:
+            lines.append(f"    错误：{r['error']}")
+            lines.append(f"    建议：{r['advice']}")
+    return sanitize("\n".join(lines))
+
+
+# ---------------------------------------------------------------- 任务式接口
+def _job_payload(job):
+    results = job["results"]
+    passed = sum(1 for r in results if r["ok"])
+    payload = {
+        "success": True,
+        "job_id": job["job_id"],
+        "status": job["status"],  # running / done
+        "total": job["total"],
+        "done_count": len(results),
+        "passed": passed,
+        "failed": len(results) - passed,
+        "results": results,
+        "version": getattr(srv, "APP_VERSION", ""),
+    }
+    if job["status"] == "done":
+        payload["report"] = build_report(results)
+        payload["summary"] = (
+            f"{passed}/{job['total']} 项通过"
+            + ("，全部正常" if passed == job["total"]
+               else f"，{job['total'] - passed} 项失败，"
+                    "复制报告发给维护者一次修全"))
+    return payload
+
+
+def start(body=None):
+    with _jobs_lock:
+        running = [j for j in _jobs.values() if j["status"] == "running"]
+        if running:
+            return _job_payload(running[0]) | {
+                "message": "自检正在进行中"}
+        job = {"job_id": uuid.uuid4().hex[:12], "status": "running",
+               "total": len(_build_checks()), "results": []}
+        _jobs[job["job_id"]] = job
+        # 只保留最近几个任务
+        while len(_jobs) > 5:
+            _jobs.pop(next(iter(_jobs)))
+
+    def _run():
+        def on_item(item):
+            with _jobs_lock:
+                job["results"].append(item)
+        try:
+            run_checks(on_item=on_item)
+        finally:
+            with _jobs_lock:
+                job["status"] = "done"
+
+    threading.Thread(target=_run, daemon=True).start()
+    return _job_payload(job) | {"message": "自检已开始"}
+
+
+def status(query):
+    job_id = ((query or {}).get("job_id") or [""])[0]
+    with _jobs_lock:
+        job = _jobs.get(job_id)
+        if job is None and _jobs:
+            job = list(_jobs.values())[-1]
+        if job is None:
+            raise ValueError("还没有跑过自检，点「开始自检」先跑一次")
+        return _job_payload(job)
+
+
+_GET_ROUTES = {"/api/app/selfcheck/status": status}
+_POST_ROUTES = {"/api/app/selfcheck/start": start}
+
+
+def handle_get(path, query):
+    handler = _GET_ROUTES.get(path)
+    return handler(query or {}) if handler else None
+
+
+def handle_post(path, body):
+    handler = _POST_ROUTES.get(path)
+    return handler(body or {}) if handler else None
