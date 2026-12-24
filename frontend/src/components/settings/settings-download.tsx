@@ -223,6 +223,23 @@ export function SettingsDownloadTab({
             className="h-9 font-mono text-[0.78rem]"
           />
 
+          <p className="truncate text-[0.68rem] text-text-muted">
+            预览：
+            <span className="font-mono text-text-secondary">
+              {downloadPath ? `${downloadPath.replace(/[\\/]+$/, "")}\\` : ""}
+              {autoCreateFolder
+                ? `${(folderNameTemplate || "{author}").split("{author}").join("作者昵称")}\\`
+                : ""}
+              {(filenameTemplate || "{title}_{aweme_id}")
+                .split("{title}").join("作品标题")
+                .split("{author}").join("作者昵称")
+                .split("{aweme_id}").join("7123456789")
+                .split("{date}").join("20261225")
+                .split("{time}").join("120000")
+                .split("{media_type}").join("视频")}
+              .mp4
+            </span>
+          </p>
           <div className="flex flex-wrap gap-1">
             {TEMPLATE_VARIABLES.map((item) => (
               <button

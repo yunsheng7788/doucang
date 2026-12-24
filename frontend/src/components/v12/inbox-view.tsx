@@ -17,6 +17,7 @@ import {
   type ChatMessage, type Conversation, type ExportStatus, type ListenStatus, type NoticeRow,
 } from "@/lib/v12-api";
 import { Avatar, EmptyBox, ErrorBanner, PageHeader, Toggle, toastErr, toastOk } from "./shared";
+import { EmojiText, renderEmojiText } from "@/lib/emoji-text";
 
 function noticeMeta(n: NoticeRow): { icon: React.ElementType; tone: string; label: string } {
   const t = `${n.type} ${n.type_label}`.toLowerCase();
@@ -150,13 +151,13 @@ function NoticesPanel() {
                   </div>
                   {n.content_text ? (
                     <p className={cn("mt-0.5 line-clamp-2 text-[0.78rem] leading-relaxed", n.unread ? "font-medium text-text" : "text-text-secondary")}>
-                      “{n.content_text}”
+                      “<EmojiText text={n.content_text} />”
                     </p>
                   ) : n.content && n.content !== meta.label && n.content !== n.aweme_title ? (
-                    <p className="mt-0.5 line-clamp-2 text-[0.78rem] leading-relaxed text-text-secondary">{n.content}</p>
+                    <p className="mt-0.5 line-clamp-2 text-[0.78rem] leading-relaxed text-text-secondary"><EmojiText text={n.content} /></p>
                   ) : null}
                   {n.aweme_title && (
-                    <p className="mt-0.5 truncate text-[0.72rem] text-text-muted">作品：{n.aweme_title}</p>
+                    <p className="mt-0.5 truncate text-[0.72rem] text-text-muted">作品：<EmojiText text={n.aweme_title} /></p>
                   )}
                   <div className="mt-0.5 text-[0.68rem] text-text-muted" title={fmtDateTime(n.create_time)}>
                     {n.create_time ? fmtAgo(n.create_time) : ""}
@@ -393,7 +394,7 @@ function MessageRow({ msg, conv, saving, onSave, onSaveAs, onOpenImage }: {
     ) : msg.kind === "emoji" ? (
       // 无表情图片地址：后端已把 [黑脸] 等映射为 Unicode，大号渲染
       <span className="block px-1 text-[2.4rem] leading-none" title="表情">
-        {msg.text || "😊"}
+        <EmojiText text={msg.text || "😊"} emojiImages={msg.emoji_images} />
       </span>
     ) : <p className="text-[0.82rem] text-text-secondary">[{KIND_LABEL[msg.kind]}消息，暂无图片地址]</p>;
   } else if (msg.kind === "video") {
@@ -408,7 +409,7 @@ function MessageRow({ msg, conv, saving, onSave, onSaveAs, onOpenImage }: {
             className="h-[72px] w-[54px] shrink-0 rounded-[9px] object-cover" />
         )}
         <div className="min-w-0">
-          <p className="line-clamp-2 text-[0.82rem] font-medium leading-relaxed text-text">{msg.text || "分享的作品"}</p>
+          <p className="line-clamp-2 text-[0.82rem] font-medium leading-relaxed text-text"><EmojiText text={msg.text || "分享的作品"} emojiImages={msg.emoji_images} /></p>
           {awemeUrl && (
             <button type="button" onClick={() => void openExternalUrl(awemeUrl)}
               className="mt-1.5 flex items-center gap-1 text-[0.74rem] font-semibold text-accent hover:underline cursor-pointer">
@@ -434,7 +435,9 @@ function MessageRow({ msg, conv, saving, onSave, onSaveAs, onOpenImage }: {
     body = (
       <p className={cn("whitespace-pre-wrap break-words text-[0.82rem] leading-relaxed",
         msg.is_self && msg.kind === "text" ? "text-white" : "text-text")}>
-        {msg.text || `[暂不支持显示的消息${msg.message_type ? `（类型 ${msg.message_type}）` : ""}]`}
+        {msg.text
+          ? <EmojiText text={msg.text} emojiImages={msg.emoji_images} />
+          : `[暂不支持显示的消息${msg.message_type ? `（类型 ${msg.message_type}）` : ""}]`}
       </p>
     );
   }
@@ -459,7 +462,7 @@ function MessageRow({ msg, conv, saving, onSave, onSaveAs, onOpenImage }: {
             : "rounded-bl-[6px] bg-surface-raised")}>
           {body}
           {!isPlainText && msg.kind !== "share" && msg.kind !== "emoji" && msg.text && (
-            <p className="mt-1.5 whitespace-pre-wrap break-words px-1 text-[0.78rem] leading-relaxed text-text-secondary">{msg.text}</p>
+            <p className="mt-1.5 whitespace-pre-wrap break-words px-1 text-[0.78rem] leading-relaxed text-text-secondary"><EmojiText text={msg.text} emojiImages={msg.emoji_images} /></p>
           )}
         </div>
         <div className={cn("mt-1 flex flex-wrap items-center gap-x-2.5 gap-y-0.5", msg.is_self && "justify-end")}>
@@ -761,8 +764,11 @@ function MessagesPanel({ onUnreadTotal }: { onUnreadTotal?: (total: number) => v
                 <span className="min-w-0 flex-1">
                   <span className="flex items-center gap-1.5">
                     <span className="min-w-0 truncate text-[0.85rem] font-semibold text-text">
-                      {c.is_group ? (c.group_name || c.display_name) : c.nickname}
+                      {c.remark_name || (c.is_group ? (c.group_name || c.display_name) : (c.display_name || c.nickname))}
                     </span>
+                    {c.remark_name && c.nickname && c.remark_name !== c.nickname && (
+                      <span className="min-w-0 truncate text-[0.68rem] text-text-muted">({c.nickname})</span>
+                    )}
                     <ChatTypeBadge conv={c} />
                     {c.is_muted && (
                       <span className="flex shrink-0 items-center text-text-muted" title="已设为免打扰，未读不计入角标">
@@ -779,7 +785,7 @@ function MessagesPanel({ onUnreadTotal }: { onUnreadTotal?: (total: number) => v
                       </span>
                     ))}
                   </span>
-                  <span className="mt-0.5 block truncate text-[0.74rem] text-text-muted">{c.last_message || "暂无消息预览"}</span>
+                  <span className="mt-0.5 block truncate text-[0.74rem] text-text-muted">{c.last_message ? renderEmojiText(c.last_message) : "暂无消息预览"}</span>
                 </span>
                 {c.last_time > 0 && <span className="shrink-0 text-[0.66rem] text-text-muted">{fmtAgo(c.last_time)}</span>}
               </button>
@@ -798,7 +804,7 @@ function MessagesPanel({ onUnreadTotal }: { onUnreadTotal?: (total: number) => v
                   <div className="min-w-0 flex-1">
                     <div className="flex items-center gap-1.5">
                       <span className="min-w-0 truncate text-[0.88rem] font-semibold text-text">
-                        {selected.is_group ? (selected.group_name || selected.display_name) : selected.nickname}
+                        {selected.remark_name || (selected.is_group ? (selected.group_name || selected.display_name) : (selected.display_name || selected.nickname))}
                       </span>
                       <ChatTypeBadge conv={selected} />
                     </div>

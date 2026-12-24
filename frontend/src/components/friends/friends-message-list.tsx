@@ -17,6 +17,7 @@ import {
   unsignedMediaUrl,
 } from "./friends-status-utils";
 import { MessageAvatar } from "./friends-avatar";
+import { EmojiText } from "@/lib/emoji-text";
 
 interface FriendsMessageListProps {
   friend: FriendStatusItem;
@@ -196,7 +197,7 @@ function MessageBody({
   }
   return (
     <p className="whitespace-pre-wrap break-words px-3 py-2 text-[0.76rem] leading-relaxed">
-      {message.text}
+      <EmojiText text={message.text} />
     </p>
   );
 }

@@ -12,12 +12,91 @@ import time
 import urllib.request
 from http.server import ThreadingHTTPServer
 
-import webview
+try:
+    import webview
+    _WEBVIEW_ERROR = None
+except Exception as _exc:  # 缺 pywebview 依赖（如 win-arm64 环境）不裸崩
+    webview = None
+    _WEBVIEW_ERROR = _exc
 
 import server
 import updater_v133
 
 PORT = None
+
+
+def frontend_dist_dir():
+    """前端 dist 目录（与 server.py 的 _STATIC_ROOT 口径一致）：
+    打包版在 PyInstaller 临时解压目录 _MEIPASS/dist，源码版在
+    本文件同目录 dist/。"""
+    if getattr(sys, "frozen", False):
+        root = getattr(sys, "_MEIPASS", os.path.dirname(
+            os.path.abspath(sys.executable)))
+    else:
+        root = os.path.dirname(os.path.abspath(__file__))
+    return os.path.join(root, "dist")
+
+
+def frontend_ready():
+    """dist/index.html 是否存在。缺失时窗口只会显示 JSON 报错白屏，
+    启动前先拦下来给人话提示。"""
+    return os.path.isfile(os.path.join(frontend_dist_dir(), "index.html"))
+
+
+def _fatal_message(title, message):
+    """启动失败的人话提示：Windows 弹消息框，其它平台打到 stderr。
+    打包版无控制台，只 print 用户什么都看不到。"""
+    print(f"{title}\n{message}", file=sys.stderr)
+    if os.name == "nt":
+        try:
+            import ctypes
+            ctypes.windll.user32.MessageBoxW(0, message, title, 0x10)
+        except Exception:
+            pass
+
+
+def _dist_missing_message():
+    if getattr(sys, "frozen", False):
+        return ("抖藏的界面文件缺失，无法启动。\n\n"
+                "请到 GitHub Releases 重新下载完整的 DouCang.exe"
+                "（或 DouCang-Setup.exe 安装包）替换当前文件，"
+                "不要只拷贝单个 exe 的一部分。\n"
+                "data 文件夹里的配置和登录状态不受影响。")
+    return ("前端界面未构建（缺少 dist/index.html），无法启动。\n\n"
+            "源码运行请先在 frontend/ 执行：\n"
+            "npm ci --ignore-scripts && npm run build\n"
+            "或直接到 GitHub Releases 下载打包好的 DouCang.exe。")
+
+
+def run_selftest():
+    """无头冒烟检查（构建流水线用）：不打开窗口，逐项打印结果，
+    全部通过返回 0。打包版无控制台时以退出码为准。"""
+    checks = []
+
+    def record(name, ok, detail=""):
+        checks.append(bool(ok))
+        print(f"{'PASS' if ok else 'FAIL'} {name}"
+              + (f" | {detail}" if detail else ""))
+
+    record("python", True, sys.version.split()[0])
+    record("webview 导入", webview is not None,
+           "" if webview is not None else repr(_WEBVIEW_ERROR))
+    if webview is not None:
+        record("webview create_window/start 存在",
+               hasattr(webview, "create_window")
+               and hasattr(webview, "start"))
+    record("server 导入", hasattr(server, "Handler"))
+    record("updater 导入",
+           hasattr(updater_v133, "download_update")
+           and hasattr(updater_v133, "apply_update"))
+    record("前端 dist/index.html", frontend_ready(), frontend_dist_dir())
+    record("更新镜像源已配置",
+           len(updater_v133.MIRROR_PREFIXES) >= 2,
+           ", ".join(label for label, _ in updater_v133.MIRROR_PREFIXES))
+    ok = all(checks)
+    print(f"selftest: {sum(checks)}/{len(checks)} "
+          + ("OK" if ok else "FAILED"))
+    return 0 if ok else 1
 
 
 
@@ -110,11 +189,13 @@ class Api:
         self._verify_cancelled = False
         self._update_progress = {
             "percent": 0, "downloaded": 0, "total": 0, "speed_bps": 0,
-            "status": "idle", "message": "",
+            "status": "idle", "message": "", "source_label": "",
         }
 
     def get_update_progress(self):
-        """更新进度：percent/downloaded/total/speed_bps/status/message。
+        """更新进度：percent/downloaded/total/speed_bps/status/message/
+        source_label（当前下载源名称，如「国内镜像 gh-proxy.com」，
+        供前端显示正在从哪个源下载）。
         status 取值 idle/downloading/applying/error。"""
         return dict(self._update_progress)
 
@@ -158,12 +239,14 @@ class Api:
 
     def download_and_apply_update(self, download_url, expected_size=0,
                                   expected_sha256=""):
-        """内置更新（v1.3.3 重做，无 bat、无黑窗口）：下载新 exe 到
-        当前 exe 同目录 DouCang.new.exe，校验（>1MB/MZ/大小/SHA256）
-        后由 updater_v133 进程内静默替换并拉起新版，本进程延迟退出；
-        改名被锁定时 updater 自动 fallback 隐藏 PowerShell helper
-        等本进程退出后替换。data 配置不动。失败透传错误、不退出、
-        清理 tmp。expected_size/expected_sha256 可选，来自版本接口。"""
+        """内置更新（v1.3.3 重做，无 bat、无黑窗口；v1.4.0 多源
+        断点续传）：updater_v133.download_update 自动在国内镜像与
+        GitHub 直连间切换、断线 Range 续传重试、SHA256 校验兜底，
+        进度含 source_label 当前下载源。下载校验通过后进程内静默
+        替换并拉起新版，本进程延迟退出；改名被锁定时 updater 自动
+        fallback 隐藏 PowerShell helper 等本进程退出后替换。
+        data 配置不动。下载失败保留 .part 供下次续传、不退出。
+        expected_size/expected_sha256 可选，来自版本接口。"""
         if not getattr(sys, "frozen", False):
             return {"success": False,
                     "message": "当前不是打包版 exe，无法内置更新，请手动下载替换"}
@@ -180,35 +263,27 @@ class Api:
         self._update_progress = {
             "percent": 0, "downloaded": 0, "total": want_size,
             "speed_bps": 0, "status": "downloading",
-            "message": "正在下载更新…",
+            "message": "正在下载更新…", "source_label": "",
         }
         try:
-            req = urllib.request.Request(
-                url, headers={"User-Agent": "DouCang-Updater"})
-            downloaded = 0
-            started = time.monotonic()
-            with urllib.request.urlopen(req, timeout=60) as r, \
-                    open(tmp_path, "wb") as f:
-                total = int(r.headers.get("Content-Length") or 0) or want_size
-                self._set_update_progress(total=total)
-                while True:
-                    chunk = r.read(256 * 1024)
-                    if not chunk:
-                        break
-                    f.write(chunk)
-                    downloaded += len(chunk)
-                    elapsed = time.monotonic() - started
-                    self._set_update_progress(
-                        downloaded=downloaded,
-                        percent=(min(100.0, round(downloaded * 100 / total, 1))
-                                 if total else 0),
-                        speed_bps=(int(downloaded / elapsed)
-                                   if elapsed > 0 else 0),
-                    )
+            result_dl = updater_v133.download_update(
+                url, tmp_path, expected_size=want_size,
+                expected_sha256=expected_sha256,
+                progress=lambda p: self._set_update_progress(
+                    percent=p["percent"], downloaded=p["downloaded"],
+                    total=p["total"], speed_bps=p["speed_bps"],
+                    status="downloading", message=p["message"],
+                    source_label=p["source_label"]),
+                # 运行时动态取 urlopen，便于测试桩替换
+                opener=lambda req, timeout=30:
+                    urllib.request.urlopen(req, timeout=timeout),
+            )
             self._set_update_progress(
-                downloaded=downloaded, total=total or downloaded,
-                percent=100, speed_bps=0, message="下载完成，正在校验…")
-            updater_v133.verify_file(tmp_path, want_size, expected_sha256)
+                downloaded=result_dl["downloaded"],
+                total=result_dl["total"] or result_dl["downloaded"],
+                percent=100, speed_bps=0,
+                source_label=result_dl["source_label"],
+                message="下载完成，正在校验…")
         except Exception as e:
             self._set_update_progress(percent=0, speed_bps=0,
                                       status="error", message=str(e))
@@ -217,6 +292,7 @@ class Api:
                     os.remove(tmp_path)
             except OSError:
                 pass
+            # .part 有意保留：再次点更新会断点续传，不从头下
             return {"success": False,
                     "message": f"更新下载失败：{e}。可改用浏览器手动下载替换"}
         self._set_update_progress(status="applying",
@@ -245,6 +321,9 @@ class Api:
                         w.destroy()
                     except Exception:
                         pass
+                # 等 WebView2 子进程释放 PyInstaller 临时解压目录，
+                # 避免旧进程退出时删不掉 _MEI 目录弹 Warning
+                time.sleep(1.2)
             finally:
                 os._exit(0)
 
@@ -392,31 +471,73 @@ class Api:
                 "message": data.get("message") or "Cookie 校验失败，请重新登录"}
 
 
-if __name__ == "__main__":
+def main(argv=None):
+    argv = list(sys.argv[1:] if argv is None else argv)
+    if "--help" in argv or "-h" in argv:
+        print("抖藏 DouCang 桌面版\n"
+              "  （无参数）  启动桌面窗口\n"
+              "  --selftest  无头冒烟检查（导入/界面文件/更新源），"
+              "不打开窗口，全部通过退出码为 0\n"
+              "  --help      显示本说明")
+        return 0
+    if "--selftest" in argv:
+        return run_selftest()
+    if webview is None:
+        _fatal_message(
+            "抖藏 DouCang 启动失败",
+            "缺少窗口组件（pywebview），无法打开界面。\n\n"
+            "请到 GitHub Releases 重新下载与你的电脑匹配的 "
+            "DouCang.exe（或 DouCang-Setup.exe 安装包）；"
+            "ARM 架构的 Windows 电脑请确认系统已开启 x64 应用兼容，"
+            "并安装 Microsoft Edge WebView2 运行时后重试。\n\n"
+            f"技术细节：{_WEBVIEW_ERROR}")
+        return 2
+    if not frontend_ready():
+        # dist 缺失时窗口里只会是 JSON 报错白屏，启动前拦下给人话提示
+        _fatal_message("抖藏 DouCang 启动失败", _dist_missing_message())
+        return 2
     if getattr(sys, "frozen", False):
-        # 清理上次内置更新的 .old/.new 残留（删不掉静默，下次再清）
+        # 清理上次内置更新的 .old/.new 残留（删不掉静默，下次再清）；
+        # .part 续传文件保留 7 天供断点续传
         try:
             updater_v133.cleanup_leftovers(sys.executable)
         except Exception:
             pass
+        # 后台清理历次退出没删掉的过期 _MEI 临时目录，不拖慢启动
+        threading.Thread(
+            target=lambda: updater_v133.cleanup_stale_mei_dirs(
+                current_mei=getattr(sys, "_MEIPASS", None)),
+            daemon=True).start()
+    global PORT
     httpd = None
     for candidate in range(8788, 8799):
         try:
-            httpd = ThreadingHTTPServer(("127.0.0.1", candidate), server.Handler)
+            httpd = ThreadingHTTPServer(("127.0.0.1", candidate),
+                                        server.Handler)
             PORT = candidate
             break
         except OSError:
             continue
     if httpd is None:
-        raise SystemExit("8788-8798 端口都被占用，请关掉已在运行的抖藏后重试。")
+        _fatal_message("抖藏 DouCang 启动失败",
+                       "8788-8798 端口都被占用，"
+                       "请关掉已在运行的抖藏后重试。")
+        return 2
     threading.Thread(target=httpd.serve_forever, daemon=True).start()
     webview.create_window("抖藏 DouCang", f"http://127.0.0.1:{PORT}",
                           width=1180, height=800, min_size=(900, 600),
                           js_api=Api())
-    import os
-    icon = os.path.join(os.path.dirname(os.path.abspath(__file__)), "assets", "icon.ico")
+    # 图标随打包内嵌在 _MEIPASS/assets（--add-data），源码版在同目录
+    icon_root = getattr(sys, "_MEIPASS", None) or os.path.dirname(
+        os.path.abspath(__file__))
+    icon = os.path.join(icon_root, "assets", "icon.ico")
     try:
         webview.start(icon=icon if os.path.exists(icon) else None)
     except TypeError:
         webview.start()
     httpd.shutdown()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

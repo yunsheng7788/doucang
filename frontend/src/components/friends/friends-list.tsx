@@ -3,6 +3,7 @@ import { mediaProxyUrl } from "@/lib/tauri";
 import { cn } from "@/lib/utils";
 import type { FriendListItem } from "./friends-status-types";
 import { formatMessageTime } from "./friends-status-utils";
+import { renderEmojiText } from "@/lib/emoji-text";
 
 interface FriendRowProps {
   friend: FriendListItem;
@@ -70,7 +71,7 @@ export function FriendRow({
           </Badge>
         </div>
         <div className="mt-0.5 truncate text-[0.68rem] text-text-muted">
-          {friend.previewText}
+          {renderEmojiText(friend.previewText)}
         </div>
       </div>
 

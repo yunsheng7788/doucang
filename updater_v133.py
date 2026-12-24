@@ -18,16 +18,46 @@
 所有路径都以当前进程 exe 的实际路径（sys.executable）为准，用纯
 Python 路径 API 拼接，中文/空格目录安全。本模块不依赖前端/服务层，
 可独立测试（spawn / helper_launcher / _rename / _replace 可注入）。
+
+v1.4.0 新增 download_update：多源（国内镜像 + GitHub 直连）自动
+切换、Range 断点续传、每源至少重试 3 次、SHA256 校验兜底弃用
+错源；进度含 source_label（当前下载源名称）供前端显示。
 """
 import hashlib
+import http.client
 import os
+import re
 import shutil
 import subprocess
+import time
+import urllib.error
+import urllib.request
 from datetime import datetime
 
 MIN_EXE_SIZE = 1024 * 1024  # 新 exe 必须 > 1MB，防下载到错误页/截断文件
 TMP_NAME = "DouCang.new.exe"
 OLD_NAME = "DouCang.old.exe"
+PART_SUFFIX = ".part"  # 断点续传临时文件：DouCang.new.exe.part
+
+# 国内镜像加速源（v1.4.0 云端实测，2026-12-25，用真实 Release 资产
+# DouCang.exe 做 Range 请求验证：返回 206 + 正确 Content-Range + MZ 头）：
+#   gh-proxy.com   206，1MB 续传段约 0.82MB/s ✓
+#   gh-proxy.org   206，1MB 续传段约 0.93MB/s ✓
+#   ghproxy.vip    206，1MB 续传段约 0.44MB/s ✓
+#   ghproxy.net    206 但很慢（约 0.08MB/s），未纳入
+#   ghfast.top / mirror.ghproxy.com / ghp.ci / ghproxy.cc 等连接失败，
+#   ghps.cc / ghproxy.homeboyc.cn 返回 403，gh.llkk.cc 返回 HTML 页，
+#   均未纳入。镜像只是加速通道，下载结果一律过大小+SHA256 校验，
+#   镜像给错文件会被弃用并自动换源，不会装到机器上。
+MIRROR_PREFIXES = [
+    ("国内镜像 gh-proxy.com", "https://gh-proxy.com/"),
+    ("国内镜像 gh-proxy.org", "https://gh-proxy.org/"),
+    ("国内镜像 ghproxy.vip", "https://ghproxy.vip/"),
+]
+_GITHUB_RELEASE_RE = re.compile(
+    r"^https://github\.com/[^/]+/[^/]+/releases/download/.+")
+# 每个源的尝试次数下限（断线/截断在同一源先续传重试，再换源）
+MIN_ATTEMPTS_PER_SOURCE = 3
 
 # Windows 进程创建标志。用 getattr 取 subprocess 常量，非 Windows 上
 # 回退到数值本身，便于在任何平台断言「无窗口」标志齐全；真正传给
@@ -113,6 +143,310 @@ def verify_file(path, expected_size=0, expected_sha256=""):
     return True
 
 
+class UpdateDownloadError(OSError):
+    """所有下载源都失败（已保留 .part 供下次断点续传时会在消息里说明）。"""
+
+
+class _SourceBad(Exception):
+    """该源给的东西不对（404/403、大小超限、校验不符）：不再重试此源，
+    直接换下一个源。"""
+
+
+class _Retryable(Exception):
+    """断线/截断/5xx 等可重试错误：保留已下载部分，Range 续传重试。"""
+
+
+def build_sources(download_url, expected_sha256=""):
+    """构造下载源列表：[{label, url, mirror}]，label 供前端显示。
+
+    仅 GitHub Release 资产链接能走镜像（前缀拼接）；其它链接只直连。
+    有 SHA256 兜底时镜像优先（国内直连 GitHub 常慢/断，镜像给错文件
+    会被校验拦下换源）；没有 SHA256 时直连优先、镜像兜底，避免在
+    无法验真时先信任第三方镜像。
+    """
+    url = str(download_url or "")
+    if not _GITHUB_RELEASE_RE.match(url):
+        return [{"label": "直连", "url": url, "mirror": False}]
+    direct = {"label": "GitHub 直连", "url": url, "mirror": False}
+    mirrors = [{"label": label, "url": prefix + url, "mirror": True}
+               for label, prefix in MIRROR_PREFIXES]
+    if _normalize_sha256(expected_sha256):
+        return mirrors + [direct]
+    return [direct] + mirrors
+
+
+def part_path_for(tmp_path):
+    """断点续传临时文件路径（与 tmp 同目录，完成后改名为 tmp）。"""
+    return str(tmp_path) + PART_SUFFIX
+
+
+def _header(headers, name):
+    try:
+        value = headers.get(name)
+    except Exception:
+        value = None
+    if value is None and isinstance(headers, dict):
+        for key, val in headers.items():
+            if str(key).lower() == name.lower():
+                return val
+    return value
+
+
+def _parse_content_range(value):
+    """'bytes 100-199/1234' -> (100, 199, 1234)；总长 * 时为 0。"""
+    m = re.match(r"bytes\s+(\d+)-(\d+)/(\d+|\*)", str(value or ""))
+    if not m:
+        return None
+    total = 0 if m.group(3) == "*" else int(m.group(3))
+    return int(m.group(1)), int(m.group(2)), total
+
+
+def download_update(download_url, tmp_path, expected_size=0,
+                    expected_sha256="", progress=None, opener=None,
+                    max_retries=MIN_ATTEMPTS_PER_SOURCE, timeout=30,
+                    sleep_fn=None):
+    """多源断点续传下载新 exe 到 tmp_path，成功返回结果 dict。
+
+    - 下载先落 tmp_path + ".part"，完整且校验（>1MB/MZ/大小/SHA256）
+      通过后才改名为 tmp_path；失败不产生 tmp_path。
+    - 断线/截断保留 .part，同一源至少重试 max_retries 次（Range
+      续传，服务器不支持 Range 返回 200 时自动从头下），仍失败换
+      下一个源续传；404/403/大小超限/校验不符判定该源给错文件，
+      弃用（删 .part）直接换源。全部失败抛 UpdateDownloadError，
+      .part 若为可信的部分下载会保留，下次调用继续续传。
+    - progress(dict) 回调字段：downloaded/total/percent/speed_bps/
+      status/source_label/message/attempt，source_label 为当前源
+      名称（如「国内镜像 gh-proxy.com」），供前端显示。
+    - opener(req, timeout=...) 可注入（默认 urllib.request.urlopen，
+      调用时动态取，便于测试桩替换）；sleep_fn 可注入免真等待。
+    """
+    url = str(download_url or "")
+    if not url.startswith("https://"):
+        raise UpdateDownloadError("更新下载地址无效")
+    tmp_path = os.path.abspath(str(tmp_path))
+    part_path = part_path_for(tmp_path)
+    want_size = _coerce_size(expected_size)
+    want_sha = _normalize_sha256(expected_sha256)
+    attempts_per_source = max(MIN_ATTEMPTS_PER_SOURCE, int(max_retries or 0))
+    sleep = sleep_fn if sleep_fn is not None else time.sleep
+    sources = build_sources(url, want_sha)
+    started = time.monotonic()
+    session_bytes = [0]  # 本次调用实际新下载字节（不含续传已有部分）
+
+    def emit(source_label, downloaded, total, message, attempt=0):
+        if progress is None:
+            return
+        elapsed = time.monotonic() - started
+        try:
+            progress({
+                "downloaded": int(downloaded),
+                "total": int(total or 0),
+                "percent": (min(100.0, round(downloaded * 100 / total, 1))
+                            if total else 0),
+                "speed_bps": (int(session_bytes[0] / elapsed)
+                              if elapsed > 0 else 0),
+                "status": "downloading",
+                "source_label": source_label,
+                "message": message,
+                "attempt": attempt,
+            })
+        except Exception:
+            pass  # 进度回调失败不影响下载
+
+    def discard_part():
+        try:
+            if os.path.exists(part_path):
+                os.remove(part_path)
+        except OSError:
+            pass
+
+    # 上次遗留的 .part：大小正好完整就先校验，过了直接用（零下载）；
+    # 超限或既无大小又无 SHA256 可验真时弃用，防止续传拼错版本。
+    if os.path.isfile(part_path):
+        have = os.path.getsize(part_path)
+        if want_size and have == want_size:
+            try:
+                verify_file(part_path, want_size, want_sha)
+            except ValueError:
+                discard_part()
+            else:
+                os.replace(part_path, tmp_path)
+                emit("本地已下载部分", have, have, "已下载完整，正在校验…")
+                return {"success": True, "tmp_path": tmp_path,
+                        "source_label": "本地已下载部分",
+                        "downloaded": have, "total": have,
+                        "attempts": 0, "resumed_bytes": have}
+        elif (want_size and have > want_size) or (not want_size
+                                                  and not want_sha):
+            discard_part()
+
+    errors = []
+    total_attempts = 0
+    for source in sources:
+        label = source["label"]
+        for attempt in range(1, attempts_per_source + 1):
+            total_attempts += 1
+            offset = (os.path.getsize(part_path)
+                      if os.path.isfile(part_path) else 0)
+            if want_size and offset > want_size:
+                discard_part()
+                offset = 0
+            emit(label, offset, want_size,
+                 f"正在从{label}下载更新…"
+                 + (f"（断点续传，已有 {offset // 1024} KB）"
+                    if offset else ""),
+                 attempt)
+            try:
+                downloaded, total = _download_once(
+                    source["url"], part_path, offset, want_size,
+                    opener, timeout,
+                    lambda done, tot: emit(
+                        label, done, tot,
+                        f"正在从{label}下载更新…", attempt),
+                    session_bytes)
+            except _SourceBad as e:
+                errors.append(f"{label}：{e}")
+                discard_part()
+                break  # 该源给错文件，换源从头下
+            except Exception as e:  # _Retryable / 网络异常：保留 .part 续传
+                errors.append(f"{label}：{e}")
+                if attempt < attempts_per_source:
+                    emit(label,
+                         os.path.getsize(part_path)
+                         if os.path.isfile(part_path) else 0,
+                         want_size,
+                         f"{label}下载中断，正在断点续传重试"
+                         f"（第 {attempt + 1} 次）…", attempt)
+                    sleep(min(8.0, 0.5 * (2 ** (attempt - 1))))
+                continue
+            # 流已下完：校验兜底，镜像给错文件在此被拦下换源
+            try:
+                verify_file(part_path, want_size, want_sha)
+            except ValueError as e:
+                errors.append(f"{label}：{e}")
+                discard_part()
+                break
+            os.replace(part_path, tmp_path)
+            emit(label, downloaded, total or downloaded,
+                 "下载完成，正在校验…", attempt)
+            return {"success": True, "tmp_path": tmp_path,
+                    "source_label": label,
+                    "downloaded": downloaded,
+                    "total": total or downloaded,
+                    "attempts": total_attempts,
+                    "resumed_bytes": offset}
+    kept = (os.path.isfile(part_path) and os.path.getsize(part_path) > 0)
+    detail = errors[-1] if errors else "未知错误"
+    raise UpdateDownloadError(
+        f"更新下载失败（已尝试 {total_attempts} 次，"
+        f"共 {len(sources)} 个下载源）：{detail}"
+        + ("。已下载部分已保留，再次更新将断点续传" if kept else ""))
+
+
+def _download_once(url, part_path, offset, want_size, opener, timeout,
+                   on_progress, session_bytes):
+    """单次下载尝试：Range 续传写入 part_path，返回 (已下载, 总大小)。
+
+    截断/断线抛 _Retryable（.part 保留）；404/403/大小超限抛
+    _SourceBad。服务器忽略 Range 返回 200 时截断 .part 从头写。
+    """
+    headers = {"User-Agent": "DouCang-Updater",
+               "Accept-Encoding": "identity"}
+    if offset > 0:
+        headers["Range"] = f"bytes={offset}-"
+    req = urllib.request.Request(url, headers=headers)
+    open_fn = opener if opener is not None else urllib.request.urlopen
+    try:
+        resp = open_fn(req, timeout=timeout)
+    except urllib.error.HTTPError as e:
+        if e.code == 416 and want_size and offset == want_size:
+            return offset, want_size  # 已下完整，交给校验
+        if e.code in (403, 404, 410):
+            raise _SourceBad(f"HTTP {e.code}") from e
+        raise _Retryable(f"HTTP {e.code}") from e
+    with resp:
+        status = getattr(resp, "status", None)
+        if not status and hasattr(resp, "getcode"):
+            try:
+                status = resp.getcode()
+            except Exception:
+                status = None
+        status = int(status or 200)
+        if status in (403, 404, 410):
+            raise _SourceBad(f"HTTP {status}")
+        if status == 416:
+            if want_size and offset == want_size:
+                return offset, want_size
+            raise _Retryable("续传位置无效（HTTP 416）")
+        if status not in (200, 206):
+            raise _Retryable(f"HTTP {status}")
+        total = want_size
+        write_offset = offset
+        if status == 206:
+            parsed = _parse_content_range(
+                _header(resp.headers, "Content-Range"))
+            if parsed is not None:
+                start, _end, range_total = parsed
+                if start != offset:
+                    # 续传起点对不上，拼下去必坏：弃用重下
+                    try:
+                        os.remove(part_path)
+                    except OSError:
+                        pass
+                    raise _Retryable(
+                        f"续传位置不一致（期望 {offset}，源返回 {start}）")
+                if range_total:
+                    total = total or range_total
+        else:  # 200：服务器不支持/忽略 Range，从头写
+            write_offset = 0
+        content_length = _coerce_size(
+            _header(resp.headers, "Content-Length"))
+        if content_length and not total:
+            total = write_offset + content_length
+        downloaded = write_offset
+        mode = "ab" if write_offset > 0 else "wb"
+        with open(part_path, mode) as f:
+            while True:
+                try:
+                    chunk = resp.read(256 * 1024)
+                except http.client.IncompleteRead as e:
+                    if e.partial:
+                        f.write(e.partial)
+                        downloaded += len(e.partial)
+                        session_bytes[0] += len(e.partial)
+                    raise _Retryable("连接中断（数据不完整）") from e
+                except Exception as e:
+                    raise _Retryable(str(e) or e.__class__.__name__) from e
+                if not chunk:
+                    break
+                f.write(chunk)
+                downloaded += len(chunk)
+                session_bytes[0] += len(chunk)
+                if want_size and downloaded > want_size:
+                    raise _SourceBad(
+                        f"下载大小超过期望（期望 {want_size} 字节）")
+                on_progress(downloaded, total)
+    if total and downloaded < total:
+        raise _Retryable(
+            f"下载被截断（已下 {downloaded}/{total} 字节）")
+    return downloaded, total
+
+
+def _clean_child_env(env=None):
+    """给新 exe / helper 的环境：剔除 PyInstaller onefile 的内部变量。
+
+    旧进程是 onefile 打包时，环境里带 _MEIPASS / _PYI_* 指向旧进程的
+    临时解压目录；新 exe 若继承这些变量，可能复用/锁住旧的 _MEI 目录，
+    旧进程退出时删不掉临时目录就弹「Failed to remove temporary
+    directory」Warning。剔除后新 exe 独立解压，旧目录可正常清理。
+    """
+    cleaned = dict(os.environ if env is None else env)
+    for key in list(cleaned):
+        if key == "_MEIPASS" or key.startswith("_PYI_"):
+            del cleaned[key]
+    return cleaned
+
+
 def _default_spawn(argv, cwd=None, env=None):
     """默认拉起方式：无窗口、脱离父进程、标准流丢弃。"""
     kwargs = {
@@ -121,9 +455,8 @@ def _default_spawn(argv, cwd=None, env=None):
         "stdout": subprocess.DEVNULL,
         "stderr": subprocess.DEVNULL,
         "close_fds": True,
+        "env": _clean_child_env(env),
     }
-    if env is not None:
-        kwargs["env"] = env
     if os.name == "nt":
         kwargs["creationflags"] = _no_window_flags()
     return subprocess.Popen(argv, **kwargs)
@@ -317,15 +650,21 @@ def apply_update(exe_path, tmp_path, spawn=None, helper_launcher=None,
             "exe_path": exe_path, "old_path": old_path}
 
 
-def cleanup_leftovers(exe_path):
-    """启动时清理更新残留：.old / .new / 带时间戳的旧备份。
+PART_MAX_AGE = 7 * 24 * 3600  # .part 续传文件保留 7 天，过期清理
 
-    删不掉静默跳过（例如旧版进程还没完全退出），下次启动再清。
-    返回实际删除的路径列表。绝不碰 exe 本身与 data 配置。
+
+def cleanup_leftovers(exe_path, now=None):
+    """启动时清理更新残留：.old / .new / 带时间戳的旧备份 / 旧 bat。
+
+    断点续传的 .part 是有意保留的（下次更新继续下），只清超过
+    PART_MAX_AGE 的过期件。删不掉静默跳过（例如旧版进程还没完全
+    退出），下次启动再清。返回实际删除的路径列表。绝不碰 exe
+    本身与 data 配置。
     """
     plan = plan_paths(exe_path)
     exe_dir = plan["exe_dir"]
     candidates = [plan["old_path"], plan["tmp_path"],
+                  os.path.join(exe_dir, "DouCang.new"),
                   os.path.join(exe_dir, "doucang-updater.bat")]
     try:
         for name in os.listdir(exe_dir):
@@ -342,6 +681,57 @@ def cleanup_leftovers(exe_path):
             if os.path.isfile(path):
                 os.remove(path)
                 removed.append(path)
+        except OSError:
+            pass
+    part_path = part_path_for(plan["tmp_path"])
+    try:
+        if os.path.isfile(part_path):
+            age = (time.time() if now is None else now) \
+                - os.path.getmtime(part_path)
+            if age > PART_MAX_AGE:
+                os.remove(part_path)
+                removed.append(part_path)
+    except OSError:
+        pass
+    return removed
+
+
+def cleanup_stale_mei_dirs(temp_dir=None, max_age=24 * 3600, now=None,
+                           current_mei=None):
+    """清理 PyInstaller onefile 退出时没删掉的 _MEIxxxx 临时目录。
+
+    onefile 每次启动解压到 %TEMP%\\_MEI<随机>，正常退出由引导程序
+    删除；被 WebView2 子进程/更新拉起的新 exe 锁住时删除失败弹
+    Warning 并留下目录。这里只删同时满足以下条件的目录，绝不误删
+    正在运行的程序：名字匹配 _MEI<数字>、超过 max_age 未修改、
+    内含 dist/index.html（抖藏的指纹，其它 onefile 程序没有）、
+    且不是当前进程自己的 _MEIPASS。返回删除的目录列表。
+    """
+    import tempfile
+    temp_dir = temp_dir or tempfile.gettempdir()
+    current = os.path.abspath(current_mei) if current_mei else None
+    cutoff = (time.time() if now is None else now) - max_age
+    removed = []
+    try:
+        names = os.listdir(temp_dir)
+    except OSError:
+        return removed
+    for name in names:
+        if not re.fullmatch(r"_MEI\d+", name):
+            continue
+        path = os.path.join(temp_dir, name)
+        if current and os.path.abspath(path) == current:
+            continue
+        try:
+            if not os.path.isdir(path):
+                continue
+            if os.path.getmtime(path) > cutoff:
+                continue
+            if not os.path.isfile(
+                    os.path.join(path, "dist", "index.html")):
+                continue
+            shutil.rmtree(path)
+            removed.append(path)
         except OSError:
             pass
     return removed

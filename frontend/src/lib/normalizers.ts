@@ -31,6 +31,9 @@ interface LikedVideoItemRaw {
   duration?: number;
   duration_unit?: string | null;
   media_type?: string;
+  media_kind?: string | null;
+  note_text?: string | null;
+  note_title?: string | null;
   raw_media_type?: string | number | null;
   status?: VideoStatus | null;
   media_urls?: LikedVideoMediaUrl[];
@@ -110,6 +113,8 @@ function hasPlayableMedia(video: VideoInfo): boolean {
   if (video.return_media_urls?.some((item) => item.url?.trim())) return true;
   if (video.image_urls?.some((url) => url.trim()) || video.images?.some((url) => url.trim())) return true;
   if (video.live_photo_urls?.some((url) => url.trim()) || video.live_photos?.some((url) => url.trim())) return true;
+  // 图文作品可能只有正文+封面，没有独立媒体地址
+  if (video.media_kind === "note" && (video.note_text?.trim() || video.cover_url?.trim())) return true;
   return false;
 }
 
@@ -234,13 +239,41 @@ function normalizeBitRates(value: unknown): BitRateInfo[] | null {
 }
 
 function normalizeMediaType(type: unknown, fallback = "video"): string {
-  const normalized = String(type || fallback).trim().toLowerCase();
+  const normalized = String(type || fallback).trim().toLowerCase().replace(/-/g, "_");
   if (normalized === "livephoto") return "live_photo";
-  if (normalized === "live-photo") return "live_photo";
+  if (normalized === "images" || normalized === "photo" || normalized === "note" || normalized === "image_text") {
+    return "image";
+  }
   if (normalized === "image" || normalized === "live_photo" || normalized === "video" || normalized === "audio") {
     return normalized;
   }
   return fallback;
+}
+
+export type MediaKind = "video" | "images" | "live_photo" | "note";
+
+/** 归一作品形态：优先后端 media_kind，兼容 media_type/旧别名；无法识别返回 null 交给调用方按媒体推断。 */
+export function normalizeMediaKind(value: unknown): MediaKind | null {
+  const normalized = String(value || "").trim().toLowerCase().replace(/-/g, "_");
+  if (normalized === "video") return "video";
+  if (normalized === "images" || normalized === "image" || normalized === "photo" || normalized === "gallery") return "images";
+  if (normalized === "live_photo" || normalized === "livephoto" || normalized === "live") return "live_photo";
+  if (normalized === "note" || normalized === "image_text" || normalized === "text_image" || normalized === "article") return "note";
+  return null;
+}
+
+function readNoteFields(source: Record<string, unknown>): { noteText: string; noteTitle: string } {
+  const note = source.note && typeof source.note === "object" ? (source.note as Record<string, unknown>) : {};
+  const pick = (...values: unknown[]) => {
+    for (const value of values) {
+      if (typeof value === "string" && value.trim()) return value.trim();
+    }
+    return "";
+  };
+  return {
+    noteText: pick(source.note_text, source.text_content, source.long_text, note.text, note.content, note.desc),
+    noteTitle: pick(source.note_title, source.title, note.title),
+  };
 }
 
 function normalizeMediaUrls(value: unknown): VideoMediaUrl[] {
@@ -371,8 +404,11 @@ export function normalizeLikedVideo(item: unknown): VideoInfo | null {
   const livePhotoUrls = mediaUrls.filter((media) => media.type === "live_photo").map((media) => media.url);
   const primaryVideoUrl = mediaUrls.find((media) => media.type === "video")?.url || "";
   const cover = candidate.cover_url || imageUrls[0] || "";
-  const mediaType = String(candidate.media_type || (imageUrls.length > 0 ? "image" : "video"));
-  const isImage = mediaType === "image" || mediaType === "mixed" || mediaType === "live_photo";
+  const mediaKind = normalizeMediaKind(candidate.media_kind)
+    || normalizeMediaKind(candidate.media_type)
+    || (livePhotoUrls.length > 0 ? "live_photo" : imageUrls.length > 0 ? "images" : "video");
+  const mediaType = mediaKind === "video" ? "video" : mediaKind === "live_photo" ? "live_photo" : "image";
+  const isImage = mediaKind !== "video";
   const status = normalizeStatus(candidate.status);
 
   const normalized: VideoInfo = {
@@ -425,6 +461,9 @@ export function normalizeLikedVideo(item: unknown): VideoInfo | null {
     is_collected: boolish(candidate.is_collected ?? candidate.collect_stat ?? candidate.collect_status),
     is_image: isImage,
     media_type: mediaType,
+    media_kind: mediaKind,
+    note_text: candidate.note_text || null,
+    note_title: candidate.note_title || null,
     status,
     media_urls: mediaUrls.length > 0 ? mediaUrls : null,
     return_media_urls: returnMediaUrls,
@@ -501,7 +540,11 @@ export function normalizeVideo(video: unknown): VideoInfo | null {
         ? (source.image_urls as unknown[]).map((item) => extractUrl(item)).filter(Boolean)
         : Array.isArray(source.images)
           ? (source.images as unknown[]).map((item) => extractUrl(item)).filter(Boolean)
-          : []
+          : Array.isArray(source.note_images)
+            ? (source.note_images as unknown[]).map((item) => extractUrl(item)).filter(Boolean)
+            : Array.isArray(source.image_list)
+              ? (source.image_list as unknown[]).map((item) => extractUrl(item)).filter(Boolean)
+              : []
     ).map((url) => ({ type: "image", url })),
     ...mediaUrls.filter((item) => item.type === "image"),
   ]).map((item) => item.url);
@@ -559,8 +602,18 @@ export function normalizeVideo(video: unknown): VideoInfo | null {
       source.music_play_addr ||
       source.bgm_url
   );
-  const mediaType = String(source.media_type || source.raw_media_type || (imageUrls.length > 0 ? "image" : "video"));
-  const isImage = Boolean(source.is_image || mediaType === "image" || mediaType === "mixed" || mediaType === "live_photo" || imageUrls.length > 0);
+  const { noteText, noteTitle } = readNoteFields(source);
+  // 形态判定：后端 media_kind 优先；旧后端按 media_type / 实况 / 图片 / is_image 推断。
+  // 图文与图集都走图片轮播，区别只在标识与正文展示。
+  const declaredKind = normalizeMediaKind(source.media_kind) || normalizeMediaKind(source.media_type);
+  const mediaKind: MediaKind = (declaredKind === "images" && noteText ? "note" : declaredKind)
+    || (livePhotoUrls.length > 0 || boolish(source.has_live_photo)
+      ? "live_photo"
+      : imageUrls.length > 0 || boolish(source.is_image)
+        ? noteText ? "note" : "images"
+        : "video");
+  const mediaType = mediaKind === "video" ? "video" : mediaKind === "live_photo" ? "live_photo" : "image";
+  const isImage = mediaKind !== "video";
   const rawMediaType =
     typeof source.raw_media_type === "string" || typeof source.raw_media_type === "number"
       ? source.raw_media_type
@@ -619,6 +672,9 @@ export function normalizeVideo(video: unknown): VideoInfo | null {
     is_collected: boolish(source.is_collected ?? source.collect_stat ?? source.collect_status),
     is_image: isImage,
     media_type: mediaType,
+    media_kind: mediaKind,
+    note_text: noteText || null,
+    note_title: noteTitle || null,
     raw_media_type: rawMediaType,
     status,
     media_urls: normalizedMediaUrls.length > 0 ? normalizedMediaUrls : null,

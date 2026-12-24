@@ -8,6 +8,7 @@ import {
   actionComment, downloadCommentImages, exportCommentsCsv, fmtAgo, getHotComments, type HotComment,
 } from "@/lib/v12-api";
 import { Avatar, EmptyBox, ErrorBanner, RiskHint, toastErr, toastOk } from "./shared";
+import { EmojiText } from "@/lib/emoji-text";
 
 /** 评论工具条：导出 CSV / 热评排行 / 评论图片批量下载（播放器评论区与详情评论区共用） */
 export function CommentToolsBar({ awemeId, compact = false }: { awemeId: string; compact?: boolean }) {
@@ -110,7 +111,7 @@ export function CommentToolsBar({ awemeId, compact = false }: { awemeId: string;
                       <div className="text-[0.74rem] font-semibold text-text">{c.nickname}
                         {c.create_time > 0 && <span className="ml-2 font-normal text-text-muted">{fmtAgo(c.create_time)}</span>}
                       </div>
-                      <p className="mt-0.5 whitespace-pre-wrap break-words text-[0.8rem] leading-relaxed text-text-secondary">{c.text}</p>
+                      <p className="mt-0.5 whitespace-pre-wrap break-words text-[0.8rem] leading-relaxed text-text-secondary"><EmojiText text={c.text} /></p>
                     </div>
                     <span className="shrink-0 text-[0.72rem] font-semibold text-accent">♥ {formatNumber(c.digg_count)}</span>
                   </div>
@@ -239,7 +240,7 @@ export function CommentSection({ awemeId }: { awemeId: string }) {
                     <span className="text-[0.78rem] font-semibold text-text">{c.user?.nickname || "抖音用户"}</span>
                     <span className="text-[0.66rem] text-text-muted">{c.create_time ? fmtAgo(c.create_time * 1000) : ""}{c.ip_label ? ` · ${c.ip_label}` : ""}</span>
                   </div>
-                  {c.text && <p className="mt-0.5 whitespace-pre-wrap break-words text-[0.82rem] leading-relaxed text-text-secondary">{c.text}</p>}
+                  {c.text && <p className="mt-0.5 whitespace-pre-wrap break-words text-[0.82rem] leading-relaxed text-text-secondary"><EmojiText text={c.text} emojiImages={c.emoji_images} /></p>}
                   {c.sticker_url && (
                     <img src={mediaProxyUrl(c.sticker_url, "image")} alt="评论图片" className="mt-1.5 max-h-32 rounded-[10px] object-contain" loading="lazy" />
                   )}

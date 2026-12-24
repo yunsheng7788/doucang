@@ -1017,6 +1017,11 @@ def _user_list(kind, query):
         info = srv.user_info(raw)
         items.append({"sec_uid": info.get("sec_uid") or "",
                       "nickname": info.get("nickname") or "",
+                      # 好友备注优先显示（v1.4.0）：display_name 含备注
+                      "remark_name": info.get("remark_name") or "",
+                      "remark": info.get("remark_name") or "",
+                      "display_name": info.get("display_name")
+                      or info.get("nickname") or "",
                       "avatar": info.get("avatar_thumb") or "",
                       "signature": info.get("signature") or "",
                       "unique_id": info.get("unique_id") or "",
@@ -1064,6 +1069,14 @@ def profile_overview():
     top = [{"aweme_id": str(v["aweme_id"]),
             "desc": v.get("desc") or v.get("title") or "",
             "cover": v.get("cover") or "",
+            # 格式分类与全列表接口统一（v1.4.0）
+            "media_kind": v.get("media_kind") or "video",
+            "images": v.get("images") or [],
+            "image_count": v.get("image_count")
+            or len(v.get("images") or []),
+            "live_photo_urls": v.get("live_photo_urls") or [],
+            "has_live_photo": bool(v.get("has_live_photo")),
+            "bgm_url": v.get("bgm_url") or "",
             "digg_count": (v.get("statistics") or {}).get("digg_count") or 0,
             "play_count": (v.get("statistics") or {}).get("play_count") or 0}
            for v in works[:5]]

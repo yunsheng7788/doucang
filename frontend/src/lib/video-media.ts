@@ -2,6 +2,16 @@ import type { BitRateInfo, VideoInfo, VideoMediaUrl } from "@/lib/tauri";
 
 export type VideoMediaType = "video" | "image" | "live_photo";
 
+/** 作品形态（v1.4.0）：普通视频 / 图集 / 实况 / 图文，全列表与播放器统一口径。 */
+export type MediaKind = "video" | "images" | "live_photo" | "note";
+
+export const MEDIA_KIND_LABELS: Record<MediaKind, string> = {
+  video: "视频",
+  images: "图集",
+  live_photo: "实况",
+  note: "图文",
+};
+
 export interface VideoMediaItem {
   type: VideoMediaType;
   url: string;
@@ -27,6 +37,10 @@ type VideoLikeSource = VideoInfo & {
   bgm_url?: string | null;
   images?: string[] | null;
   live_photos?: string[] | null;
+  note_images?: unknown;
+  image_list?: unknown;
+  text_content?: string | null;
+  long_text?: string | null;
   bit_rate?: BitRateInfo[] | null;
   media_urls?: Array<VideoMediaUrl | string> | null;
   video?: VideoInfo["video"] & {
@@ -39,11 +53,74 @@ const MAX_REASONABLE_VIDEO_DURATION_SECONDS = 24 * 60 * 60;
 export function normalizeVideoMediaType(type: unknown): VideoMediaType {
   if (type === 1 || type === "1") return "image";
   const normalized = String(type || "").trim().toLowerCase().replace(/-/g, "_");
-  if (normalized === "image" || normalized === "images" || normalized === "photo") return "image";
+  if (
+    normalized === "image" || normalized === "images" || normalized === "photo" ||
+    normalized === "note" || normalized === "image_text"
+  ) return "image";
   if (normalized === "live_photo" || normalized === "livephoto" || normalized === "live") {
     return "live_photo";
   }
   return "video";
+}
+
+/**
+ * 判定作品形态：后端 media_kind 优先，旧字段（media_type/is_image/图片/实况地址）兜底推断。
+ * 所有列表卡片标识与播放器形态都走这里，保证全域一致。
+ */
+export function getMediaKind(video: VideoInfo | null | undefined): MediaKind {
+  if (!video) return "video";
+  const source = video as VideoLikeSource;
+  const declared = String(source.media_kind || "").trim().toLowerCase().replace(/-/g, "_");
+  if (declared === "video") return "video";
+  if (declared === "images" || declared === "image" || declared === "photo" || declared === "gallery") {
+    return getNoteText(video) ? "note" : "images";
+  }
+  if (declared === "live_photo" || declared === "livephoto" || declared === "live") return "live_photo";
+  if (declared === "note" || declared === "image_text" || declared === "article") return "note";
+
+  const mediaType = String(source.media_type || source.raw_media_type || "").trim().toLowerCase();
+  if (mediaType === "live_photo" || mediaType === "livephoto" || source.has_live_photo) return "live_photo";
+  const hasImages = Boolean(
+    source.image_urls?.some((url) => url?.trim()) ||
+    source.images?.some((url) => url?.trim()) ||
+    readUrlList(source.note_images).length > 0 ||
+    readUrlList(source.image_list).length > 0
+  );
+  if (mediaType === "note" || mediaType === "image_text") return "note";
+  if (hasImages || source.is_image || mediaType === "image" || mediaType === "images" || mediaType === "mixed") {
+    return getNoteText(video) ? "note" : "images";
+  }
+  if (source.live_photo_urls?.some((url) => url?.trim()) || source.live_photos?.some((url) => url?.trim())) {
+    return "live_photo";
+  }
+  return "video";
+}
+
+/** 图文正文（防御式兼容后端字段名）；与 desc 相同则视为无独立正文。 */
+export function getNoteText(video: VideoInfo | null | undefined): string {
+  if (!video) return "";
+  const source = video as VideoLikeSource & Record<string, unknown>;
+  const note = source.note && typeof source.note === "object" ? (source.note as Record<string, unknown>) : {};
+  const candidates = [
+    source.note_text, source.text_content, source.long_text,
+    note.text, note.content, note.desc,
+  ];
+  for (const value of candidates) {
+    if (typeof value === "string" && value.trim() && value.trim() !== (video.desc || "").trim()) {
+      return value.trim();
+    }
+  }
+  return "";
+}
+
+export function getNoteTitle(video: VideoInfo | null | undefined): string {
+  if (!video) return "";
+  const source = video as VideoLikeSource & Record<string, unknown>;
+  const note = source.note && typeof source.note === "object" ? (source.note as Record<string, unknown>) : {};
+  for (const value of [source.note_title, note.title]) {
+    if (typeof value === "string" && value.trim()) return value.trim();
+  }
+  return "";
 }
 
 export function isVideoLikeMedia(media: VideoMediaItem | null | undefined): boolean {
@@ -78,24 +155,40 @@ export function collectVideoMedia(video: VideoInfo | null | undefined): VideoMed
   const source = video as VideoLikeSource;
   const videoData = source.video || {};
   const poster = getVideoCover(video);
+  const kind = getMediaKind(video);
   const rawMediaItems = collectRawMediaItems(source.media_urls || videoData.media_urls, poster);
   if (rawMediaItems.length > 0) {
     const progressiveItems = rawMediaItems.filter(
       (item) => item.type !== "video" || !isDashVideoOnlyUrl(item.url)
     );
     const livePhotoItems = progressiveItems.filter((item) => item.type === "live_photo");
+    const imageItems = progressiveItems.filter((item) => item.type === "image");
+    const videoItems = progressiveItems.filter((item) => item.type === "video");
+    // 按原形态播放：图集/图文只轮播图片（+BGM），不播抖音生成的幻灯片视频；
+    // 实况只播动效；普通视频只播视频。对应形态无媒体时才跨形态兜底。
+    if (kind === "images" || kind === "note") {
+      if (imageItems.length > 0) return uniqueMediaItems(imageItems);
+    } else if (kind === "live_photo") {
+      if (livePhotoItems.length > 0) return uniqueMediaItems(livePhotoItems);
+      if (videoItems.length > 0) return uniqueMediaItems(videoItems.map((item) => ({ ...item, type: "live_photo" as const })));
+    } else if (kind === "video" && videoItems.length > 0) {
+      return uniqueMediaItems(videoItems);
+    }
     if (livePhotoItems.length > 0) return uniqueMediaItems(livePhotoItems);
     if (progressiveItems.length > 0) return progressiveItems;
   }
 
   const previewUrl = readUrl(videoData.preview_addr);
-  if (previewUrl) {
-    return [{ type: "video", url: previewUrl, poster }];
+  // 图集/图文的 preview 往往是幻灯片视频，不能抢在图片轮播前面
+  if (previewUrl && kind !== "images" && kind !== "note") {
+    return [{ type: kind === "live_photo" ? "live_photo" : "video", url: previewUrl, poster }];
   }
 
   const items: VideoMediaItem[] = [];
   const livePhotoUrls = readUrlList(source.live_photo_urls || source.live_photos);
-  const imageUrls = readUrlList(source.image_urls || source.images);
+  const imageUrls = readUrlList(
+    source.image_urls || source.images || source.note_images || source.image_list
+  );
 
   for (const url of livePhotoUrls) {
     items.push({ type: "live_photo", url, poster });
@@ -245,18 +338,15 @@ export function getVideoDurationSeconds(video: VideoInfo | null | undefined): nu
 }
 
 export function getVideoMediaLabel(video: VideoInfo | null | undefined): string {
+  if (!video) return "未知";
+  const kind = getMediaKind(video);
   const items = collectVideoMedia(video);
-  if (items.length === 0) return "未知";
-
-  const imageCount = items.filter((item) => item.type === "image").length;
-  const liveCount = items.filter((item) => item.type === "live_photo").length;
-  const videoCount = items.filter((item) => item.type === "video").length;
-
-  if ((imageCount > 0 || liveCount > 0) && videoCount > 0) return `混合 ${items.length}`;
-  if (liveCount > 0 && imageCount > 0) return `混合 ${items.length}`;
-  if (liveCount > 0) return liveCount > 1 ? `实况 ${liveCount}` : "实况";
-  if (imageCount > 0) return imageCount > 1 ? `图集 ${imageCount}` : "图集";
-  return "视频";
+  const label = MEDIA_KIND_LABELS[kind];
+  if (kind === "video") return label;
+  const count = items.filter((item) =>
+    kind === "live_photo" ? item.type === "live_photo" : item.type === "image"
+  ).length;
+  return count > 1 ? `${label} ${count}` : label;
 }
 
 function collectRawMediaItems(value: unknown, poster?: string): VideoMediaItem[] {

@@ -486,6 +486,89 @@ def _aweme_cover(aweme):
     return images[0] if images else ""
 
 
+def _aweme_live_photos(aweme):
+    """实况照片动效地址（与 images 等长对齐，无实况的位置为 ""）。
+
+    协议事实：实况图每张是「静态首帧 + 短 mp4」，静态图在
+    images[i].url_list，动效在 images[i].video.play_addr.url_list
+    （个别形态为 images[i].live_photo.play_addr / video_url）。
+    普通图集没有 video 字段，不会凭空多出动效。"""
+    out = []
+    for img in aweme.get("images") or []:
+        url = ""
+        if isinstance(img, dict):
+            for node in (img.get("video"), img.get("live_photo")):
+                if isinstance(node, dict):
+                    url = _url_list_first(node.get("play_addr")) or \
+                        _url_list_first(node.get("download_addr")) or \
+                        (node.get("play_url") if isinstance(
+                            node.get("play_url"), str) else "")
+                    if url:
+                        break
+            if not url and isinstance(img.get("video_url"), str):
+                url = img["video_url"]
+        out.append(no_watermark(url) if url else "")
+    return out
+
+
+def _aweme_bgm_url(aweme, is_image_post=False):
+    """作品配乐地址：music.play_url 优先；图集/图文的
+    video.play_addr 里放的是配乐音频（*.mp3）不是视频流，
+    music 缺失时从那里兜底。普通视频不取 play_addr 当 BGM。"""
+    music = aweme.get("music") or {}
+    url = _url_list_first(music.get("play_url")) or \
+        _url_list_first(music.get("play_url_lowbr"))
+    if url:
+        return url
+    if is_image_post:
+        video = aweme.get("video") or {}
+        cand = _url_list_first(video.get("play_addr"))
+        if cand and (".mp3" in cand or ".m4a" in cand
+                     or "/audio" in cand):
+            return cand
+    return ""
+
+
+def classify_media(aweme, images=None, live_photos=None, cands=None):
+    """作品格式分类（v1.4.0），返回 media_kind：
+    video 普通视频 / images 图集 / live_photo 实况照片 /
+    note 图文笔记 / unknown 无媒体。
+
+    判定顺序（结构优先于类型码，类型码缺失也能判）：
+    1. 任一图片带实况动效 -> live_photo（哪怕混排普通图）；
+    2. 有图片：aweme_type=68 且带笔记信号（media_type=2、
+       note/is_note 字段、或正文 >=140 字长文）-> note，
+       其余图片作品 -> images（图集）；
+    3. 有可播视频候选 -> video；
+    4. 其余 unknown。
+    注意图集的 video.play_addr 是配乐不是视频，调用方须先按
+    is_image_post 结构把这类伪候选清掉再传入 cands。"""
+    if images is None:
+        images = _aweme_images(aweme)
+    if live_photos is None:
+        live_photos = _aweme_live_photos(aweme)
+    if any(live_photos):
+        return "live_photo"
+    if images:
+        try:
+            atype = int(aweme.get("aweme_type"))
+        except (TypeError, ValueError):
+            atype = None
+        try:
+            mtype = int(aweme.get("media_type"))
+        except (TypeError, ValueError):
+            mtype = None
+        desc = str(aweme.get("desc") or "")
+        if atype == 68 and (mtype == 2 or aweme.get("note")
+                            or aweme.get("is_note")
+                            or len(desc.strip()) >= 140):
+            return "note"
+        return "images"
+    if cands:
+        return "video"
+    return "unknown"
+
+
 def _is_ad_aweme(aweme):
     if aweme.get("is_ads") or aweme.get("is_ad"):
         return True
@@ -571,7 +654,8 @@ def is_valid_item(item):
         except (TypeError, ValueError):
             return False
     images = item.get("images") or []
-    if not images and not (item.get("candidates") or item.get("best")):
+    if not images and not (item.get("candidates") or item.get("best")
+                           or item.get("live_photo_urls")):
         return False
     has_author = bool(str(item.get("author") or "").strip()
                       or item.get("sec_uid"))
@@ -585,33 +669,72 @@ def filter_valid_items(items):
 
 
 def summarize(aweme):
+    """原始 aweme -> 列表条目（全列表接口统一形状，v1.4.0 补格式）。
+
+    media_kind: video/images/live_photo/note/unknown（见
+    classify_media）；图集/图文给 images 图片列表 + bgm_url 配乐，
+    实况给 live_photos（与 images 对齐的动效视频地址）+
+    live_photo_urls（仅动效地址列表）。图集 video.play_addr 是
+    配乐音频不是视频流，必须清掉伪候选，否则图集被当视频播 mp3。"""
     author = aweme.get("author") or {}
     video = aweme.get("video") or {}
     images = _aweme_images(aweme)
+    live_photos = _aweme_live_photos(aweme)
     cover = _aweme_cover(aweme) or None
     cands = candidates_from_aweme(aweme)
+    try:
+        atype = int(aweme.get("aweme_type"))
+    except (TypeError, ValueError):
+        atype = None
+    try:
+        mtype = int(aweme.get("media_type"))
+    except (TypeError, ValueError):
+        mtype = None
+    # 图片作品结构：有图且（图文类型码/media_type=2/无 bit_rate 阶梯）
+    is_image_post = bool(images) and (
+        atype == 68 or mtype == 2 or not video.get("bit_rate"))
+    if is_image_post:
+        cands = []
+    media_kind = classify_media(aweme, images, live_photos, cands)
+    if media_kind in ("images", "live_photo", "note"):
+        is_image_post = True
     stats = aweme.get("statistics") or {}
     music = aweme.get("music") or {}
     desc = aweme.get("desc") or ""
+    live_urls = [u for u in live_photos if u]
     return {
         "aweme_id": str(aweme.get("aweme_id") or ""),
         "title": desc if desc.strip() else "（无标题作品）",
         "aweme_type": aweme.get("aweme_type"),
+        "media_kind": media_kind,
+        # media_type 兼容旧前端取值（image/video/live_photo），
+        # 精细分类认 media_kind
+        "media_type": "image" if media_kind in ("images", "note")
+        else media_kind,
         "is_ads": _is_ad_aweme(aweme),
         "desc": aweme.get("desc") or "",
         "author_raw": author,
         "statistics": stats,
         "music": music,
+        "bgm_url": _aweme_bgm_url(aweme, is_image_post),
         "is_liked": bool((aweme.get("status") or {}).get("is_liked")) if isinstance(aweme.get("status"), dict) else False,
         "author": author.get("nickname") or "",
+        "remark_name": author.get("remark_name") or "",
+        "display_name": author.get("remark_name")
+        or author.get("nickname") or "",
         "sec_uid": author.get("sec_uid") or "",
         "cover": cover,
-        "duration": (video.get("duration") or 0) // 1000,
+        "duration": (video.get("duration") or 0) // 1000
+        if media_kind == "video" else 0,
         "create_time": aweme.get("create_time") or 0,
         "candidates": cands,
         "best": cands[0] if cands else None,
         "images": images,
-        "is_image_post": bool(images) and not cands,
+        "image_count": len(images),
+        "live_photos": live_photos,
+        "live_photo_urls": live_urls,
+        "has_live_photo": bool(live_urls),
+        "is_image_post": is_image_post,
     }
 
 def _find_aweme(obj):
@@ -1288,6 +1411,53 @@ def fetch_user_detail(sec_uid, cookie):
                          "没拿到用户资料，可能被风控或用户不存在")
     return _cache_put(cache_key, user_info(user), 300)
 
+# 主页作品 aweme/post 降频+重试（v1.4.0）：444 多为短时高频/请求
+# 形状被风控。全局最小间隔把并发聚合（关注动态一次拉多位作者）
+# 也摊开；444/429/403 时退避后换备用参数组合重试，最多 3 次尝试，
+# 全部失败才抛错（概览层已隔离 works_error，不拖垮其他数据）。
+# 间隔/退避做成模块变量，测试可置 0。
+_PROFILE_MIN_INTERVAL = 0.35
+_PROFILE_RETRY_DELAYS = (1.2, 2.5)
+_profile_gate_lock = threading.Lock()
+_profile_last_at = [0.0]
+
+
+def _profile_gate():
+    """aweme/post 全局降频：两次请求至少间隔 _PROFILE_MIN_INTERVAL。"""
+    with _profile_gate_lock:
+        now = time.monotonic()
+        wait = _profile_last_at[0] + _PROFILE_MIN_INTERVAL - now
+        if wait > 0:
+            time.sleep(wait)
+            now = time.monotonic()
+        _profile_last_at[0] = now
+
+
+def _user_works_param_variants(sec_uid, cursor, count, own_sec_uid=""):
+    """aweme/post 参数组合（按序尝试）：
+    1. 浏览器主页形状（_user_works_params）；
+    2. 去时间线/直播回放策略、页大小收小（风控对大页更敏感）；
+    3. 最小参数集（只留 sec_user_id/max_cursor/count/from_user_page）。
+    游标语义不变：max_cursor 原样传，返回 cursor 以响应为准。"""
+    base = _user_works_params(sec_uid, cursor, count, own_sec_uid)
+    alt = dict(base, need_time_list="0", time_list_query="0",
+               show_live_replay_strategy="0",
+               count=str(max(1, min(int(base["count"]), 10))))
+    minimal = {"sec_user_id": str(sec_uid),
+               "max_cursor": base["max_cursor"],
+               "count": base["count"],
+               "from_user_page": base["from_user_page"],
+               "publish_video_strategy_type": "2",
+               "round_trip_time": "0"}
+    return [base, alt, minimal]
+
+
+def _is_profile_retryable(exc):
+    msg = str(exc or "")
+    return any(k in msg for k in ("444", "429", "403", "频繁",
+                                  "too many", "Too Many"))
+
+
 def fetch_user_videos(sec_uid, cookie, cursor="0", count=20):
     if not sec_uid:
         raise ValueError("缺少 sec_uid")
@@ -1299,20 +1469,37 @@ def fetch_user_videos(sec_uid, cookie, cursor="0", count=20):
         own_sec_uid = current_sec_uid(get_config())
     except Exception:
         own_sec_uid = ""
-    try:
-        data = api_get("/aweme/v1/web/aweme/post/",
-                       _user_works_params(sec_uid, cursor, count,
-                                          own_sec_uid), cookie,
-                       referer=_profile_referer(sec_uid),
-                       extra_headers=dict(_PROFILE_XHR_HEADERS))
-    except Exception as e:
-        raise _profile_api_error(
-            "主页作品列表", "/aweme/v1/web/aweme/post/", e) from e
-    _check_status(data, "主页作品列表")
-    items = summarize_list(data.get("aweme_list"))
-    return _cache_put(cache_key, {"items": items,
-                                  "cursor": str(data.get("max_cursor") or "0"),
-                                  "has_more": bool(data.get("has_more"))}, 60)
+    variants = _user_works_param_variants(sec_uid, cursor, count,
+                                          own_sec_uid)
+    last_error = None
+    for attempt, params in enumerate(variants):
+        if attempt:
+            delay = _PROFILE_RETRY_DELAYS[
+                min(attempt - 1, len(_PROFILE_RETRY_DELAYS) - 1)] \
+                if _PROFILE_RETRY_DELAYS else 0
+            if delay:
+                time.sleep(delay)
+        _profile_gate()
+        try:
+            data = api_get("/aweme/v1/web/aweme/post/", params, cookie,
+                           referer=_profile_referer(sec_uid),
+                           extra_headers=dict(_PROFILE_XHR_HEADERS))
+            _check_status(data, "主页作品列表")
+        except Exception as e:
+            last_error = e
+            # 只对风控类错误换参数重试；登录失效/参数错误重试无意义
+            if attempt + 1 < len(variants) and _is_profile_retryable(e):
+                continue
+            raise _profile_api_error(
+                "主页作品列表", "/aweme/v1/web/aweme/post/", e) from e
+        items = summarize_list(data.get("aweme_list"))
+        return _cache_put(cache_key, {
+            "items": items,
+            "cursor": str(data.get("max_cursor") or "0"),
+            "has_more": bool(data.get("has_more")),
+            "retry_count": attempt}, 60)
+    raise _profile_api_error("主页作品列表", "/aweme/v1/web/aweme/post/",
+                             last_error or ValueError("未知错误"))
 
 def parse_comment_audio(raw):
     """解析评论语音条 comment_audio（结构源自 App 评论对象，参考开源
@@ -1523,14 +1710,11 @@ def download_comment_audio(audio_url, backup_url, author, cid, subdir=None):
 
 _audio_jobs = {}  # job_id -> {status, found, downloaded, failed, dir, message}
 
-# ---------- 内置语音条抓包代理 ----------
-try:
-    import capture_proxy as _capture_proxy
-    capture_manager = _capture_proxy.CaptureManager(
-        DATA_DIR, lambda: get_config().get("download_dir") or str(DL_DIR))
-except Exception as _e:  # 模块缺失时不影响主功能
-    capture_manager = None
-    _capture_import_error = str(_e)
+# ---------- 语音条抓包已下线（v1.4.0） ----------
+# 评论语音条网页接口不下发、抓包路线已被抖音证书锁定且操作麻烦，
+# 前端入口已移除；后端不再 import capture_proxy、不再提供
+# /api/app/capture/* 功能路由，旧客户端打过来只回 410 人话提示
+# （见 Handler 里的 _capture_gone），不留可启动代理的死接口。
 
 def extract_all_comment_audio(aweme_id, cookie, job_id):
     """翻页拉全部一级+子评论，批量下载语音条原声到子文件夹。"""
@@ -1746,10 +1930,19 @@ def download_item(item, cookie):
                                    file_path=(rec.get("files") or [""])[0])
             return rec
         if item.get("is_image_post"):
+            live_photos = item.get("live_photos") or []
             for i, url in enumerate(item["images"], 1):
                 fp = author_dir / f"{safe_name(item['title'])}_{aweme_id}_{i}.jpg"
                 _stream(url, fp, cookie, aweme_id)
                 files.append(str(fp))
+                # 实况照片：静态图之外把动效短片一并存下（v1.4.0）
+                live_url = live_photos[i - 1] \
+                    if i - 1 < len(live_photos) else ""
+                if live_url:
+                    live_fp = author_dir / (
+                        f"{safe_name(item['title'])}_{aweme_id}_{i}_live.mp4")
+                    _stream(live_url, live_fp, cookie, aweme_id)
+                    files.append(str(live_fp))
         else:
             # 按原版 quality 逻辑选流（download_quality 偏好）
             best = select_candidate(item.get("candidates") or [],
@@ -1870,7 +2063,7 @@ def remove_failed(aweme_id):
 
 
 # ---------- better-douyin 界面契约（contracts.ts 形状） ----------
-APP_VERSION = "1.3.4"
+APP_VERSION = "1.4.0"
 
 def _first_url(obj):
     if isinstance(obj, dict):
@@ -1881,9 +2074,13 @@ def _first_url(obj):
 def author_info(raw):
     raw = raw or {}
     avatar = _first_url(raw.get("avatar_thumb")) or _first_url(raw.get("avatar_medium"))
+    remark = raw.get("remark_name") or raw.get("remark") or ""
     return {
         "uid": str(raw.get("uid") or ""), "sec_uid": raw.get("sec_uid") or "",
-        "nickname": raw.get("nickname") or "", "avatar_thumb": avatar,
+        "nickname": raw.get("nickname") or "",
+        "remark_name": remark,
+        "display_name": remark or raw.get("nickname") or "",
+        "avatar_thumb": avatar,
         "avatar_medium": _first_url(raw.get("avatar_medium")) or avatar,
         "signature": raw.get("signature") or "",
         "follower_count": raw.get("follower_count") or 0,
@@ -1908,6 +2105,15 @@ def video_info(item):
     stats = item.get("statistics") or {}
     music = item.get("music") or {}
     images = item.get("images") or []
+    # 格式分类（v1.4.0）：summarize 已判 media_kind；旧缓存条目没有
+    # 时按结构兜底推断，保证全列表接口输出一致
+    live_photos = item.get("live_photos") or []
+    live_urls = item.get("live_photo_urls") or [u for u in live_photos if u]
+    media_kind = item.get("media_kind") or (
+        "live_photo" if live_urls else
+        "images" if images and item.get("is_image_post") else
+        "video" if cands else "unknown")
+    bgm_url = item.get("bgm_url") or _first_url(music.get("play_url"))
     # 封面缺失时用图集首图顶上；仍没有则 cover_missing 标记，
     # 前端 VideoCover 已有占位渲染，不再出现空白卡
     cover = item.get("cover") or (images[0] if images else "")
@@ -1964,15 +2170,23 @@ def video_info(item):
             "comment_count": stats.get("comment_count") or 0, "share_count": stats.get("share_count") or 0,
             "collect_count": stats.get("collect_count") or 0, "forward_count": stats.get("forward_count") or 0,
         },
-        "media_urls": [{"type": "image", "url": u} for u in images] or
-                      ([{"type": "video", "url": play["url"]}] if play else []),
+        "media_kind": media_kind,
+        "media_urls": ([{"type": "live_photo", "url": u}
+                        for u in live_urls]
+                       + [{"type": "image", "url": u} for u in images])
+                      or ([{"type": "video", "url": play["url"]}]
+                          if play else []),
         "image_urls": images or None, "images": images or None,
-        "live_photo_urls": None, "live_photos": None, "has_live_photo": False,
+        "image_count": len(images),
+        "live_photo_urls": live_urls or None,
+        "live_photos": live_photos or None,
+        "has_live_photo": bool(live_urls),
         "is_liked": bool(item.get("is_liked")), "is_collected": False,
-        "is_image": bool(item.get("is_image_post")),
-        "media_type": "image" if item.get("is_image_post") else "video",
-        "raw_media_type": "image" if item.get("is_image_post") else "video",
-        "status": None, "bgm_url": _first_url(music.get("play_url")) or None,
+        "is_image": media_kind in ("images", "live_photo", "note"),
+        "media_type": "image" if media_kind in ("images", "note")
+        else media_kind,
+        "raw_media_type": media_kind,
+        "status": None, "bgm_url": bgm_url or None,
         "cover_url": cover,
         "already_downloaded": item["aweme_id"] in downloaded_aweme_ids(),
         "music": ({"title": music.get("title") or "", "author": music.get("author") or "",
@@ -2004,13 +2218,30 @@ def item_from_video_info(v):
                       "quality_type": 0, "data_size": 0, "is_h265": False})
     cands.sort(key=lambda c: (min(c["width"], c["height"]), c["bit_rate"]), reverse=True)
     images = v.get("images") or v.get("image_urls") or []
+    live_photos = v.get("live_photos") or []
+    live_urls = v.get("live_photo_urls") or [u for u in live_photos if u]
+    media_kind = v.get("media_kind") or v.get("media_type") or (
+        "live_photo" if live_urls else "images" if images else "video")
+    if media_kind == "image":
+        media_kind = "images"
+    is_image_post = media_kind in ("images", "live_photo", "note") \
+        or (bool(v.get("is_image")) and not cands)
+    if is_image_post:
+        cands = []
     return {"aweme_id": str(v.get("aweme_id") or ""),
             "title": v.get("desc") or "（无标题作品）",
             "author": author.get("nickname") or "", "sec_uid": author.get("sec_uid") or "",
             "cover": v.get("cover_url") or video.get("cover"),
             "duration": video.get("duration") or 0, "candidates": cands,
             "best": cands[0] if cands else None, "images": images,
-            "is_image_post": bool(v.get("is_image")) and not cands}
+            "image_count": len(images),
+            "live_photos": live_photos, "live_photo_urls": live_urls,
+            "has_live_photo": bool(live_urls),
+            "bgm_url": v.get("bgm_url") or "",
+            "media_kind": media_kind,
+            "media_type": "image" if media_kind in ("images", "note")
+            else media_kind,
+            "is_image_post": is_image_post}
 
 def app_config():
     cfg = get_config()
@@ -2292,6 +2523,53 @@ except Exception as _e:  # 自检模块坏了只影响自检，不拖垮主功�
     _selfcheck_error = str(_e)
 
 # ---------- Web 服务 ----------
+def _frontend_missing_html():
+    """前端 dist/ 缺失时的人话指引页（v1.4.0）。
+
+    普通用户多半是下载了源码包或解压错了文件：直接指引去 GitHub
+    Releases 下载 DouCang.exe 成品双击运行；开发者自建前端的命令
+    放最后作小字，不再甩 JSON 报错。"""
+    return """<!DOCTYPE html>
+<html lang="zh-CN"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>抖藏 DouCang - 还差一步</title>
+<style>body{font-family:system-ui,"Microsoft YaHei",sans-serif;
+background:#111827;color:#e5e7eb;margin:0;padding:48px 20px}
+.card{max-width:560px;margin:0 auto;background:#1f2937;
+border-radius:16px;padding:32px}h1{font-size:22px;margin:0 0 12px}
+p{line-height:1.7;color:#d1d5db}a.btn{display:inline-block;
+background:#fe2c55;color:#fff;text-decoration:none;padding:12px 22px;
+border-radius:10px;font-weight:600;margin:12px 0}
+small{color:#9ca3af;line-height:1.6;display:block;margin-top:20px}
+code{background:#111827;padding:2px 6px;border-radius:6px}</style>
+</head><body><div class="card">
+<h1>抖藏还没准备好（界面文件缺失）</h1>
+<p>你打开的这份是源码版，缺少已经打包好的界面，所以暂时没法用。
+不用折腾配置，直接下载成品版即可：</p>
+<a class="btn" href="https://github.com/yunsheng7788/doucang/releases">
+去下载 DouCang.exe（最新版）</a>
+<p>下载后双击 <b>DouCang.exe</b> 就能打开抖藏，登录和下载都在软件里完成。</p>
+<small>开发者自建前端：在 frontend/ 目录执行
+<code>npm ci --ignore-scripts &amp;&amp; npm run build</code>，
+构建产物放到 dist/ 后刷新本页。</small>
+</div></body></html>"""
+
+
+
+def _cache_stats():
+    with _img_cache_lock:
+        img_bytes=sum(len(v[1]) for v in _img_cache.values()); img_n=len(_img_cache)
+    with _cache_lock:
+        resp_n=len(_resp_cache)
+    return {"success":True,"total_bytes":img_bytes,
+            "items":[{"name":"封面/头像图片缓存","bytes":img_bytes,"count":img_n},
+                     {"name":"接口短时缓存","bytes":0,"count":resp_n}]}
+def _cache_clear():
+    st=_cache_stats()
+    with _img_cache_lock: _img_cache.clear()
+    with _cache_lock: _resp_cache.clear()
+    return {"success":True,"message":"缓存已清理（不含登录态与已下载文件）","freed_bytes":st["total_bytes"]}
+
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"  # 本地 keep-alive，封面/接口复用连接
     def log_message(self, *a):
@@ -2332,6 +2610,15 @@ class Handler(BaseHTTPRequestHandler):
                                   getattr(e, "search_type", "general"))
         self.send_json(payload)
 
+    def _capture_gone(self):
+        """语音条抓包下线提示（v1.4.0）：旧版前端/脚本打过来时
+        给人话 410，不再启动任何代理。"""
+        return self.send_json(
+            {"success": False, "error_kind": "capture_removed",
+             "message": "语音条抓包功能已下线：抖音已锁定证书、抓不到"
+                        "原声了。请更新到最新版抖藏，评论区语音条"
+                        "有新办法时会再通知。"}, 410)
+
     # ----- 静态前端 dist/ -----
     def serve_static(self, path):
         dist = _STATIC_ROOT / "dist"
@@ -2340,8 +2627,15 @@ class Handler(BaseHTTPRequestHandler):
         if not str(target).startswith(str(dist.resolve())) or not target.is_file():
             target = dist / "index.html"  # SPA 回退
         if not target.is_file():
-            self.send_json({"success": False,
-                            "message": "前端未构建：先在 frontend/ 执行 npm ci --ignore-scripts && npm run build"}, 503)
+            # dist 缺失（多半是直接跑源码/解压了源码包）：回人话
+            # HTML 指引去 Releases 下成品，不要 JSON 报错（v1.4.0）
+            body = _frontend_missing_html().encode("utf-8")
+            self.send_response(503)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-cache")
+            self.end_headers()
+            self.wfile.write(body)
             return
         data = target.read_bytes()
         ctype = mimetypes.guess_type(str(target))[0] or "application/octet-stream"
@@ -2513,6 +2807,8 @@ class Handler(BaseHTTPRequestHandler):
                                        "version": APP_VERSION, "mode": "real-backend"})
             if path == "/api/app/config":
                 return self.send_json(app_config())
+            if path in ("/api/app/cache/stats","/api/app/cache"):
+                return self.send_json(_cache_stats())
             if path == "/api/app/account":
                 cfg = get_config()
                 if not current_cookie(cfg):
@@ -2640,10 +2936,8 @@ class Handler(BaseHTTPRequestHandler):
                 if not job:
                     return self.fail(ValueError("提取任务不存在"))
                 return self.send_json({"success": True, **job})
-            if path == "/api/app/capture/status":
-                if capture_manager is None:
-                    return self.fail(ValueError("抓包模块不可用：" + _capture_import_error))
-                return self.send_json({"success": True, **capture_manager.status()})
+            if path.startswith("/api/app/capture/"):
+                return self._capture_gone()
             if path == "/api/app/tasks":
                 return self.send_json({"success": True, "tasks": task_list()})
             if path == "/api/app/history":
@@ -2738,6 +3032,8 @@ class Handler(BaseHTTPRequestHandler):
                 clear_search_verify_cooldown()
                 return self.send_json({"success": True,
                                        "message": "已解除搜索验证冷却"})
+            if path in ("/api/app/cache/clear","/api/app/cache/clean"):
+                return self.send_json(_cache_clear())
             if path == "/api/app/config":
                 save_app_config(body)
                 return self.send_json({"success": True, "message": "已保存", "config": app_config()})
@@ -2981,29 +3277,8 @@ class Handler(BaseHTTPRequestHandler):
                           if result["has_comment_audio_field"]
                           else "第一页未检测到 comment_audio 字段，网页接口可能未下发语音条"))
                 return self.send_json({"success": True, "message": msg, **result})
-            if path == "/api/app/capture/start":
-                if capture_manager is None:
-                    return self.fail(ValueError("抓包模块不可用：" + _capture_import_error))
-                st = capture_manager.start(body.get("port") or 8899,
-                                           body.get("mitm", True))
-                return self.send_json({"success": True,
-                                       "message": "抓包已启动，手机 WiFi 代理填 "
-                                                  f"{st['lan_ip']} 端口 {st['port']}", **st})
-            if path == "/api/app/capture/oneclick":
-                if capture_manager is None:
-                    return self.fail(ValueError("抓包模块不可用：" + _capture_import_error))
-                st = capture_manager.start(8899, True, auto_port=True,
-                                           auto_stop=body.get("auto_stop", True))
-                return self.send_json({"success": True,
-                                       "message": "一键获取已启动：手机 WiFi 代理填 "
-                                                  f"{st['lan_ip']} 端口 {st['port']}，"
-                                                  "然后打开抖音评论区播放语音条", **st})
-            if path == "/api/app/capture/stop":
-                if capture_manager is None:
-                    return self.fail(ValueError("抓包模块不可用：" + _capture_import_error))
-                st = capture_manager.stop()
-                return self.send_json({"success": True,
-                                       "message": "抓包已关闭，记得把手机 WiFi 代理改回关闭", **st})
+            if path.startswith("/api/app/capture/"):
+                return self._capture_gone()
             if path == "/api/app/tasks/cancel":
                 tid = str(body.get("task_id") or "")
                 cancelled_tasks.add(tid)

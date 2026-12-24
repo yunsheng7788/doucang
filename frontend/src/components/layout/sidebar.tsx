@@ -20,7 +20,6 @@ import {
   Users,
   Bell,
   Activity,
-  Mic,
   Radar,
   LibraryBig,
   Newspaper,
@@ -49,7 +48,6 @@ const navItems: NavItem[] = [
   { id: "liked", label: "点赞视频", icon: Heart },
   { id: "collected", label: "收藏视频", icon: Star },
   { id: "inbox", label: "通知与私信", icon: BellRing },
-  { id: "capture", label: "语音条一键获取", icon: Mic },
   { id: "settings", label: "设置", icon: Settings },
 ];
 

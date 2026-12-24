@@ -555,9 +555,11 @@ export interface UpdateProgressInfo {
   total: number;
   status: string;
   message: string;
+  /** 当前下载源展示名（后端进度字段 source_label，旧后端缺失为空） */
+  source_label?: string;
 }
 
-export async function checkUpdate(): Promise<{ success: boolean; has_update: boolean; version?: string; current_version?: string; notes?: string; message?: string; html_url?: string; download_url?: string; asset_name?: string; asset_size?: number; asset_digest?: string; portable?: boolean; install_mode?: string; manual_only?: boolean; check_source?: string }> {
+export async function checkUpdate(): Promise<{ success: boolean; has_update: boolean; version?: string; current_version?: string; notes?: string; message?: string; html_url?: string; download_url?: string; asset_name?: string; asset_size?: number; asset_digest?: string; portable?: boolean; install_mode?: string; manual_only?: boolean; check_source?: string; source_label?: string }> {
   const releasesUrl = `${GITHUB_URL}/releases/latest`;
   try {
     const repo = GITHUB_URL.replace("https://github.com/", "");
@@ -573,14 +575,14 @@ export async function checkUpdate(): Promise<{ success: boolean; has_update: boo
       html_url: rel.html_url || releasesUrl, download_url: asset?.browser_download_url || "",
       asset_name: asset?.name || "", asset_size: asset?.size || 0,
       asset_digest: typeof asset?.digest === "string" ? asset.digest : "",
-      portable: true, install_mode: "manual", manual_only: !asset, check_source: "github" };
+      portable: true, install_mode: "manual", manual_only: !asset, check_source: "github", source_label: "GitHub Release" };
   } catch {
     // 私有仓库未登录时 API 不可读：降级为打开 Release 页面手动下载
     return { success: true, has_update: false, version: APP_VERSION, current_version: APP_VERSION,
       notes: "点「打开 Release 页面」查看并下载最新 DouCang.exe（私有仓库需在浏览器登录 GitHub）。",
       message: "无法自动检查（私有仓库），可手动查看最新版", html_url: releasesUrl,
       download_url: "", asset_name: "", asset_size: 0, asset_digest: "", portable: true,
-      install_mode: "manual", manual_only: true, check_source: "github-manual" };
+      install_mode: "manual", manual_only: true, check_source: "github-manual", source_label: "GitHub Release 页面" };
   }
 }
 
@@ -608,6 +610,14 @@ function normalizeUpdateProgress(p: any, fallbackTotal: number): UpdateProgressI
     total,
     status: typeof p.status === "string" && p.status ? p.status : "downloading",
     message: typeof p.message === "string" ? p.message : "",
+    source_label:
+      typeof p.source_label === "string" && p.source_label
+        ? p.source_label
+        : typeof p.source === "string" && p.source
+          ? p.source
+          : typeof p.download_source === "string"
+            ? p.download_source
+            : "",
   };
 }
 
@@ -618,7 +628,7 @@ export async function downloadUpdate(onProgress?: (info: UpdateProgressInfo) => 
   if (pyApi?.download_and_apply_update && info.download_url) {
     const expectedSize = info.asset_size || 0;
     const expectedSha256 = info.asset_digest || "";
-    onProgress?.({ percent: 0, speed_bps: 0, downloaded: 0, total: expectedSize, status: "downloading", message: "" });
+    onProgress?.({ percent: 0, speed_bps: 0, downloaded: 0, total: expectedSize, status: "downloading", message: "", source_label: info.source_label || "" });
     let poller: ReturnType<typeof setInterval> | null = null;
     let polling = false;
     if (onProgress && pyApi.get_update_progress) {
@@ -636,7 +646,7 @@ export async function downloadUpdate(onProgress?: (info: UpdateProgressInfo) => 
     try {
       const res = await pyApi.download_and_apply_update(info.download_url, expectedSize, expectedSha256);
       if (res?.success) {
-        onProgress?.({ percent: 100, speed_bps: 0, downloaded: expectedSize, total: expectedSize, status: "applying", message: res.message || "" });
+        onProgress?.({ percent: 100, speed_bps: 0, downloaded: expectedSize, total: expectedSize, status: "applying", message: res.message || "", source_label: res.source_label || info.source_label || "" });
         return { success: true, message: res.message || "更新已下载，软件将自动关闭并重启到新版本", restart_required: false };
       }
       return { success: false, message: res?.message || "内置更新失败，可改用浏览器手动下载", restart_required: false };

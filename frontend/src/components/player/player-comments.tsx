@@ -10,6 +10,7 @@ import {
 import type { CommentRepliesState, CommentReplyTarget } from "./player-utils";
 import { CommentToolsBar } from "@/components/v12/comment-tools";
 import { formatCommentTime } from "./player-utils";
+import { EmojiText } from "@/lib/emoji-text";
 
 
 function VoiceBar({ comment, compact = false }: { comment: CommentInfo; compact?: boolean }) {
@@ -138,7 +139,7 @@ function CommentItem({
         </div>
         {comment.text ? (
           <div className="mt-0.5 whitespace-pre-wrap break-words text-[0.76rem] leading-5 text-white/90">
-            {comment.text}
+            <EmojiText text={comment.text} emojiImages={comment.emoji_images} />
           </div>
         ) : comment.sticker_url ? (
           <img
@@ -250,7 +251,7 @@ function CommentItem({
                     </div>
                     {reply.text ? (
                       <div className="mt-0.5 whitespace-pre-wrap break-words text-[0.7rem] leading-4 text-white/78">
-                        {reply.text}
+                        <EmojiText text={reply.text} emojiImages={reply.emoji_images} />
                       </div>
                     ) : reply.sticker_url ? (
                       <img

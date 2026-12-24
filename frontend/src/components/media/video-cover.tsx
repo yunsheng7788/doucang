@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Clock, Film, Heart, MessageCircle, Play, Share2 } from "lucide-react";
+import { Clock, Film, Heart, Images, MessageCircle, NotebookText, Play, Share2, Sparkles } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import {
   clearMediaFailure,
@@ -10,6 +10,7 @@ import { cn, formatDuration, formatNumber } from "@/lib/utils";
 import { mediaProxyUrl, type VideoInfo } from "@/lib/tauri";
 import {
   collectVideoMedia,
+  getMediaKind,
   getMediaProxyType,
   getVideoCover,
   getVideoDurationSeconds,
@@ -57,6 +58,12 @@ export function VideoCover({
   const durationSeconds = getVideoDurationSeconds(video);
   const durationLabel = durationSeconds > 0 ? formatDuration(durationSeconds) : "";
   const mediaTypeLabel = getVideoMediaLabel(video);
+  const mediaKind = getMediaKind(video);
+  const MediaKindIcon =
+    mediaKind === "images" ? Images
+    : mediaKind === "note" ? NotebookText
+    : mediaKind === "live_photo" ? Sparkles
+    : Play;
   const stats = video.statistics;
 
   useEffect(() => {
@@ -188,7 +195,7 @@ export function VideoCover({
       {showPlayOverlay && (
         <div className="pointer-events-none absolute inset-0 flex items-center justify-center opacity-0 transition-opacity duration-[var(--duration-fast)] group-hover:opacity-100">
           <div className="flex h-14 w-14 items-center justify-center rounded-full bg-black/45 text-white shadow-[0_14px_42px_rgba(0,0,0,0.35)] backdrop-blur-md">
-            <Play className="ml-1 h-7 w-7 fill-white" />
+            <MediaKindIcon className={mediaKind === "video" ? "ml-1 h-7 w-7 fill-white" : "h-7 w-7"} />
           </div>
         </div>
       )}
@@ -196,12 +203,13 @@ export function VideoCover({
       <Badge
         variant="default"
         size="sm"
-        className="pointer-events-none absolute right-2 top-2 border-white/20 bg-black/45 text-white backdrop-blur-sm"
+        className="pointer-events-none absolute right-2 top-2 gap-1 border-white/20 bg-black/45 text-white backdrop-blur-sm"
       >
+        <MediaKindIcon className="h-3 w-3" />
         {mediaTypeLabel}
       </Badge>
 
-      {showDuration && durationLabel && (
+      {showDuration && durationLabel && mediaKind !== "images" && mediaKind !== "note" && (
         <Badge
           variant="secondary"
           size="sm"

@@ -21,6 +21,7 @@ import { normalizeUpdateNotes } from "@/lib/update-notes";
 import { useRecommendedStore } from "@/stores/recommended-store";
 import { readAiAutomationConfig, rememberAutomationKey, runVideoAutomation } from "@/lib/ai-automation";
 import { readString, writeString } from "@/lib/storage";
+import { getAutoCheckUpdate } from "@/lib/preferences";
 import { GITHUB_URL } from "@/lib/app-config";
 
 const BOOTSTRAP_STEP_TIMEOUT_MS = 8_000;
@@ -155,6 +156,7 @@ export default function App() {
         total: p.total,
         status: p.status,
         message: p.message,
+        source_label: p.source_label,
       }));
       if (!result.success) {
         throw new Error(result.message || "更新下载失败");
@@ -447,6 +449,8 @@ export default function App() {
     let prefetchTimer: number | null = null;
 
     const checkForUpdatesInBackground = async () => {
+      // 设置-关于更新「启动时自动检查更新」关闭时不自动查（手动检查不受影响）
+      if (!getAutoCheckUpdate()) return;
       try {
         const update = await withBootstrapTimeout(
           checkUpdate(),
@@ -471,6 +475,7 @@ export default function App() {
             download_url: update.download_url,
             install_mode: update.install_mode,
             portable: update.portable,
+            source_label: update.source_label,
           });
           updateStore.setMessage(`发现新版本 ${update.version || ""}`.trim());
           showAlert({
@@ -604,6 +609,8 @@ export default function App() {
         speedBps?: number | null;
         status?: string | null;
         message?: string | null;
+        source_label?: string | null;
+        source?: string | null;
       }>("update-download-progress", (payload) => {
         if (disposed) return;
         const updateStore = useUpdateStore.getState();

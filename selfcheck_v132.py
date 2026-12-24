@@ -79,7 +79,8 @@ def advice_for(error):
         return ("搜索接口返回 0 条（关键词「抖音」应有结果，疑似搜索参数/解析"
                 "失效或被静默拦截）：复制自检报告发给维护者对照修")
     if "444" in msg:
-        return ("接口 HTTP 444（多为风控或请求参数/签名形状被拒）："
+        return ("接口 HTTP 444（多为风控或请求参数/签名形状被拒；"
+                "主页作品已自动降频+换备用参数重试仍失败）："
                 "等几分钟再自检，仍失败就复制自检报告发给维护者")
     if any(k in msg for k in ("风控", "403", "429", "频繁", "验证码")):
         return "被抖音风控限流：等几分钟、别连续重试，稍后再自检"
@@ -98,6 +99,24 @@ def advice_for(error):
 # ---------------------------------------------------------------- 检查项
 def _count_detail(n, unit="条"):
     return f"返回 {n} {unit}"
+
+
+_KIND_LABEL = {"video": "视频", "images": "图集",
+               "live_photo": "实况", "note": "图文"}
+
+
+def _kind_detail(items):
+    """列表格式分布（v1.4.0）：如「视频3/图集1/实况1」，供本机
+    核对 media_kind 分类是否正常；无分类字段返回空串。"""
+    counts = {}
+    for it in items or []:
+        kind = it.get("media_kind") if isinstance(it, dict) else None
+        if kind in _KIND_LABEL:
+            counts[kind] = counts.get(kind, 0) + 1
+    if not counts:
+        return ""
+    return "（" + "/".join(f"{_KIND_LABEL[k]}{counts[k]}"
+                           for k in _KIND_LABEL if k in counts) + "）"
 
 
 def _build_checks():
@@ -124,7 +143,8 @@ def _build_checks():
 
     def check_feed():
         r = srv.fetch_list("feed", cookie or anon(), sec, "0", 6)
-        return _count_detail(len(r["items"]), "条推荐")
+        return _count_detail(len(r["items"]), "条推荐") + \
+            _kind_detail(r["items"])
 
     def check_search_user():
         users = srv.fetch_search_user(_SEARCH_KEYWORD, cookie or anon())
@@ -158,7 +178,11 @@ def _build_checks():
         if not sec:
             raise ValueError("尚未登录，拿不到自己的主页标识")
         r = srv.fetch_user_videos(sec, cookie or anon(), "0", 6)
-        return _count_detail(len(r["items"]), "条主页作品")
+        detail = _count_detail(len(r["items"]), "条主页作品") + \
+            _kind_detail(r["items"])
+        if r.get("retry_count"):
+            detail += f"（444 自动重试 {r['retry_count']} 次后成功）"
+        return detail
 
     def check_liked():
         r = srv.fetch_list("liked", cookie, sec, "0", 6)
@@ -195,7 +219,14 @@ def _build_checks():
 
     def check_dm():
         r = need_module(dm, "私信").conversations()
-        return _count_detail(len(r.get("items") or []), "个会话")
+        items = r.get("items") or []
+        # 免打扰计数供本机核对 v1.4.0 误判修复：正常应只有真正
+        # 开了免打扰的少数会话，未读角标不含免打扰会话
+        muted = sum(1 for i in items
+                    if isinstance(i, dict) and i.get("is_muted"))
+        return (_count_detail(len(items), "个会话")
+                + f"，未读角标 {r.get('unread_total', 0)}"
+                + f"，免打扰 {muted} 个")
 
     def check_subscriptions():
         mod = need_module(f120, "订阅监控")

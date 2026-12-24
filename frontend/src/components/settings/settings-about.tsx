@@ -12,6 +12,7 @@ import { cn } from "@/lib/utils";
 import { openExternalUrl } from "@/lib/tauri";
 import { GITHUB_URL } from "@/lib/app-config";
 import {
+  ExternalLink,
   Info,
   Network,
   RefreshCw,
@@ -20,6 +21,7 @@ import {
 import { useEffect, useState } from "react";
 import type { UpdateInfo, UpdateStatus } from "@/stores/app-store";
 import { SettingGroup } from "./settings-components";
+import { AutoCheckUpdateRow, CacheSettingsGroup } from "./settings-extra";
 
 function formatBytes(bytes?: number) {
   if (!bytes || bytes <= 0) return "";
@@ -59,6 +61,8 @@ interface SettingsAboutTabProps {
   updateProgressStatus?: string;
   updateProgressMessage?: string;
   updateCanRestart: boolean;
+  /** 当前下载源（后端 source_label，空则不显示） */
+  updateSourceLabel?: string;
   handleCheckUpdate: () => void;
   handleDownloadUpdate: () => void;
   handleRestart: () => void;
@@ -79,6 +83,7 @@ export function SettingsAboutTab({
   updateProgressStatus = "",
   updateProgressMessage = "",
   updateCanRestart,
+  updateSourceLabel = "",
   handleCheckUpdate,
   handleDownloadUpdate,
   handleRestart,
@@ -118,6 +123,7 @@ export function SettingsAboutTab({
     ? Math.min(updateDownloadedBytes, updateTotal)
     : updateDownloadedBytes;
   const clampedProgress = Math.max(0, Math.min(100, updateProgress));
+  const sourceLabel = (updateSourceLabel || updateInfo?.source_label || "").trim();
 
   return (
     <div className="space-y-4">
@@ -155,7 +161,10 @@ export function SettingsAboutTab({
 
           {updateInfo?.asset_name && updateStatus === "available" && (
             <div className="flex items-center justify-between gap-3 rounded-[8px] border border-border bg-white/[0.02] px-3 py-1.5 text-[0.7rem] text-text-muted">
-              <span className="min-w-0 truncate">{updateInfo.asset_name}</span>
+              <span className="min-w-0 truncate">
+                {updateInfo.asset_name}
+                {sourceLabel && <span className="text-text-muted"> · 下载源 {sourceLabel}</span>}
+              </span>
               {formatBytes(updateInfo.asset_size) && (
                 <span className="shrink-0 font-mono">{formatBytes(updateInfo.asset_size)}</span>
               )}
@@ -180,11 +189,18 @@ export function SettingsAboutTab({
                   <span className="shrink-0 font-mono">{formatSpeedMBps(updateSpeedBps)}</span>
                 )}
               </div>
+              {sourceLabel && (
+                <div className="mt-1 text-[0.68rem] text-text-muted">
+                  当前下载源：<span className="font-semibold text-text-secondary">{sourceLabel}</span>
+                </div>
+              )}
               {updateProgressMessage && updateProgressMessage !== updatePhaseLabel && (
                 <div className="mt-1 text-[0.68rem] text-text-muted">{updateProgressMessage}</div>
               )}
             </div>
           )}
+
+          <AutoCheckUpdateRow />
 
           <div className="flex gap-2">
             <Button
@@ -241,6 +257,8 @@ export function SettingsAboutTab({
           </div>
         </div>
       </SettingGroup>
+
+      <CacheSettingsGroup />
 
       <Dialog open={proxyOpen} onOpenChange={setProxyOpen}>
         <DialogContent className="max-w-[460px]">
@@ -312,6 +330,29 @@ export function SettingsAboutTab({
               className="shrink-0 h-7 px-3 text-[0.68rem] font-bold rounded-lg bg-accent text-white hover:bg-accent-hover transition-colors active:scale-95 cursor-pointer"
             >
               前往 GitHub
+            </button>
+          </div>
+
+          {/* 作者抖音主页 */}
+          <div className="flex items-center justify-between gap-3 p-3 rounded-xl bg-white/[0.02] border border-white/[0.04] backdrop-blur-xl">
+            <div className="flex items-center gap-2.5 min-w-0">
+              <span className="flex h-5 w-5 shrink-0 items-center justify-center rounded-md bg-accent text-[0.62rem] font-black text-white">
+                抖
+              </span>
+              <div className="min-w-0">
+                <div className="text-[0.78rem] font-bold text-text">作者抖音主页</div>
+                <div className="text-[0.68rem] text-text-muted mt-0.5 truncate">
+                  抖音号 ys1412 · 关注作者看更新动态
+                </div>
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={() => void openExternalUrl("https://www.douyin.com/user/MS4wLjABAAAAeJ9hryRbUInHbd5lKKjgsAVlhVxyKKUAYfuq8SufwRI")}
+              className="flex shrink-0 items-center gap-1 h-7 px-3 text-[0.68rem] font-bold rounded-lg bg-accent text-white hover:bg-accent-hover transition-colors active:scale-95 cursor-pointer"
+            >
+              抖音主页
+              <ExternalLink className="h-3 w-3" />
             </button>
           </div>
 

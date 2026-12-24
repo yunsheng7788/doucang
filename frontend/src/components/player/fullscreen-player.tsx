@@ -26,12 +26,21 @@ import { usePlayerProgressLoop } from "./use-player-progress-loop";
 import {
   collectVideoMedia,
   collectVideoQualityOptions,
+  getMediaKind,
   getMediaProxyType,
+  getNoteText,
+  getNoteTitle,
   getVideoBgmUrl,
   isVideoLikeMedia,
   shouldUseSeparateBgmForVideo,
   type VideoMediaItem,
 } from "@/lib/video-media";
+import {
+  getPlaybackSettings,
+  persistVolume,
+  pickDefaultQualityKey,
+  readInitialVolume,
+} from "@/lib/preferences";
 import { PlayerDescription } from "./player-description";
 import { PlayerPlaybackBar } from "./player-playback-bar";
 import { AuthorInfo } from "./player-info";
@@ -64,26 +73,8 @@ import {
 import { pauseAllMediaElements } from "@/lib/media-arbiter";
 
 const AUTO_PLAY_NEXT_VIDEO_STORAGE_KEY = "player_auto_play_next_video";
-const PLAYER_VOLUME_STORAGE_KEY = "player_volume";
-const PLAYER_MUTED_STORAGE_KEY = "player_muted";
 const PLAYER_PLAYBACK_RATE_STORAGE_KEY = "player_playback_rate";
 const IMAGE_PROGRESS_INTERVAL_MS = 50;
-
-function clampPlayerVolume(value: number) {
-  if (!Number.isFinite(value)) return 100;
-  return Math.max(0, Math.min(100, Math.round(value)));
-}
-
-function readStoredPlayerVolume(): number {
-  const rawValue = readString(PLAYER_VOLUME_STORAGE_KEY, "");
-  if (rawValue.trim() === "") return 100;
-  const value = Number(rawValue);
-  return Number.isFinite(value) ? clampPlayerVolume(value) : 100;
-}
-
-function readStoredPlayerMuted(): boolean {
-  return readBoolean(PLAYER_MUTED_STORAGE_KEY, false);
-}
 
 function normalizeStoredPlaybackRate(value: number): number {
   if (!Number.isFinite(value)) return 1;
@@ -92,10 +83,6 @@ function normalizeStoredPlaybackRate(value: number): number {
 
 function readStoredPlayerPlaybackRate(): number {
   return normalizeStoredPlaybackRate(Number(readString(PLAYER_PLAYBACK_RATE_STORAGE_KEY, "")));
-}
-
-function readStoredAutoPlayNextVideo(): boolean {
-  return readBoolean(AUTO_PLAY_NEXT_VIDEO_STORAGE_KEY, false);
 }
 
 function buildAudioDownloadVideo(video: VideoInfo, audioUrl: string): VideoInfo {
@@ -163,8 +150,8 @@ export function FullscreenPlayer({
   const [favorited, setFavorited] = useState(false);
   const [relationHydrating, setRelationHydrating] = useState(false);
   const [relationSubmitting, setRelationSubmitting] = useState<"like" | "collect" | null>(null);
-  const [volume, setVolume] = useState(readStoredPlayerVolume);
-  const [muted, setMuted] = useState(readStoredPlayerMuted);
+  const [volume, setVolume] = useState(() => readInitialVolume().volume);
+  const [muted, setMuted] = useState(() => readInitialVolume().muted);
   const [playbackRate, setPlaybackRate] = useState(readStoredPlayerPlaybackRate);
   const [selectedQualityKey, setSelectedQualityKey] = useState("auto");
   const [fallbackUrl, setFallbackUrl] = useState("");
@@ -178,7 +165,9 @@ export function FullscreenPlayer({
   const [reloadKey, setReloadKey] = useState(0);
   const [downloadSubmitting, setDownloadSubmitting] = useState(false);
   const [bgmDownloadSubmitting, setBgmDownloadSubmitting] = useState(false);
-  const [autoPlayNextVideo, setAutoPlayNextVideo] = useState(readStoredAutoPlayNextVideo);
+  const [autoPlayNextVideo, setAutoPlayNextVideo] = useState(
+    () => getPlaybackSettings().autoPlayNext
+  );
 
   const [videoOverrides, setVideoOverrides] = useState<Record<string, VideoInfo>>({});
   const [navigationNotice, setNavigationNotice] = useState("");
@@ -188,7 +177,9 @@ export function FullscreenPlayer({
   const bgmRef = useRef<HTMLAudioElement>(null);
   const loadMoreRequestedForLength = useRef(0);
   const imageAdvanceQueued = useRef(false);
-  const desiredPlayingRef = useRef(true);
+  const desiredPlayingRef = useRef(getPlaybackSettings().autoPlay);
+  // 用户手动选过清晰度的作品标识，默认清晰度不再覆盖
+  const manualQualityRef = useRef("");
   const playingRef = useRef(false);
   const playbackRateRef = useRef(playbackRate);
   const mediaSwitchingRef = useRef(false);
@@ -286,16 +277,16 @@ export function FullscreenPlayer({
       musicUrl &&
       shouldUseSeparateBgmForVideo(currentMedia, currentVideo)
   );
-  const shouldAutoPlayCurrentMedia = open && (desiredPlayingRef.current || isOpeningRender);
+  const mediaKind = getMediaKind(currentVideo);
+  const noteText = mediaKind === "note" ? getNoteText(currentVideo) : "";
+  const noteTitle = mediaKind === "note" ? getNoteTitle(currentVideo) : "";
+  const shouldAutoPlayCurrentMedia =
+    open && (desiredPlayingRef.current || (isOpeningRender && getPlaybackSettings().autoPlay));
   const showQualityControl = currentMedia?.type === "video";
 
   useEffect(() => {
-    writeString(PLAYER_VOLUME_STORAGE_KEY, String(clampPlayerVolume(volume)));
-  }, [volume]);
-
-  useEffect(() => {
-    writeBoolean(PLAYER_MUTED_STORAGE_KEY, muted);
-  }, [muted]);
+    persistVolume(volume, muted);
+  }, [volume, muted]);
 
   useEffect(() => {
     writeString(PLAYER_PLAYBACK_RATE_STORAGE_KEY, String(normalizeStoredPlaybackRate(playbackRate)));
@@ -830,7 +821,10 @@ export function FullscreenPlayer({
     effectiveVolume,
     shouldUseBgmForCurrentMedia,
     selectedQualityKey,
-    setSelectedQualityKey,
+    setSelectedQualityKey: (value: React.SetStateAction<string>) => {
+      manualQualityRef.current = `${currentVideo?.aweme_id || ""}::${currentMedia?.url || ""}`;
+      setSelectedQualityKey(value);
+    },
     qualityOptions,
     videoRef,
     bgmRef,
@@ -1229,7 +1223,12 @@ export function FullscreenPlayer({
       Math.max(initialMediaIndex, 0),
       Math.max(initialMediaCount - 1, 0)
     );
-    desiredPlayingRef.current = true;
+    const playbackSettings = getPlaybackSettings();
+    desiredPlayingRef.current = playbackSettings.autoPlay;
+    const initialVolume = readInitialVolume();
+    setVolume(initialVolume.volume);
+    setMuted(initialVolume.muted);
+    setAutoPlayNextVideo(playbackSettings.autoPlayNext);
     mediaSwitchingRef.current = false;
     setCurrentIndex(safeIndex);
     setMediaTransition({ index: safeMediaIndex, direction: 0 });
@@ -1294,20 +1293,26 @@ export function FullscreenPlayer({
 
   useEffect(() => {
     pendingQualitySeekRef.current = null;
-    setSelectedQualityKey("auto");
     setFallbackUrl("");
     setMediaErrorDetail("");
     triedUrlsRef.current = new Set();
   }, [currentMedia?.url, currentVideo?.aweme_id, mediaIndex]);
 
+  // 默认清晰度（设置-播放设置）：切作品时按偏好挑档；用户手动选过则不覆盖。
+  // 详情刷新后 qualityOptions 变多时也会重新挑（手动选择除外）。
   useEffect(() => {
+    const identity = `${currentVideo?.aweme_id || ""}::${currentMedia?.url || ""}`;
+    if (manualQualityRef.current === identity) return;
     if (qualityOptions.length === 0) {
       if (selectedQualityKey !== "auto") setSelectedQualityKey("auto");
       return;
     }
-    if (qualityOptions.some((option) => option.key === selectedQualityKey)) return;
-    setSelectedQualityKey("auto");
-  }, [qualityOptions, selectedQualityKey]);
+    const preferred = pickDefaultQualityKey(
+      qualityOptions,
+      getPlaybackSettings().defaultQuality
+    );
+    if (preferred !== selectedQualityKey) setSelectedQualityKey(preferred);
+  }, [qualityOptions, selectedQualityKey, currentMedia?.url, currentVideo?.aweme_id]);
 
   useEffect(() => {
     autoRetryCountRef.current = 0;
@@ -1556,6 +1561,12 @@ export function FullscreenPlayer({
             showLoadStatus={showLoadStatus}
             navigationNotice={navigationNotice}
             errorDetail={mediaErrorDetail}
+            mediaKind={mediaKind}
+            mediaIndex={activeMediaIndex}
+            mediaCount={mediaItems.length}
+            noteTitle={noteTitle}
+            noteText={noteText}
+            hasBgm={Boolean(musicUrl)}
             setVideoElementRef={setVideoElementRef}
             surfaceHitRef={surfaceHitRef}
             handleSurfacePointerDown={handleSurfacePointerDown}

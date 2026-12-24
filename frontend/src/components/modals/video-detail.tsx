@@ -20,6 +20,8 @@ import { cn, formatNumber, formatTime } from "@/lib/utils";
 import { copyTextToClipboard, mediaProxyUrl, type VideoInfo } from "@/lib/tauri";
 import { VideoWriteButtons } from "@/components/v12/shared";
 import { CommentSection } from "@/components/v12/comment-tools";
+import { EmojiText } from "@/lib/emoji-text";
+import { getMediaKind, getNoteText, getNoteTitle } from "@/lib/video-media";
 import {
   collectVideoMedia,
   getMediaProxyType,
@@ -233,8 +235,22 @@ export function VideoDetailModal({ video, open, onOpenChange, onDownload }: Vide
                 )}
 
                 <p className="text-[0.78rem] leading-relaxed text-text-secondary break-words select-text">
-                  {video.desc}
+                  <EmojiText text={video.desc} />
                 </p>
+                {getMediaKind(video) === "note" && (getNoteTitle(video) || getNoteText(video)) && (
+                  <div className="rounded-xl border border-border/60 bg-surface-raised/50 px-3 py-2.5">
+                    {getNoteTitle(video) && (
+                      <div className="mb-1 text-[0.82rem] font-bold text-text">
+                        <EmojiText text={getNoteTitle(video)} />
+                      </div>
+                    )}
+                    {getNoteText(video) && (
+                      <p className="whitespace-pre-wrap break-words text-[0.78rem] leading-relaxed text-text-secondary select-text">
+                        <EmojiText text={getNoteText(video)} />
+                      </p>
+                    )}
+                  </div>
+                )}
 
                 <VideoWriteButtons video={video} />
 

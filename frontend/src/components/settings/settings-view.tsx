@@ -220,6 +220,7 @@ export function SettingsView() {
   const updateProgressStatus = useUpdateStore((s) => s.progressStatus);
   const updateProgressMessage = useUpdateStore((s) => s.progressMessage);
   const updateCanRestart = useUpdateStore((s) => s.canRestart);
+  const updateSourceLabel = useUpdateStore((s) => s.sourceLabel);
 
   const cleanup = useCallback(() => {
     if (countdownRef.current) {
@@ -1041,13 +1042,13 @@ export function SettingsView() {
       if (result.has_update) {
         if (result.manual_only) {
           store.setStatus("manual_only");
-          store.setInfo({ version: result.version, current_version: result.current_version, notes: result.notes, manual_only: true, html_url: result.html_url });
+          store.setInfo({ version: result.version, current_version: result.current_version, notes: result.notes, manual_only: true, html_url: result.html_url, source_label: result.source_label });
           store.setCanRestart(false);
           store.setMessage("发现新版本，但自动更新服务暂不可用");
           return;
         }
         store.setStatus("available");
-        store.setInfo({ version: result.version, current_version: result.current_version, notes: result.notes, asset_name: result.asset_name, asset_size: result.asset_size, asset_digest: result.asset_digest, install_mode: result.install_mode, portable: result.portable });
+        store.setInfo({ version: result.version, current_version: result.current_version, notes: result.notes, asset_name: result.asset_name, asset_size: result.asset_size, asset_digest: result.asset_digest, install_mode: result.install_mode, portable: result.portable, source_label: result.source_label });
         store.setCanRestart(false);
         store.setMessage(`发现新版本 ${result.version || ""}`.trim());
       } else {
@@ -1069,6 +1070,7 @@ export function SettingsView() {
         total: p.total,
         status: p.status,
         message: p.message,
+        source_label: p.source_label,
       }));
       if (!result.success) throw new Error(result.message || "更新下载失败");
       const autoClosing = result.message.includes("自动关闭");
@@ -1240,7 +1242,7 @@ export function SettingsView() {
               )}
               {activeTab === "mcp" && <SettingsMcpTab />}
               {activeTab === "selfcheck" && <SettingsSelfcheckTab />}
-              {activeTab === "about" && (<SettingsAboutTab appVersion={appVersion} updateStatus={updateStatus} updateMessage={updateMessage} updateInfo={updateInfo} updateProgress={updateProgress} updateDownloadedBytes={updateDownloadedBytes} updateTotalBytes={updateTotalBytes} updateSpeedBps={updateSpeedBps} updateProgressStatus={updateProgressStatus} updateProgressMessage={updateProgressMessage} updateCanRestart={updateCanRestart} handleCheckUpdate={handleCheckUpdate} handleDownloadUpdate={handleDownloadUpdate} handleRestart={handleRestart} updateProxy={updateProxy} savingProxy={savingProxy} handleSaveUpdateProxy={handleSaveUpdateProxy} />)}
+              {activeTab === "about" && (<SettingsAboutTab appVersion={appVersion} updateStatus={updateStatus} updateMessage={updateMessage} updateInfo={updateInfo} updateProgress={updateProgress} updateDownloadedBytes={updateDownloadedBytes} updateTotalBytes={updateTotalBytes} updateSpeedBps={updateSpeedBps} updateProgressStatus={updateProgressStatus} updateProgressMessage={updateProgressMessage} updateCanRestart={updateCanRestart} updateSourceLabel={updateSourceLabel} handleCheckUpdate={handleCheckUpdate} handleDownloadUpdate={handleDownloadUpdate} handleRestart={handleRestart} updateProxy={updateProxy} savingProxy={savingProxy} handleSaveUpdateProxy={handleSaveUpdateProxy} />)}
             </motion.div>
           </AnimatePresence>
         </div>

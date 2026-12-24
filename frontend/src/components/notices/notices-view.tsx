@@ -11,6 +11,7 @@ import { cn } from "@/lib/utils";
 import { useAppStore } from "@/stores/app-store";
 import { useSearchStore } from "@/stores/search-store";
 import { NOTICE_REFRESH_OPTIONS, runNoticeAutomation } from "@/hooks/use-global-notice-monitor";
+import { EmojiText } from "@/lib/emoji-text";
 
 // 通知类型 → 图标/配色/短标签（实测 notice_list_v2 的 type 值）。
 const TYPE_META: Record<number, { icon: React.ElementType; tone: string; chip: string; tag: string }> = {
@@ -160,12 +161,12 @@ function NoticeCard({
         </div>
         {notice.content && notice.content !== notice.comment_text && (
           <p className={cn("mt-0.5 line-clamp-2 text-[0.78rem] leading-snug text-text", !notice.has_read && "font-medium")}>
-            {notice.content}
+            <EmojiText text={notice.content} />
           </p>
         )}
         {notice.comment_text && (
           <p className="mt-0.5 truncate rounded-[var(--radius-sm)] bg-surface-raised/60 px-1.5 py-0.5 text-[0.7rem] text-text-secondary">
-            “{notice.comment_text}”
+            “<EmojiText text={notice.comment_text} />”
           </p>
         )}
         {notice.users.length > 1 && (

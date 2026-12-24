@@ -364,6 +364,8 @@ export interface Conversation {
   /** 单聊/群聊语义（后端 chat_type 优先，旧后端按 type/成员数兜底） */
   chat_type: "single" | "group"; is_group: boolean;
   group_name: string; member_count: number; display_name: string;
+  /** 备注名（v1.4.0）：列表优先显示备注，其次 display_name/昵称；无备注为空串 */
+  remark_name: string;
   /** 群成员头像（群头像缺失时拼宫格，v1.3.4） */
   member_avatars: string[];
   /** 免打扰/屏蔽：未读不计角标、列表灰点（v1.3.4） */
@@ -381,6 +383,8 @@ export interface ChatMessage {
   sender_uid: string; sender_sec_uid: string; is_self: boolean; create_time: number;
   /** 发送者昵称头像（气泡旁头像+群聊昵称，v1.3.4） */
   sender_nickname: string; sender_avatar: string;
+  /** 表情图片映射（[黑脸] 等 -> 图片 URL），图片优先于 Unicode */
+  emoji_images: unknown;
   media: ChatMessageMedia | null; aweme_id: string; aweme_url: string; raw: Rec;
 }
 export async function getConversations(): Promise<{ items: Conversation[]; unreadTotal: number }> {
@@ -397,9 +401,12 @@ export async function getConversations(): Promise<{ items: Conversation[]; unrea
       && (bool(r.is_group) || num(r.conversation_type ?? r.type, 1) === 2
         || memberCount > 2));
     const rawName = str(r.nickname) || str(u.nickname);
+    // 备注优先：后端 remark_name/remark/alias 等字段防御式兼容（单聊为主，群聊也认）
+    const remarkName = str(r.remark_name) || str(r.remark) || str(r.alias)
+      || str(r.remarkName) || str(u.remark_name) || str(u.remark) || str(u.alias);
     // group_name 只认后端显式字段；无群名时 display_name 兜底，不编造
     const groupName = str(r.group_name);
-    const displayName = str(r.display_name) || (isGroup
+    const displayName = remarkName || str(r.display_name) || (isGroup
       ? groupName || rawName
         || (memberCount > 2 ? `群聊（${memberCount}人）` : "未命名群聊")
       : rawName || "抖音用户");
@@ -413,16 +420,18 @@ export async function getConversations(): Promise<{ items: Conversation[]; unrea
       uid: str(r.uid) || str(u.uid),
       sec_uid: peerSecUid,
       peer_sec_uid: peerSecUid,
-      nickname: displayName,
+      nickname: rawName || displayName,
       chat_type: isGroup ? "group" as const : "single" as const,
       is_group: isGroup,
       group_name: groupName,
       member_count: memberCount,
       display_name: displayName,
+      remark_name: remarkName,
       avatar: str(r.avatar) || str(r.avatar_thumb) || str(u.avatar_thumb) || str(u.avatar),
       member_avatars: (Array.isArray(r.member_avatars) ? r.member_avatars : [])
         .map((a: unknown) => str(a)).filter(Boolean).slice(0, 9),
-      is_muted: bool(r.is_muted ?? r.muted ?? r.is_mute),
+      // 免打扰：is_muted/muted/mute/is_mute/dnd 任意字段，数字非 0 也算
+      is_muted: bool(r.is_muted ?? r.muted ?? r.mute ?? r.is_mute ?? r.dnd ?? r.do_not_disturb),
       last_message: str(r.last_message_text) || str(last.text) || str(last.content) ||
         (typeof r.last_message === "string" ? r.last_message : ""),
       last_time: toMs(r.last_time ?? r.update_time ?? last.create_time),
@@ -469,6 +478,7 @@ function normChatMessage(r: Rec, i: number, selfUid: string): ChatMessage {
     sender_nickname: str(r.sender_nickname) || str(asRec(r.sender).nickname),
     sender_avatar: str(r.sender_avatar) || str(asRec(r.sender).avatar)
       || str(asRec(r.sender).avatar_thumb),
+    emoji_images: r.emoji_images ?? r.emoji_map ?? r.emojis ?? null,
     is_self: bool(r.is_self ?? r.from_me ?? r.is_me) || (Boolean(selfUid) && sender === selfUid),
     create_time: toMs(r.create_time ?? r.time ?? r.timestamp),
     media: normChatMedia(r.media),
@@ -701,4 +711,81 @@ export async function exportCommentsCsv(awemeId: string): Promise<string> {
     return "CSV 已开始下载";
   }
   return str(data.message) || (data.path ? `已导出到 ${str(data.path)}` : "导出完成");
+}
+
+// ── 缓存清理（v1.4.0）：后端接口防御式调用 ──
+// 约定优先 GET /api/app/cache/stats、POST /api/app/cache/clear；
+// 旧后端无此接口时依次尝试备选路径，全部失败则抛错由界面提示，不假装成功。
+export interface CacheStats {
+  totalBytes: number;
+  /** 分类明细（后端有才显示）：名称 -> 字节 */
+  items: Array<{ name: string; bytes: number }>;
+  raw: Rec;
+}
+
+function pickBytes(rec: Rec): number {
+  for (const key of [
+    "total_bytes", "cache_bytes", "size_bytes", "bytes", "total_size",
+    "cache_size", "size", "total",
+  ]) {
+    const value = num(rec[key], -1);
+    if (value >= 0) return value;
+  }
+  return -1;
+}
+
+function normCacheStats(data: Rec): CacheStats {
+  const root = asRec(data.data && typeof data.data === "object" ? data.data : data);
+  const items: Array<{ name: string; bytes: number }> = [];
+  const rawItems = root.items ?? root.categories ?? root.breakdown ?? root.details;
+  if (Array.isArray(rawItems)) {
+    for (const item of rawItems) {
+      const rec = asRec(item);
+      const bytes = pickBytes(rec);
+      const name = str(rec.name) || str(rec.label) || str(rec.key) || str(rec.type);
+      if (name && bytes >= 0) items.push({ name, bytes });
+    }
+  } else if (rawItems && typeof rawItems === "object") {
+    for (const [name, value] of Object.entries(rawItems as Rec)) {
+      const bytes = typeof value === "number" ? value : pickBytes(asRec(value));
+      if (bytes >= 0) items.push({ name, bytes });
+    }
+  }
+  let totalBytes = pickBytes(root);
+  if (totalBytes < 0) totalBytes = items.reduce((sum, item) => sum + item.bytes, 0);
+  return { totalBytes, items, raw: data };
+}
+
+export async function getCacheStats(): Promise<CacheStats> {
+  let lastError: unknown = null;
+  for (const path of ["/api/app/cache/stats", "/api/app/cache"]) {
+    try {
+      return normCacheStats(await apiGet(path));
+    } catch (error) {
+      lastError = error;
+    }
+  }
+  throw lastError instanceof Error ? lastError : new Error("后端暂未提供缓存统计接口");
+}
+
+export async function clearCache(): Promise<{ message: string; freedBytes: number; raw: Rec }> {
+  let lastError: unknown = null;
+  for (const path of ["/api/app/cache/clear", "/api/app/cache/clean"]) {
+    try {
+      const data = await apiPost(path, {});
+      const root = asRec(data.data && typeof data.data === "object" ? data.data : data);
+      const freed = num(
+        root.freed_bytes ?? root.cleared_bytes ?? root.released_bytes ?? root.freed ?? -1,
+        -1
+      );
+      return {
+        message: str(data.message) || str(root.message) || "缓存已清理",
+        freedBytes: freed >= 0 ? freed : 0,
+        raw: data,
+      };
+    } catch (error) {
+      lastError = error;
+    }
+  }
+  throw lastError instanceof Error ? lastError : new Error("后端暂未提供缓存清理接口");
 }

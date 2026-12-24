@@ -8,7 +8,8 @@ import { VideoCover } from "@/components/media/video-cover";
 import { cancelVideoPrewarm, prewarmVideoForPlayback } from "@/lib/media-prewarm";
 import { cn, formatDuration, formatTime } from "@/lib/utils";
 import { mediaProxyUrl, type VideoInfo } from "@/lib/tauri";
-import { getVideoDurationSeconds } from "@/lib/video-media";
+import { getMediaKind, getVideoDurationSeconds } from "@/lib/video-media";
+import { EmojiText } from "@/lib/emoji-text";
 
 interface VideoCardProps {
   video: VideoInfo;
@@ -78,7 +79,12 @@ export function VideoCard({
   const authorLabel = video.author?.nickname ? `@${video.author.nickname}` : "";
   const authorAvatar = video.author?.avatar_thumb || video.author?.avatar_medium;
   const durationSeconds = getVideoDurationSeconds(video);
-  const durationLabel = durationSeconds > 0 ? formatDuration(durationSeconds) : "";
+  const mediaKind = getMediaKind(video);
+  // 图集/图文没有视频时长，卡片右上标识已显示张数，不再叠时长
+  const durationLabel =
+    durationSeconds > 0 && mediaKind !== "images" && mediaKind !== "note"
+      ? formatDuration(durationSeconds)
+      : "";
   const authorMeta = authorLabel || formatTime(video.create_time);
   const actionButtonClass =
     "flex h-7 w-7 items-center justify-center rounded-full text-white/82 transition-[background-color,color,transform,opacity] duration-[var(--duration-fast)] hover:bg-white/18 hover:text-white active:scale-[0.94] disabled:cursor-default disabled:opacity-45";
@@ -157,7 +163,7 @@ export function VideoCard({
 
       <div className="pointer-events-none absolute inset-x-0 bottom-0 z-10 bg-gradient-to-t from-black/90 via-black/58 to-transparent px-3 pb-3 pt-24 text-white">
         <p className="mb-3 break-words pr-10 text-[0.83rem] font-medium leading-[1.35] text-white drop-shadow-[0_1px_8px_rgba(0,0,0,0.7)] line-clamp-3">
-          {video.desc || "无文案"}
+          <EmojiText text={video.desc || "无文案"} />
         </p>
 
         <div className="flex items-end justify-between gap-2">

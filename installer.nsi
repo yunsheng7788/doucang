@@ -13,7 +13,7 @@ Unicode True
   !define OUT_FILE "DouCang-Setup.exe"
 !endif
 !define APP_NAME "抖藏 DouCang"
-!define APP_VERSION "1.3.4"
+!define APP_VERSION "1.4.0"
 !define PUBLISHER "yunsheng7788"
 !define UNINST_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\DouCang"
 
@@ -54,7 +54,12 @@ VIAddVersionKey "LegalCopyright" "非商用许可 · 仅供个人下载交流学
 Section "抖藏 DouCang 主程序（必选）" SecMain
   SectionIn RO
   SetOutPath "$INSTDIR"
-  ; 覆盖安装/升级只换主程序，data 配置与 downloads 下载不动
+  ; 覆盖安装/升级只换主程序，data 配置与 downloads 下载不动；
+  ; 顺手清掉内置更新残留，根目录保持只有两个 exe
+  Delete "$INSTDIR\DouCang.old.exe"
+  Delete "$INSTDIR\DouCang.new.exe"
+  Delete "$INSTDIR\DouCang.new.exe.part"
+  Delete "$INSTDIR\doucang-updater.bat"
   File "/oname=DouCang.exe" "${EXE_PATH}"
   ; 配置与下载目录预建好，根目录保持只有两个 exe
   CreateDirectory "$INSTDIR\data"
@@ -90,7 +95,9 @@ SectionEnd
 Section "Uninstall"
   ; 先删程序与快捷方式
   Delete "$INSTDIR\DouCang.exe"
+  Delete "$INSTDIR\DouCang.old.exe"
   Delete "$INSTDIR\DouCang.new.exe"
+  Delete "$INSTDIR\DouCang.new.exe.part"
   Delete "$INSTDIR\doucang-updater.bat"
   Delete "$DESKTOP\抖藏 DouCang.lnk"
   RMDir /r "$SMPROGRAMS\抖藏 DouCang"

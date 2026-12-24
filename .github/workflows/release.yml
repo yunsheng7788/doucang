@@ -13,17 +13,46 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+          # 固定 x64：产物为 x64 单 exe，win-arm64 靠系统兼容层运行；
+          # 不让构建环境探测/混入 arm64 依赖（曾致 arm64 启动报错）
+          architecture: "x64"
       - name: 安装打包工具
         run: pip install pyinstaller pywebview cryptography
       - name: 安装可选依赖 pilk（私信 SILK 语音解码，失败不阻断构建）
         continue-on-error: true
         run: pip install pilk
+      - name: 剥离旧资源（qq-group/wechat-pay 已无引用，不进 exe）
+        shell: pwsh
+        run: |
+          Remove-Item -Force -ErrorAction SilentlyContinue dist/qq-group.jpg
+          Remove-Item -Force -ErrorAction SilentlyContinue dist/wechat-pay.png
+      # onefile 单 exe：内置更新靠单文件替换、安装布局 DouCang.exe+
+      # uninstall.exe+data+downloads，onedir 会破坏这两点，故保留
+      # onefile；退出临时目录 Warning 靠更新器清理子进程环境变量 +
+      # 启动清理过期 _MEI 目录缓解。--collect-all webview +
+      # winforms/edgechromium 隐藏导入补齐 pywebview 依赖；
+      # 排除非 Windows 平台模块，避免打包期探测其它架构/平台。
+      # 静态资源 dist/ 与 assets/ 全部 --add-data 内嵌，不散落根目录。
       - name: 打包便携版 exe（界面已构建在 dist/，无需 Node）
         run: >
           pyinstaller --noconfirm --noconsole --onefile --name DouCang --icon assets/icon.ico
-          --distpath dist-exe --add-data "dist;dist"
+          --distpath dist-exe --add-data "dist;dist" --add-data "assets;assets"
+          --collect-all webview
+          --hidden-import webview.platforms.winforms
+          --hidden-import webview.platforms.edgechromium
+          --exclude-module webview.platforms.cocoa
+          --exclude-module webview.platforms.gtk
+          --exclude-module webview.platforms.qt
+          --exclude-module webview.platforms.android
           --hidden-import signing.abogus --hidden-import signing.xbogus
-          --hidden-import signing.websign --hidden-import signing.sm3 --hidden-import capture_proxy --hidden-import features_v120 --hidden-import dm_v130 --hidden-import selfcheck_v132 --hidden-import updater_v133 desktop.py
+          --hidden-import signing.websign --hidden-import signing.sm3 --hidden-import features_v120 --hidden-import dm_v130 --hidden-import selfcheck_v132 --hidden-import updater_v133 desktop.py
+      - name: 构建冒烟（无头 --selftest：导入/界面文件/更新源，查退出码）
+        shell: pwsh
+        run: |
+          if (-not (Test-Path "dist-exe/DouCang.exe")) { throw "DouCang.exe 未生成" }
+          $p = Start-Process -FilePath "dist-exe/DouCang.exe" -ArgumentList "--selftest" -Wait -PassThru -NoNewWindow
+          Write-Host "selftest exit code: $($p.ExitCode)"
+          if ($p.ExitCode -ne 0) { throw "冒烟检查失败（退出码 $($p.ExitCode)），exe 可能缺 pywebview 等依赖" }
       - name: 打包安装包 DouCang-Setup.exe（NSIS，根目录 exe+uninstall 并排，配置进 data）
         shell: pwsh
         run: |

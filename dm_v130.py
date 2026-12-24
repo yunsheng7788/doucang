@@ -780,18 +780,33 @@ def _chat_type(conv_type_raw, conv_id, participant_count):
     return "single", "default"
 
 
-def _is_muted(core):
-    """会话免打扰/屏蔽判定（v1.3.4），返回 (muted, source)。
+# metadata ext JSON 里显式为真才算免打扰：键名出现不算数。
+# v1.3.4 误判根因：旧判定对 metadata/core 全部字符串做子串匹配，
+# 只要 ext JSON 带 "is_mute":0 / "no_disturb":false 这类默认字段
+# （几乎每个会话都下发），含 "is_mute" 子串就被判免打扰+灰点，
+# 未读也被排除出角标。v1.4.0 只认显式真值（1/true/"1"），
+# 裸文本「免打扰」字样（群名/文案里也可能有）不再作证据。
+_MUTE_JSON_TRUE = re.compile(
+    r'"(?:is_mute|mute|is_muted|no_disturb|is_no_disturb|disturb|'
+    r'is_shield|shield)"\s*:\s*(?:1|true|"1"|"true")(?![0-9])',
+    re.IGNORECASE)
 
-    setting(51) 已知字段：read_index=5、read_index_v2=14、
-    read_badge_count=16、conv_unread_union=31；其前布尔位按字节 IM
-    会话设置惯例为 is_top=2、is_mute=3、is_block=4。另扫 metadata
-    字符串里的 mute/disturb/shield 标记兜底。真实字段待本机验证，
-    source 透传供核对。"""
+
+def _is_muted(core):
+    """会话免打扰/屏蔽判定（v1.4.0 收紧），返回 (muted, source)。
+
+    setting(51) 字段（字节 IM ConversationSetting 协议事实，参考
+    cv-cat/DouYin_Spider 协议结构自写、未抄代码）：read_index=5、
+    read_index_v2=14、read_badge_count=16、conv_unread_union=31，
+    其前连续布尔位 is_top=2、is_mute=3、is_block=4。布尔位只认
+    恰好为 1：大于 1 的值说明该位实际是枚举/计数而非布尔，
+    不能当免打扰（防御字段语义漂移时整表误判）。
+    metadata(50) ext JSON 兜底只认显式真值，见 _MUTE_JSON_TRUE。
+    source 透传供本机核对。"""
     setting = pb_msg(core, 51)
-    if pb_int(setting, 3, 0):
+    if pb_int(setting, 3, 0) == 1:
         return True, "setting.is_mute(3)"
-    if pb_int(setting, 4, 0):
+    if pb_int(setting, 4, 0) == 1:
         return True, "setting.is_block(4)"
     metadata = pb_msg(core, 50)
     for node in (metadata, core):
@@ -799,14 +814,21 @@ def _is_muted(core):
             for v in value if isinstance(value, list) else [value]:
                 if isinstance(v, bytes):
                     v = v.decode("utf-8", "ignore")
-                if isinstance(v, str):
-                    low = v.lower()
-                    if any(k in low for k in ("\"mute\":1", "\"mute\":true",
-                                              "is_mute", "no_disturb",
-                                              "免打扰")):
-                        return True, "metadata.mute"
+                if isinstance(v, str) and _MUTE_JSON_TRUE.search(v):
+                    return True, "metadata.mute"
     return False, ""
 
+
+def _remark_of(row):
+    """好友备注：im/user/info 等用户对象里的备注字段（多命名防御）。
+    无备注返回空串，显示层回落昵称。"""
+    row = row or {}
+    for key in ("remark_name", "remark", "alias_name", "friend_remark",
+                "remarkName"):
+        v = row.get(key)
+        if isinstance(v, str) and v.strip():
+            return v.strip()
+    return ""
 
 def _group_avatar(core):
     """群头像：扫 core/metadata 里的图片 URL（排除成员块与最近消息，
@@ -917,9 +939,18 @@ def parse_conversations(data, self_uid="", self_sec_uid=""):
             "avatar": _group_avatar(core) if is_group else "",
             "participants": participants,
             "member_avatars": [],
-            # 免打扰/屏蔽：未读不计角标、列表灰点+免打扰图标（v1.3.4）
+            # 好友备注（_fill_nicknames 补齐）：display_name 备注优先，
+            # nickname 保持纯昵称；无备注 display_name=昵称（v1.4.0）
+            "remark": "",
+            "remark_name": "",
+            # 免打扰/屏蔽：未读不计角标、列表灰点+免打扰图标（v1.3.4，
+            # v1.4.0 收紧判定见 _is_muted；mute_debug 供本机核对字段）
             "is_muted": muted,
             "mute_source": mute_source,
+            "mute_debug": {
+                "setting_2": pb_int(pb_msg(core, 51), 2, 0),
+                "setting_3": pb_int(pb_msg(core, 51), 3, 0),
+                "setting_4": pb_int(pb_msg(core, 51), 4, 0)},
             "peer_sec_uid": peer.get("sec_uid", ""),
             "peer_uid": peer.get("uid", ""),
             "last_message": message_summary(last) if last else "",
@@ -981,7 +1012,9 @@ def _fill_nicknames(items, cookie):
                     secs.append(p["sec_uid"])
             continue
         sec = it.get("peer_sec_uid")
-        if sec and (not it.get("nickname") or not it.get("avatar")):
+        # 备注只在 im/user/info 里有：单聊一律查，不能因已有昵称跳过，
+        # 否则备注永远补不进来（v1.4.0）
+        if sec:
             secs.append(sec)
     info = _user_info_map(secs, cookie)
     if not info:
@@ -995,6 +1028,13 @@ def _fill_nicknames(items, cookie):
                     continue
                 if row.get("nickname"):
                     p["nickname"] = row["nickname"]
+                remark = _remark_of(row)
+                if remark:
+                    p["remark"] = remark
+                    p["remark_name"] = remark
+                    p["display_name"] = remark
+                elif row.get("nickname"):
+                    p["display_name"] = row["nickname"]
                 avatar = _row_avatar(row)
                 if avatar:
                     p["avatar"] = avatar
@@ -1007,7 +1047,13 @@ def _fill_nicknames(items, cookie):
             continue
         if row.get("nickname"):
             it["nickname"] = row["nickname"]
-            it["display_name"] = row["nickname"]
+        # 好友备注优先显示：display_name=备注（无备注=昵称），
+        # nickname 保留纯昵称供导出目录名/搜索；聊天标题认 display_name
+        remark = _remark_of(row)
+        it["remark"] = remark
+        it["remark_name"] = remark
+        it["display_name"] = remark or it.get("nickname") or \
+            it.get("display_name") or ""
         avatar = _row_avatar(row)
         if avatar:
             it["avatar"] = avatar
@@ -1023,6 +1069,9 @@ def _fill_sender_info(msgs, cookie):
     for m in msgs:
         row = info.get(m.get("sender_sec_uid") or "")
         m["sender_nickname"] = (row or {}).get("nickname") or ""
+        m["sender_remark"] = _remark_of(row)
+        m["sender_display_name"] = m["sender_remark"] or \
+            m["sender_nickname"]
         m["sender_avatar"] = _row_avatar(row) if row else ""
     return msgs
 
@@ -1038,7 +1087,8 @@ def conversations():
     for it in items:
         if not it["nickname"]:
             it["nickname"] = "未命名群聊" if it.get("is_group") else "未命名会话"
-            it["display_name"] = it["nickname"]
+            if not it.get("display_name"):  # 备注已填时不覆盖（v1.4.0）
+                it["display_name"] = it["nickname"]
     # 免打扰/屏蔽会话未读不计入角标总数（手机上屏蔽的群不扎眼，v1.3.4）
     unread_total = sum(max(0, it.get("unread_count") or 0) for it in items
                        if not it.get("is_muted"))

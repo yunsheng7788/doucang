@@ -161,6 +161,8 @@ export interface UpdateInfo {
   portable?: boolean;
   manual_only?: boolean;
   html_url?: string;
+  /** 当前下载源展示名（后端 source_label） */
+  source_label?: string;
 }
 
 interface UpdateState {
@@ -174,6 +176,8 @@ interface UpdateState {
   // 后端更新阶段：downloading / verifying / applying（旧后端无此字段时为空串）
   progressStatus: string;
   progressMessage: string;
+  /** 当前下载源（进度字段 source_label，防御式显示，空则不显示） */
+  sourceLabel: string;
   canRestart: boolean;
   setStatus: (status: UpdateStatus) => void;
   setMessage: (message: string | ((current: string) => string)) => void;
@@ -189,6 +193,8 @@ interface UpdateState {
     speedBps?: number | null;
     status?: string | null;
     message?: string | null;
+    source_label?: string | null;
+    source?: string | null;
   }) => void;
 }
 
@@ -212,6 +218,7 @@ export const useUpdateStore = create<UpdateState>((set) => ({
   speedBps: 0,
   progressStatus: "",
   progressMessage: "",
+  sourceLabel: "",
   canRestart: false,
   setStatus: (status) => set({ status }),
   setMessage: (message) =>
@@ -224,7 +231,7 @@ export const useUpdateStore = create<UpdateState>((set) => ({
       totalBytes: finiteBytes(info?.asset_size) || state.totalBytes,
     })),
   setCanRestart: (canRestart) => set({ canRestart }),
-  resetProgress: () => set((state) => ({ progress: 0, downloadedBytes: 0, totalBytes: finiteBytes(state.info?.asset_size), speedBps: 0, progressStatus: "", progressMessage: "" })),
+  resetProgress: () => set((state) => ({ progress: 0, downloadedBytes: 0, totalBytes: finiteBytes(state.info?.asset_size), speedBps: 0, progressStatus: "", progressMessage: "", sourceLabel: state.info?.source_label || "" })),
   setProgress: (payload) =>
     set((state) => {
       const downloadedBytes = Math.max(finiteBytes(payload.downloaded), state.downloadedBytes);
@@ -257,6 +264,12 @@ export const useUpdateStore = create<UpdateState>((set) => ({
         progressMessage: typeof payload.message === "string"
           ? payload.message
           : state.progressMessage,
+        sourceLabel:
+          typeof payload.source_label === "string" && payload.source_label
+            ? payload.source_label
+            : typeof payload.source === "string" && payload.source
+              ? payload.source
+              : state.sourceLabel,
       };
     }),
 }));

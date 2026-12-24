@@ -1,5 +1,12 @@
 import { AnimatePresence, motion } from "framer-motion";
-import { isVideoLikeMedia, type VideoMediaItem } from "@/lib/video-media";
+import { Images, Music2, NotebookText, Sparkles } from "lucide-react";
+import {
+  MEDIA_KIND_LABELS,
+  isVideoLikeMedia,
+  type MediaKind,
+  type VideoMediaItem,
+} from "@/lib/video-media";
+import { EmojiText } from "@/lib/emoji-text";
 import { PlayerStatus } from "./player-components";
 import { MediaOverlays } from "./player-overlays";
 import { mediaMotionVariants } from "./player-utils";
@@ -23,6 +30,13 @@ interface PlayerMediaStageProps {
   showLoadStatus: boolean;
   navigationNotice: string;
   errorDetail?: string;
+  /** 作品形态（v1.4.0）：决定标识/计数/图文正文展示 */
+  mediaKind?: MediaKind;
+  mediaIndex?: number;
+  mediaCount?: number;
+  noteTitle?: string;
+  noteText?: string;
+  hasBgm?: boolean;
 
   // Refs
   setVideoElementRef: (node: HTMLVideoElement | null) => void;
@@ -76,6 +90,12 @@ export function PlayerMediaStage({
   showLoadStatus,
   navigationNotice,
   errorDetail,
+  mediaKind = "video",
+  mediaIndex = 0,
+  mediaCount = 1,
+  noteTitle = "",
+  noteText = "",
+  hasBgm = false,
 
   setVideoElementRef,
   surfaceHitRef,
@@ -201,6 +221,58 @@ export function PlayerMediaStage({
         aria-label={playing ? "暂停" : "播放"}
         onClick={handleSurfaceClick}
       />
+
+      {/* 形态标识：图集/实况/图文与卡片标识一致；多图显示计数点 */}
+      {mediaKind !== "video" && currentMedia && (
+        <div className="pointer-events-none absolute left-3 top-14 z-20 flex items-center gap-1.5 rounded-full border border-white/15 bg-black/50 px-2.5 py-1 text-[0.68rem] font-semibold text-white backdrop-blur-md">
+          {mediaKind === "images" ? <Images className="h-3.5 w-3.5" />
+            : mediaKind === "note" ? <NotebookText className="h-3.5 w-3.5" />
+            : <Sparkles className="h-3.5 w-3.5" />}
+          <span>{MEDIA_KIND_LABELS[mediaKind]}</span>
+          {mediaCount > 1 && (
+            <span className="tabular-nums text-white/70">{mediaIndex + 1}/{mediaCount}</span>
+          )}
+          {hasBgm && (mediaKind === "images" || mediaKind === "note" || mediaKind === "live_photo") && (
+            <span className="flex items-center gap-0.5 text-white/70">
+              <Music2 className="h-3 w-3" /> BGM
+            </span>
+          )}
+        </div>
+      )}
+      {mediaCount > 1 && currentMedia && (
+        <div className="pointer-events-none absolute left-1/2 top-14 z-20 flex -translate-x-1/2 items-center gap-1">
+          {Array.from({ length: Math.min(mediaCount, 12) }).map((_, index) => (
+            <span
+              key={index}
+              className={
+                index === mediaIndex
+                  ? "h-1.5 w-4 rounded-full bg-white transition-all"
+                  : "h-1.5 w-1.5 rounded-full bg-white/40 transition-all"
+              }
+            />
+          ))}
+        </div>
+      )}
+
+      {/* 图文正文：按原形态在图片上叠加可滚动正文卡 */}
+      {mediaKind === "note" && (noteTitle || noteText) && (
+        <div
+          className="absolute bottom-32 left-3 z-20 max-h-[42%] w-[min(420px,calc(100%-1.5rem))] overflow-y-auto rounded-2xl border border-white/12 bg-black/55 px-4 py-3 text-white shadow-[0_14px_42px_rgba(0,0,0,0.35)] backdrop-blur-xl"
+          onClick={(event) => event.stopPropagation()}
+          onWheel={(event) => event.stopPropagation()}
+        >
+          {noteTitle && (
+            <div className="mb-1.5 text-[0.92rem] font-bold leading-snug">
+              <EmojiText text={noteTitle} />
+            </div>
+          )}
+          {noteText && (
+            <p className="whitespace-pre-wrap break-words text-[0.8rem] leading-relaxed text-white/88">
+              <EmojiText text={noteText} />
+            </p>
+          )}
+        </div>
+      )}
 
       <MediaOverlays
         loadState={loadState}

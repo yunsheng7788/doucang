@@ -25,6 +25,8 @@ export interface AppConfig {
   save_cover?: boolean;
   save_caption?: boolean;
   clipboard_watch?: boolean;
+  /** 启动自动检查更新（后端若支持则同步，前端以 localStorage 为准） */
+  auto_check_update?: boolean;
   proxy: string | null;
   ssl_verify?: boolean;
   cookie: string;
@@ -327,6 +329,11 @@ export interface VideoInfo {
   is_image: boolean;
   media_type: string;
   raw_media_type?: string | number | null;
+  /** 作品形态（v1.4.0 后端下发）：video 普通视频 / images 图集 / live_photo 实况 / note 图文；旧后端缺失时前端按旧字段推断 */
+  media_kind?: "video" | "images" | "live_photo" | "note" | string | null;
+  /** 图文作品正文/标题（后端字段名防御式兼容，见 normalizers） */
+  note_text?: string | null;
+  note_title?: string | null;
   status?: VideoStatus | null;
   bgm_url?: string | null;
   cover_url?: string | null;
@@ -451,6 +458,8 @@ export interface CommentInfo {
   status?: number;
   ip_label?: string;
   sticker_url?: string;
+  /** 表情图片映射（[玫瑰] 等表情码 -> 图片 URL），有则图片优先渲染 */
+  emoji_images?: Record<string, string> | Array<Record<string, unknown>> | null;
   audio_url?: string;
   audio_backup_url?: string;
   audio_duration?: number;

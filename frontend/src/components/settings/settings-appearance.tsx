@@ -7,6 +7,7 @@ import { cn } from "@/lib/utils";
 import type { ThemeMode, FontSizeMode } from "@/types";
 import type { SavingFields, SettingsField, SettingStatus } from "./settings-utils";
 import { SettingGroup } from "./settings-components";
+import { PlaybackSettingsGroup } from "./settings-extra";
 
 interface SettingsAppearanceTabProps {
   theme: ThemeMode;
@@ -63,6 +64,8 @@ export function SettingsAppearanceTab({
       </SettingGroup>
 
       <SkinPicker />
+
+      <PlaybackSettingsGroup />
 
       <SettingGroup icon={Type} label="字体大小" status={fieldStatus("font_size" as SettingsField)}>
         <div className="flex gap-1 p-1 rounded-[10px] bg-white/[0.02] border border-white/[0.04]">
