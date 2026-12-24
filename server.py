@@ -1382,7 +1382,7 @@ def remove_failed(aweme_id):
 
 
 # ---------- better-douyin 界面契约（contracts.ts 形状） ----------
-APP_VERSION = "1.2.0"
+APP_VERSION = "1.3.0"
 
 def _first_url(obj):
     if isinstance(obj, dict):
@@ -1775,6 +1775,15 @@ except Exception as _e:  # 模块缺失/损坏时不拖垮主功能，新接口�
     _f120 = None
     _f120_error = str(_e)
 
+# ---------- v1.3.0 私信媒体模块（会话/历史/媒体保存/导出/实时监听） ----------
+try:
+    import dm_v130 as _dm
+    _dm.init(globals())
+    _dm_error = ""
+except Exception as _e:  # 私信模块坏了只影响私信接口，不拖垮主功能
+    _dm = None
+    _dm_error = str(_e)
+
 # ---------- Web 服务 ----------
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"  # 本地 keep-alive，封面/接口复用连接
@@ -2128,6 +2137,13 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send_json({"items": get_library()})
             if path == "/api/tasks":
                 return self.send_json({"tasks": tasks})
+            if path.startswith("/api/app/messages/"):
+                if _dm is None:
+                    return self.fail(ValueError(
+                        "v1.3.0 私信模块不可用：" + _dm_error))
+                result = _dm.handle_get(path, query)
+                if result is not None:
+                    return self.send_json(result)
             if path.startswith("/api/app/"):
                 if _f120 is None:
                     return self.fail(ValueError(
@@ -2147,6 +2163,13 @@ class Handler(BaseHTTPRequestHandler):
             body = self.read_json()
             cfg = get_config()
             cookie = current_cookie(cfg)
+            if path.startswith("/api/app/messages/"):
+                if _dm is None:
+                    return self.fail(ValueError(
+                        "v1.3.0 私信模块不可用：" + _dm_error))
+                result = _dm.handle_post(path, body)
+                if result is not None:
+                    return self.send_json(result)
             if path.startswith("/api/app/"):
                 if _f120 is not None:
                     result = _f120.handle_post(path, body)

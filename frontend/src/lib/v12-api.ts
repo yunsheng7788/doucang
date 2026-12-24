@@ -314,21 +314,38 @@ export async function getNoticesV12(cursor?: string): Promise<{ items: NoticeRow
   };
 }
 export interface Conversation {
-  id: string; uid: string; sec_uid: string; nickname: string; avatar: string;
+  /** = conversation_id，保留 id 兼容旧调用方 */
+  id: string; conversation_id: string; conversation_short_id: string; conversation_type: number;
+  uid: string; sec_uid: string; peer_sec_uid: string; nickname: string; avatar: string;
   last_message: string; last_time: number; unread_count: number; raw: Rec;
 }
+export type ChatMessageKind = "text" | "image" | "video" | "voice" | "emoji" | "share" | "file" | "other";
+export interface ChatMessageMedia {
+  url: string; urls: string[]; cover: string; width: number; height: number;
+  duration_ms: number; file_name: string; size: number;
+}
 export interface ChatMessage {
-  id: string; text: string; sender_uid: string; is_self: boolean; create_time: number; type: string; raw: Rec;
+  id: string; server_message_id: string; index: string; message_type: string;
+  /** 兼容旧字段 = message_type */
+  type: string; kind: ChatMessageKind; text: string;
+  sender_uid: string; sender_sec_uid: string; is_self: boolean; create_time: number;
+  media: ChatMessageMedia | null; aweme_id: string; aweme_url: string; raw: Rec;
 }
 export async function getConversations(): Promise<Conversation[]> {
   const data = await apiGet("/api/app/messages/conversations");
   return pickItems(data, ["conversations"]).map((r) => {
     const u = asRec(r.user || r.peer || r.friend);
     const last = asRec(r.last_message);
+    const convId = str(r.conversation_id) || str(r.id) || str(r.conv_id) || str(u.sec_uid) || str(u.uid);
+    const peerSecUid = str(r.peer_sec_uid) || str(r.sec_uid) || str(u.sec_uid);
     return {
-      id: str(r.id) || str(r.conversation_id) || str(r.conv_id) || str(u.sec_uid) || str(u.uid),
+      id: convId,
+      conversation_id: convId,
+      conversation_short_id: str(r.conversation_short_id) || str(r.short_id),
+      conversation_type: num(r.conversation_type ?? r.type, 1),
       uid: str(r.uid) || str(u.uid),
-      sec_uid: str(r.sec_uid) || str(u.sec_uid),
+      sec_uid: peerSecUid,
+      peer_sec_uid: peerSecUid,
       nickname: str(r.nickname) || str(u.nickname) || "抖音用户",
       avatar: str(r.avatar) || str(r.avatar_thumb) || str(u.avatar_thumb) || str(u.avatar),
       last_message: str(r.last_message_text) || str(last.text) || str(last.content) ||
@@ -339,23 +356,138 @@ export async function getConversations(): Promise<Conversation[]> {
     };
   });
 }
-export async function getMessageHistory(conv: Conversation): Promise<ChatMessage[]> {
+const CHAT_KINDS: ChatMessageKind[] = ["text", "image", "video", "voice", "emoji", "share", "file", "other"];
+function normChatMedia(v: unknown): ChatMessageMedia | null {
+  if (!v || typeof v !== "object") return null;
+  const m = asRec(v);
+  const urls = (Array.isArray(m.urls) ? m.urls : []).map((u) => str(u)).filter(Boolean);
+  const url = str(m.url) || urls[0] || "";
+  const cover = str(m.cover) || str(m.cover_url);
+  if (!url && !cover && !str(m.file_name)) return null;
+  return {
+    url, urls: urls.length ? urls : url ? [url] : [], cover,
+    width: num(m.width), height: num(m.height),
+    duration_ms: num(m.duration_ms ?? (m.duration != null ? num(m.duration) * 1000 : 0)),
+    file_name: str(m.file_name) || str(m.filename) || str(m.name),
+    size: num(m.size ?? m.file_size),
+  };
+}
+function normChatMessage(r: Rec, i: number, selfUid: string): ChatMessage {
+  const sender = str(r.sender_uid) || str(r.from_uid) || str(asRec(r.sender).uid);
+  const text = str(r.text) || str(r.content) || str(r.message);
+  const rawKind = str(r.kind).toLowerCase() as ChatMessageKind;
+  return {
+    id: str(r.id) || str(r.server_message_id) || str(r.message_id) || `m-${i}-${str(r.index)}`,
+    server_message_id: str(r.server_message_id),
+    index: str(r.index),
+    message_type: str(r.message_type) || str(r.type),
+    type: str(r.message_type) || str(r.type),
+    kind: CHAT_KINDS.includes(rawKind) ? rawKind : text ? "text" : "other",
+    text,
+    sender_uid: sender,
+    sender_sec_uid: str(r.sender_sec_uid) || str(asRec(r.sender).sec_uid),
+    is_self: bool(r.is_self ?? r.from_me ?? r.is_me) || (Boolean(selfUid) && sender === selfUid),
+    create_time: toMs(r.create_time ?? r.time ?? r.timestamp),
+    media: normChatMedia(r.media),
+    aweme_id: str(r.aweme_id),
+    aweme_url: str(r.aweme_url),
+    raw: r,
+  };
+}
+/** 历史消息（cursor 翻更早一页）。唯一调用方为私信面板，返回形状含分页信息。 */
+export async function getMessageHistory(
+  conv: Conversation,
+  opts: { cursor?: string; count?: number } = {},
+): Promise<{ messages: ChatMessage[]; cursor: string; hasMore: boolean; selfUid: string }> {
   const data = await apiGet(`/api/app/messages/history${qs({
-    conversation_id: conv.id, conv_id: conv.id, sec_uid: conv.sec_uid, uid: conv.uid, count: 50,
+    conversation_id: conv.conversation_id || conv.id,
+    conversation_short_id: conv.conversation_short_id,
+    conversation_type: conv.conversation_type,
+    cursor: opts.cursor,
+    count: opts.count ?? 50,
   })}`);
   const selfUid = str(data.self_uid) || str(data.my_uid);
-  return pickItems(data, ["messages"]).map((r, i) => {
-    const sender = str(r.sender_uid) || str(r.from_uid) || str(asRec(r.sender).uid);
-    return {
-      id: str(r.id) || str(r.message_id) || `m-${i}`,
-      text: str(r.text) || str(r.content) || str(r.message) || "[非文本消息]",
-      sender_uid: sender,
-      is_self: bool(r.is_self ?? r.from_me ?? r.is_me) || (Boolean(selfUid) && sender === selfUid),
-      create_time: toMs(r.create_time ?? r.time ?? r.timestamp),
-      type: str(r.type) || str(r.message_type),
-      raw: r,
-    };
-  }).sort((a, b) => a.create_time - b.create_time);
+  const messages = pickItems(data, ["messages", "items"])
+    .map((r, i) => normChatMessage(r, i, selfUid))
+    .sort((a, b) => a.create_time - b.create_time || num(a.index) - num(b.index));
+  return {
+    messages,
+    cursor: str(data.cursor) || str(data.next_cursor) || str(data.cursor_str),
+    hasMore: bool(data.has_more),
+    selfUid,
+  };
+}
+
+// ── 私信媒体：单条保存 / 会话批量导出 / 实时监听（v1.3.0）──
+export interface SaveMediaResult {
+  path: string; file_name: string; size: number; format: string;
+  converted: boolean; note: string; raw: Rec;
+}
+export async function saveMessageMedia(p: {
+  url: string; kind: ChatMessageKind | string; file_name?: string; save_dir?: string;
+  conversation_name?: string; message_id?: string; create_time?: number;
+}): Promise<SaveMediaResult> {
+  const data = await apiPost("/api/app/messages/save-media", {
+    url: p.url, kind: p.kind,
+    file_name: p.file_name || undefined,
+    save_dir: p.save_dir || undefined,
+    conversation_name: p.conversation_name || undefined,
+    message_id: p.message_id || undefined,
+    create_time: p.create_time || undefined,
+  });
+  return {
+    path: str(data.path), file_name: str(data.file_name), size: num(data.size),
+    format: str(data.format), converted: bool(data.converted),
+    note: str(data.note) || str(data.message), raw: data,
+  };
+}
+export async function exportConversationMedia(
+  conv: Conversation, saveDir?: string,
+): Promise<{ job_id: string; raw: Rec }> {
+  const data = await apiPost("/api/app/messages/export", {
+    conversation_id: conv.conversation_id || conv.id,
+    conversation_short_id: conv.conversation_short_id,
+    conversation_type: conv.conversation_type,
+    conversation_name: conv.nickname,
+    save_dir: saveDir || undefined,
+  });
+  return { job_id: str(data.job_id) || str(data.id), raw: data };
+}
+export interface ExportStatus {
+  status: string; total: number; done: number; saved: number; skipped: number;
+  failed: number; dir: string; message: string; raw: Rec;
+}
+export async function getExportStatus(jobId: string): Promise<ExportStatus> {
+  const data = await apiGet(`/api/app/messages/export-status${qs({ job_id: jobId })}`);
+  return {
+    status: str(data.status), total: num(data.total), done: num(data.done),
+    saved: num(data.saved), skipped: num(data.skipped), failed: num(data.failed),
+    dir: str(data.dir) || str(data.path), message: str(data.message) || str(data.error),
+    raw: data,
+  };
+}
+export interface ListenRecent { kind: string; text: string; create_time: number; conversation_id: string }
+export interface ListenStatus {
+  enabled: boolean; connected: boolean; auto_save: boolean; received: number;
+  saved: number; last_error: string; recent: ListenRecent[]; raw: Rec;
+}
+function normListenStatus(data: Rec): ListenStatus {
+  return {
+    enabled: bool(data.enabled), connected: bool(data.connected),
+    auto_save: bool(data.auto_save), received: num(data.received), saved: num(data.saved),
+    last_error: str(data.last_error) || str(data.error),
+    recent: (Array.isArray(data.recent) ? data.recent as Rec[] : []).map((r) => ({
+      kind: str(r.kind), text: str(r.text),
+      create_time: toMs(r.create_time), conversation_id: str(r.conversation_id),
+    })),
+    raw: data,
+  };
+}
+export async function setMessageListen(enabled: boolean, autoSave: boolean): Promise<ListenStatus> {
+  return normListenStatus(await apiPost("/api/app/messages/listen", { enabled, auto_save: autoSave }));
+}
+export async function getListenStatus(): Promise<ListenStatus> {
+  return normListenStatus(await apiGet("/api/app/messages/listen-status"));
 }
 
 // ── 搜索增强 / 关注动态 ──

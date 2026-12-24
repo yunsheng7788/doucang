@@ -15,12 +15,15 @@ jobs:
           python-version: "3.12"
       - name: 安装打包工具
         run: pip install pyinstaller pywebview cryptography
+      - name: 安装可选依赖 pilk（私信 SILK 语音解码，失败不阻断构建）
+        continue-on-error: true
+        run: pip install pilk
       - name: 打包便携版 exe（界面已构建在 dist/，无需 Node）
         run: >
           pyinstaller --noconfirm --noconsole --onefile --name DouCang --icon assets/icon.ico
           --distpath dist-exe --add-data "dist;dist"
           --hidden-import signing.abogus --hidden-import signing.xbogus
-          --hidden-import signing.websign --hidden-import signing.sm3 --hidden-import capture_proxy --hidden-import features_v120 desktop.py
+          --hidden-import signing.websign --hidden-import signing.sm3 --hidden-import capture_proxy --hidden-import features_v120 --hidden-import dm_v130 desktop.py
       - name: 打包安装包 DouCang-Setup.exe（NSIS，根目录 exe+uninstall 并排，配置进 data）
         shell: pwsh
         run: |

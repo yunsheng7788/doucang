@@ -1,16 +1,22 @@
-import { useCallback, useEffect, useState } from "react";
-import { AtSign, Bell, BellRing, Heart, Loader2, MessageCircle, MessageSquareText, RefreshCw, Star, UserPlus } from "lucide-react";
+import { useCallback, useEffect, useRef, useState } from "react";
+import {
+  AtSign, Bell, BellRing, Download, ExternalLink, File, FolderDown, Heart, Loader2,
+  MessageCircle, MessageSquareText, Pause, Play, Radio, RefreshCw, ShieldCheck, Star, UserPlus,
+} from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
+import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { useAppStore } from "@/stores/app-store";
 import { useSearchStore } from "@/stores/search-store";
-import { mediaProxyUrl } from "@/lib/tauri";
-import { cn } from "@/lib/utils";
+import { mediaProxyUrl, openExternalUrl } from "@/lib/tauri";
+import { pauseAllMediaElements } from "@/lib/media-arbiter";
+import { cn, formatBytes } from "@/lib/utils";
 import {
-  fmtAgo, fmtDateTime, getConversations, getMessageHistory, getNoticesV12,
-  type ChatMessage, type Conversation, type NoticeRow,
+  exportConversationMedia, fmtAgo, fmtDateTime, getConversations, getExportStatus,
+  getListenStatus, getMessageHistory, getNoticesV12, saveMessageMedia, setMessageListen,
+  type ChatMessage, type Conversation, type ExportStatus, type ListenStatus, type NoticeRow,
 } from "@/lib/v12-api";
-import { Avatar, EmptyBox, ErrorBanner, PageHeader } from "./shared";
+import { Avatar, EmptyBox, ErrorBanner, PageHeader, Toggle, toastErr, toastOk } from "./shared";
 
 function noticeMeta(n: NoticeRow): { icon: React.ElementType; tone: string; label: string } {
   const t = `${n.type} ${n.type_label}`.toLowerCase();
@@ -26,7 +32,7 @@ export function InboxView() {
   const [tab, setTab] = useState<"notices" | "messages">("notices");
   return (
     <div className="mx-auto w-full max-w-[1120px]">
-      <PageHeader icon={BellRing} title="通知与私信" desc="点赞、评论、关注通知与私信会话（私信为只读查看）">
+      <PageHeader icon={BellRing} title="通知与私信" desc="点赞、评论、关注通知与私信会话（私信只读查看，可保存图片/视频/语音）">
         <div className="flex items-center gap-1 rounded-[12px] border border-border bg-surface-solid/70 p-1">
           {([["notices", "通知", Bell], ["messages", "私信", MessageSquareText]] as const).map(([key, label, Icon]) => (
             <button
@@ -136,20 +142,324 @@ function NoticesPanel() {
   );
 }
 
+
+// ── 私信媒体（v1.3.0）：按 kind 渲染、单条保存/另存为、批量导出、实时监听 ──
+
+const KIND_LABEL: Record<string, string> = {
+  text: "文本", image: "图片", video: "视频", voice: "语音",
+  emoji: "表情", share: "分享", file: "文件", other: "其他",
+};
+
+function fmtDuration(ms: number): string {
+  if (!ms || ms <= 0) return "";
+  const total = Math.max(1, Math.round(ms / 1000));
+  return `${Math.floor(total / 60)}:${String(total % 60).padStart(2, "0")}`;
+}
+
+function ListenBar() {
+  const [status, setStatus] = useState<ListenStatus | null>(null);
+  const [error, setError] = useState("");
+  const [busy, setBusy] = useState(false);
+
+  const refresh = useCallback(async () => {
+    try {
+      setStatus(await getListenStatus());
+      setError("");
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "获取监听状态失败");
+    }
+  }, []);
+
+  useEffect(() => { void refresh(); }, [refresh]);
+  useEffect(() => {
+    if (!status?.enabled) return;
+    const t = setInterval(() => { void refresh(); }, 5000);
+    return () => clearInterval(t);
+  }, [status?.enabled, refresh]);
+
+  const apply = async (enabled: boolean, autoSave: boolean) => {
+    setBusy(true);
+    try {
+      setStatus(await setMessageListen(enabled, autoSave));
+      setError("");
+      await refresh();
+    } catch (e) {
+      toastErr(e, "设置监听失败");
+      await refresh();
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const enabled = Boolean(status?.enabled);
+  const autoSave = Boolean(status?.auto_save);
+  return (
+    <div className="mb-3 rounded-[18px] border border-border bg-surface-solid/70 px-4 py-3.5 shadow-[var(--shadow-sm)]">
+      <div className="flex flex-wrap items-center gap-x-5 gap-y-3">
+        <div className="flex min-w-[220px] flex-1 items-start gap-3">
+          <span className={cn("flex h-9 w-9 shrink-0 items-center justify-center rounded-[11px]",
+            enabled ? "bg-accent-soft text-accent" : "bg-surface-raised text-text-muted")}>
+            <Radio className="h-4.5 w-4.5" />
+          </span>
+          <div className="min-w-0">
+            <div className="text-[0.86rem] font-semibold text-text">实时监听新私信</div>
+            <p className="mt-0.5 flex items-start gap-1 text-[0.7rem] leading-relaxed text-text-muted">
+              <ShieldCheck className="mt-px h-3 w-3 shrink-0" />
+              只读你自己账号的新私信，媒体只存到本机、不上传任何服务器；默认关闭，关掉即停止。
+            </p>
+          </div>
+        </div>
+        <label className="flex items-center gap-2 text-[0.78rem] font-medium text-text">
+          开启监听
+          <Toggle checked={enabled} disabled={busy} label="开启监听" onChange={(v) => void apply(v, autoSave)} />
+        </label>
+        <label className="flex items-center gap-2 text-[0.78rem] font-medium text-text">
+          媒体自动保存
+          <Toggle checked={autoSave} disabled={busy} label="媒体自动保存" onChange={(v) => void apply(enabled, v)} />
+        </label>
+      </div>
+      {error ? (
+        <div className="mt-2.5 flex flex-wrap items-center gap-2 text-[0.72rem] text-danger">
+          <span>监听状态获取失败：{error}</span>
+          <button type="button" onClick={() => void refresh()} className="font-semibold underline cursor-pointer">重试</button>
+        </div>
+      ) : status && (
+        <div className="mt-2.5 flex flex-wrap items-center gap-x-4 gap-y-1 text-[0.72rem] text-text-muted">
+          <span className="flex items-center gap-1.5">
+            <span className={cn("h-1.5 w-1.5 rounded-full", status.connected ? "bg-success" : "bg-text-muted/50")} />
+            {enabled ? (status.connected ? "已连接，监听中" : "已开启，等待连接…") : "未开启"}
+          </span>
+          <span>已接收 {status.received} 条</span>
+          <span>已自动保存 {status.saved} 个媒体</span>
+          {status.last_error && <span className="text-danger">最近错误：{status.last_error}</span>}
+        </div>
+      )}
+      {status && status.recent.length > 0 && (
+        <div className="mt-2 space-y-1 border-t border-border/50 pt-2">
+          {status.recent.slice(0, 5).map((r, i) => (
+            <div key={`${r.conversation_id}-${r.create_time}-${i}`} className="flex items-center gap-2 text-[0.72rem] text-text-secondary">
+              <Badge variant="outline" size="sm">{KIND_LABEL[r.kind] || r.kind || "消息"}</Badge>
+              <span className="min-w-0 flex-1 truncate">{r.text || "（无文本）"}</span>
+              {r.create_time > 0 && <span className="shrink-0 text-text-muted">{fmtAgo(r.create_time)}</span>}
+            </div>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
+
+function VoiceBlock({ msg }: { msg: ChatMessage }) {
+  const audioRef = useRef<HTMLAudioElement | null>(null);
+  const [playing, setPlaying] = useState(false);
+  const [progress, setProgress] = useState(0);
+  const [durationMs, setDurationMs] = useState(msg.media?.duration_ms || 0);
+  const url = msg.media?.url || "";
+  if (!url) return <p className="text-[0.82rem] text-text-secondary">[语音消息，暂无可播放地址]</p>;
+  const toggle = () => {
+    const el = audioRef.current;
+    if (!el) return;
+    if (playing) { el.pause(); return; }
+    pauseAllMediaElements(); // 全局单声：先停掉其他视频/语音
+    void el.play().catch((e) => toastErr(e, "语音播放失败"));
+  };
+  return (
+    <div className="flex items-center gap-2.5 px-1 py-0.5">
+      <button
+        type="button" onClick={toggle} title={playing ? "暂停" : "播放语音"}
+        className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-accent text-white transition-transform active:scale-95 cursor-pointer"
+      >
+        {playing ? <Pause className="h-4 w-4" /> : <Play className="ml-0.5 h-4 w-4" />}
+      </button>
+      <div className="h-1.5 w-28 overflow-hidden rounded-full bg-black/10">
+        <div className="h-full rounded-full bg-accent transition-[width]" style={{ width: `${Math.round(progress * 100)}%` }} />
+      </div>
+      <span className="text-[0.74rem] tabular-nums text-text-secondary">{fmtDuration(durationMs) || "语音"}</span>
+      <audio
+        ref={audioRef} src={mediaProxyUrl(url, "audio")} preload="metadata"
+        onPlay={() => setPlaying(true)}
+        onPause={() => setPlaying(false)}
+        onEnded={() => { setPlaying(false); setProgress(0); }}
+        onTimeUpdate={(e) => {
+          const el = e.currentTarget;
+          if (el.duration > 0) setProgress(el.currentTime / el.duration);
+        }}
+        onLoadedMetadata={(e) => {
+          if (!durationMs && e.currentTarget.duration > 0) setDurationMs(e.currentTarget.duration * 1000);
+        }}
+      />
+    </div>
+  );
+}
+
+function VideoBlock({ msg }: { msg: ChatMessage }) {
+  const [playing, setPlaying] = useState(false);
+  const media = msg.media;
+  const url = media?.url || "";
+  if (!url) return <p className="text-[0.82rem] text-text-secondary">[视频消息，暂无可播放地址]</p>;
+  if (playing) {
+    return (
+      <video
+        src={mediaProxyUrl(url, "video")}
+        poster={media?.cover ? mediaProxyUrl(media.cover, "image") : undefined}
+        controls autoPlay playsInline preload="metadata"
+        className="max-h-[360px] w-full max-w-[320px] rounded-[12px] bg-black object-contain"
+        onEnded={() => setPlaying(false)}
+      />
+    );
+  }
+  return (
+    <button
+      type="button" title="播放视频"
+      onClick={() => { pauseAllMediaElements(); setPlaying(true); }}
+      className="group relative block overflow-hidden rounded-[12px] bg-black cursor-pointer"
+    >
+      {media?.cover ? (
+        <img src={mediaProxyUrl(media.cover, "image")} alt="视频封面" loading="lazy"
+          className="max-h-[320px] w-full max-w-[280px] object-cover" />
+      ) : (
+        <span className="flex h-[160px] w-[240px] items-center justify-center text-[0.78rem] text-white/70">视频消息</span>
+      )}
+      <span className="absolute inset-0 flex items-center justify-center bg-black/25 transition-colors group-hover:bg-black/35">
+        <span className="flex h-12 w-12 items-center justify-center rounded-full bg-black/55 text-white">
+          <Play className="ml-0.5 h-5 w-5" />
+        </span>
+      </span>
+      {media && media.duration_ms > 0 && (
+        <span className="absolute bottom-2 right-2 rounded-[6px] bg-black/60 px-1.5 py-0.5 text-[0.66rem] tabular-nums text-white">
+          {fmtDuration(media.duration_ms)}
+        </span>
+      )}
+    </button>
+  );
+}
+
+function MessageRow({ msg, saving, onSave, onSaveAs, onOpenImage }: {
+  msg: ChatMessage; saving: boolean;
+  onSave: (m: ChatMessage) => void; onSaveAs: (m: ChatMessage) => void; onOpenImage: (m: ChatMessage) => void;
+}) {
+  const media = msg.media;
+  const canSave = Boolean(media?.url) && msg.kind !== "text";
+  const awemeUrl = msg.aweme_url || (msg.aweme_id ? `https://www.douyin.com/video/${msg.aweme_id}` : "");
+
+  let body: React.ReactNode;
+  if (msg.kind === "image" || msg.kind === "emoji") {
+    const src = media?.url || media?.cover || "";
+    body = src ? (
+      <button type="button" title="点击放大" onClick={() => onOpenImage(msg)} className="block cursor-zoom-in">
+        <img src={mediaProxyUrl(src, "image")} alt={msg.kind === "emoji" ? "表情" : "图片"} loading="lazy"
+          className={cn("rounded-[12px] object-contain", msg.kind === "emoji" ? "max-h-[140px] max-w-[140px]" : "max-h-[320px] max-w-[280px]")} />
+      </button>
+    ) : <p className="text-[0.82rem] text-text-secondary">[{KIND_LABEL[msg.kind]}消息，暂无图片地址]</p>;
+  } else if (msg.kind === "video") {
+    body = <VideoBlock msg={msg} />;
+  } else if (msg.kind === "voice") {
+    body = <VoiceBlock msg={msg} />;
+  } else if (msg.kind === "share") {
+    body = (
+      <div className="flex items-center gap-3">
+        {media?.cover && (
+          <img src={mediaProxyUrl(media.cover, "image")} alt="" loading="lazy"
+            className="h-[72px] w-[54px] shrink-0 rounded-[9px] object-cover" />
+        )}
+        <div className="min-w-0">
+          <p className="line-clamp-2 text-[0.82rem] font-medium leading-relaxed text-text">{msg.text || "分享的作品"}</p>
+          {awemeUrl && (
+            <button type="button" onClick={() => void openExternalUrl(awemeUrl)}
+              className="mt-1.5 flex items-center gap-1 text-[0.74rem] font-semibold text-accent hover:underline cursor-pointer">
+              <ExternalLink className="h-3.5 w-3.5" /> 打开作品
+            </button>
+          )}
+        </div>
+      </div>
+    );
+  } else if (msg.kind === "file") {
+    body = (
+      <div className="flex items-center gap-3">
+        <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-[11px] bg-accent-soft text-accent">
+          <File className="h-5 w-5" />
+        </span>
+        <div className="min-w-0">
+          <p className="truncate text-[0.82rem] font-medium text-text">{media?.file_name || msg.text || "文件"}</p>
+          {media && media.size > 0 && <p className="text-[0.7rem] text-text-muted">{formatBytes(media.size)}</p>}
+        </div>
+      </div>
+    );
+  } else {
+    body = (
+      <p className={cn("whitespace-pre-wrap break-words text-[0.82rem] leading-relaxed",
+        msg.is_self && msg.kind === "text" ? "text-white" : "text-text")}>
+        {msg.text || `[暂不支持显示的消息${msg.message_type ? `（类型 ${msg.message_type}）` : ""}]`}
+      </p>
+    );
+  }
+
+  const isPlainText = msg.kind === "text";
+  return (
+    <div className={cn("flex", msg.is_self ? "justify-end" : "justify-start")}>
+      <div className="max-w-[78%]">
+        <div className={cn("rounded-[16px]",
+          isPlainText ? "px-3.5 py-2.5" : "p-2",
+          msg.is_self
+            ? isPlainText ? "rounded-br-[6px] bg-accent" : "rounded-br-[6px] bg-accent-soft"
+            : "rounded-bl-[6px] bg-surface-raised")}>
+          {body}
+          {!isPlainText && msg.kind !== "share" && msg.text && (
+            <p className="mt-1.5 whitespace-pre-wrap break-words px-1 text-[0.78rem] leading-relaxed text-text-secondary">{msg.text}</p>
+          )}
+        </div>
+        <div className={cn("mt-1 flex flex-wrap items-center gap-x-2.5 gap-y-0.5", msg.is_self && "justify-end")}>
+          {msg.create_time > 0 && <span className="text-[0.62rem] text-text-muted">{fmtDateTime(msg.create_time)}</span>}
+          {canSave && (
+            <>
+              <button type="button" disabled={saving} onClick={() => onSave(msg)}
+                className="flex items-center gap-1 text-[0.68rem] font-medium text-accent hover:underline disabled:opacity-50 cursor-pointer">
+                {saving ? <Loader2 className="h-3 w-3 animate-spin" /> : <Download className="h-3 w-3" />}
+                {saving ? "保存中…" : "保存"}
+              </button>
+              <button type="button" disabled={saving} onClick={() => onSaveAs(msg)}
+                className="flex items-center gap-1 text-[0.68rem] font-medium text-text-muted hover:text-accent hover:underline disabled:opacity-50 cursor-pointer">
+                <FolderDown className="h-3 w-3" /> 另存为
+              </button>
+            </>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+interface ExportState { convId: string; jobId: string; status: ExportStatus | null; running: boolean }
+
 function MessagesPanel() {
   const [convs, setConvs] = useState<Conversation[]>([]);
   const [selected, setSelected] = useState<Conversation | null>(null);
   const [messages, setMessages] = useState<ChatMessage[]>([]);
+  const [cursor, setCursor] = useState("");
+  const [hasMore, setHasMore] = useState(false);
   const [loading, setLoading] = useState(false);
   const [loadingHistory, setLoadingHistory] = useState(false);
+  const [loadingEarlier, setLoadingEarlier] = useState(false);
   const [error, setError] = useState("");
   const [historyError, setHistoryError] = useState("");
+  const [savingId, setSavingId] = useState("");
+  const [saveDir, setSaveDir] = useState(() => {
+    try { return localStorage.getItem("doucang-msg-save-dir") || ""; } catch { return ""; }
+  });
+  const [saveAsMsg, setSaveAsMsg] = useState<ChatMessage | null>(null);
+  const [saveAsDir, setSaveAsDir] = useState("");
+  const [lightbox, setLightbox] = useState<ChatMessage | null>(null);
+  const [exportState, setExportState] = useState<ExportState | null>(null);
+
+  const scrollRef = useRef<HTMLDivElement | null>(null);
+  const scrollModeRef = useRef<"bottom" | "prepend" | null>(null);
+  const prependHeightRef = useRef(0);
+  const exportTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
 
   const load = useCallback(async () => {
     setLoading(true);
     try {
-      const list = await getConversations();
-      setConvs(list);
+      setConvs(await getConversations());
       setError("");
     } catch (e) {
       setError(e instanceof Error ? e.message : "获取私信会话失败");
@@ -159,14 +469,34 @@ function MessagesPanel() {
   }, []);
 
   useEffect(() => { void load(); }, [load]);
+  useEffect(() => () => {
+    pauseAllMediaElements();
+    if (exportTimerRef.current) clearInterval(exportTimerRef.current);
+  }, []);
+
+  // 消息变化后定位：打开会话滚到底；加载更早消息保持原阅读位置
+  useEffect(() => {
+    const el = scrollRef.current;
+    if (!el || !scrollModeRef.current) return;
+    if (scrollModeRef.current === "bottom") el.scrollTop = el.scrollHeight;
+    else el.scrollTop += el.scrollHeight - prependHeightRef.current;
+    scrollModeRef.current = null;
+  }, [messages]);
 
   const openConv = async (conv: Conversation) => {
+    pauseAllMediaElements(); // 切换会话停掉正在播放的视频/语音
     setSelected(conv);
     setMessages([]);
+    setCursor("");
+    setHasMore(false);
     setHistoryError("");
     setLoadingHistory(true);
     try {
-      setMessages(await getMessageHistory(conv));
+      const page = await getMessageHistory(conv);
+      scrollModeRef.current = "bottom";
+      setMessages(page.messages);
+      setCursor(page.cursor);
+      setHasMore(page.hasMore);
     } catch (e) {
       setHistoryError(e instanceof Error ? e.message : "获取对话记录失败");
     } finally {
@@ -174,10 +504,105 @@ function MessagesPanel() {
     }
   };
 
+  const loadEarlier = async () => {
+    if (!selected || loadingEarlier || !hasMore) return;
+    setLoadingEarlier(true);
+    try {
+      const page = await getMessageHistory(selected, { cursor });
+      prependHeightRef.current = scrollRef.current?.scrollHeight || 0;
+      scrollModeRef.current = "prepend";
+      setMessages((cur) => {
+        const seen = new Set(cur.map((m) => `${m.id}-${m.index}`));
+        return [...page.messages.filter((m) => !seen.has(`${m.id}-${m.index}`)), ...cur];
+      });
+      setCursor(page.cursor);
+      setHasMore(page.hasMore);
+      setHistoryError("");
+    } catch (e) {
+      setHistoryError(e instanceof Error ? e.message : "加载更早消息失败");
+    } finally {
+      setLoadingEarlier(false);
+    }
+  };
+
+  const rememberDir = (dir: string) => {
+    setSaveDir(dir);
+    try { localStorage.setItem("doucang-msg-save-dir", dir); } catch { /* 忽略 */ }
+  };
+
+  const handleSave = async (msg: ChatMessage, dir?: string) => {
+    const url = msg.media?.url || "";
+    if (!url) { toastErr(new Error("这条消息没有可保存的媒体地址")); return; }
+    setSavingId(msg.id);
+    try {
+      const res = await saveMessageMedia({
+        url, kind: msg.kind,
+        file_name: msg.media?.file_name || undefined,
+        save_dir: (dir ?? saveDir).trim() || undefined,
+        conversation_name: selected?.nickname,
+        message_id: msg.server_message_id || msg.id,
+        create_time: msg.create_time || undefined,
+      });
+      const where = res.path || res.file_name || "下载目录";
+      toastOk(`已保存到 ${where}${res.note ? `（${res.note}）` : ""}`);
+    } catch (e) {
+      toastErr(e, "保存失败");
+    } finally {
+      setSavingId("");
+    }
+  };
+
+  const openSaveAs = (msg: ChatMessage) => {
+    setSaveAsDir(saveDir);
+    setSaveAsMsg(msg);
+  };
+
+  const startExport = async () => {
+    if (!selected || exportState?.running) return;
+    const conv = selected;
+    try {
+      const { job_id } = await exportConversationMedia(conv, saveDir.trim() || undefined);
+      if (!job_id) throw new Error("后端未返回导出任务 ID");
+      setExportState({ convId: conv.id, jobId: job_id, status: null, running: true });
+      const poll = async () => {
+        try {
+          const st = await getExportStatus(job_id);
+          const terminal = /done|complete|finished|success|error|failed|cancel/i.test(st.status)
+            || (st.total > 0 && st.done >= st.total);
+          setExportState({ convId: conv.id, jobId: job_id, status: st, running: !terminal });
+          if (terminal) {
+            if (exportTimerRef.current) clearInterval(exportTimerRef.current);
+            if (/error|failed|cancel/i.test(st.status)) {
+              toastErr(new Error(st.message || "批量导出失败"));
+            } else {
+              toastOk(`批量导出完成：保存 ${st.saved} · 跳过 ${st.skipped} · 失败 ${st.failed}${st.dir ? `，目录 ${st.dir}` : ""}`);
+            }
+          }
+        } catch (e) {
+          if (exportTimerRef.current) clearInterval(exportTimerRef.current);
+          setExportState((cur) => (cur ? { ...cur, running: false } : cur));
+          toastErr(e, "查询导出进度失败");
+        }
+      };
+      void poll();
+      exportTimerRef.current = setInterval(() => { void poll(); }, 1500);
+    } catch (e) {
+      toastErr(e, "启动批量导出失败");
+    }
+  };
+
+  const exportForSelected = exportState && selected && exportState.convId === selected.id ? exportState : null;
+  const exportPct = exportForSelected?.status && exportForSelected.status.total > 0
+    ? Math.min(100, Math.round((exportForSelected.status.done / exportForSelected.status.total) * 100))
+    : 0;
+
   return (
     <div>
+      <ListenBar />
       <div className="mb-3 flex items-center justify-between">
-        <span className="text-[0.8rem] text-text-muted">{convs.length > 0 ? `共 ${convs.length} 个会话 · 只读查看，不发送消息` : "只读查看，不发送消息"}</span>
+        <span className="text-[0.8rem] text-text-muted">
+          {convs.length > 0 ? `共 ${convs.length} 个会话 · 只读查看，不发送消息，可保存媒体` : "只读查看，不发送消息，可保存媒体"}
+        </span>
         <Button variant="outline" size="sm" onClick={() => void load()} disabled={loading}>
           <RefreshCw className={loading ? "h-3.5 w-3.5 animate-spin" : "h-3.5 w-3.5"} /> 刷新会话
         </Button>
@@ -214,18 +639,51 @@ function MessagesPanel() {
           <div className="flex min-h-[420px] flex-col rounded-[18px] border border-border bg-surface-solid/70 shadow-[var(--shadow-sm)]">
             {!selected ? (
               <div className="flex flex-1 items-center justify-center px-6 text-center text-[0.82rem] text-text-muted">
-                选择左侧会话查看对话记录（只读）
+                选择左侧会话查看对话记录（只读，可保存图片/视频/语音）
               </div>
             ) : (
               <>
-                <div className="flex items-center gap-3 border-b border-border/60 px-4 py-3">
+                <div className="flex flex-wrap items-center gap-3 border-b border-border/60 px-4 py-3">
                   <Avatar src={selected.avatar} name={selected.nickname} className="h-9 w-9" />
-                  <div>
-                    <div className="text-[0.88rem] font-semibold text-text">{selected.nickname}</div>
-                    <div className="text-[0.68rem] text-text-muted">只读对话查看</div>
+                  <div className="min-w-0 flex-1">
+                    <div className="truncate text-[0.88rem] font-semibold text-text">{selected.nickname}</div>
+                    <div className="text-[0.68rem] text-text-muted">只读对话查看 · 历史范围以接口实际返回为准</div>
                   </div>
+                  <input
+                    value={saveDir} onChange={(e) => rememberDir(e.target.value)}
+                    placeholder="保存目录（留空=下载目录）" title="单条保存与批量导出共用的保存目录，留空使用默认下载目录"
+                    className="h-8 w-[190px] rounded-[9px] border border-border bg-background-soft px-2.5 text-[0.74rem] text-text outline-none focus:border-accent"
+                  />
+                  <Button variant="outline" size="sm" disabled={Boolean(exportState?.running)} onClick={() => void startExport()}>
+                    {exportState?.running ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <FolderDown className="h-3.5 w-3.5" />}
+                    {exportState?.running ? "导出中…" : "批量导出全部媒体"}
+                  </Button>
                 </div>
-                <div className="max-h-[560px] flex-1 overflow-y-auto px-4 py-4">
+                {exportForSelected && (
+                  <div className="border-b border-border/60 px-4 py-2.5">
+                    <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[0.72rem] text-text-secondary">
+                      <span className="font-medium">
+                        {exportForSelected.running ? "正在导出全部媒体…" : "批量导出已结束"}
+                      </span>
+                      {exportForSelected.status ? (
+                        <span>
+                          已保存 {exportForSelected.status.saved} · 跳过 {exportForSelected.status.skipped} ·
+                          失败 {exportForSelected.status.failed} / 共 {exportForSelected.status.total}
+                        </span>
+                      ) : <span>正在统计媒体数量…</span>}
+                      {exportForSelected.status?.dir && (
+                        <span className="break-all text-text-muted">目录：{exportForSelected.status.dir}</span>
+                      )}
+                      {!exportForSelected.running && exportForSelected.status?.message && (
+                        <span className="text-text-muted">{exportForSelected.status.message}</span>
+                      )}
+                    </div>
+                    <div className="mt-1.5 h-1.5 overflow-hidden rounded-full bg-surface-raised">
+                      <div className="h-full rounded-full bg-accent transition-[width]" style={{ width: `${exportPct}%` }} />
+                    </div>
+                  </div>
+                )}
+                <div ref={scrollRef} className="max-h-[560px] flex-1 overflow-y-auto px-4 py-4">
                   <ErrorBanner message={historyError} onRetry={() => void openConv(selected)} />
                   {loadingHistory ? (
                     <div className="flex items-center justify-center gap-2 py-14 text-[0.82rem] text-text-muted">
@@ -234,21 +692,29 @@ function MessagesPanel() {
                   ) : messages.length === 0 && !historyError ? (
                     <div className="py-14 text-center text-[0.82rem] text-text-muted">这个会话暂无可显示的消息</div>
                   ) : (
-                    <div className="space-y-3">
-                      {messages.map((m) => (
-                        <div key={m.id} className={cn("flex", m.is_self ? "justify-end" : "justify-start")}>
-                          <div className={cn("max-w-[75%] rounded-[16px] px-3.5 py-2.5",
-                            m.is_self ? "rounded-br-[6px] bg-accent text-white" : "rounded-bl-[6px] bg-surface-raised text-text")}>
-                            <p className="whitespace-pre-wrap break-words text-[0.82rem] leading-relaxed">{m.text}</p>
-                            {m.create_time > 0 && (
-                              <div className={cn("mt-1 text-[0.62rem]", m.is_self ? "text-white/70" : "text-text-muted")}>
-                                {fmtDateTime(m.create_time)}
-                              </div>
-                            )}
-                          </div>
-                        </div>
-                      ))}
-                    </div>
+                    <>
+                      <div className="mb-3 flex flex-col items-center gap-1">
+                        {hasMore ? (
+                          <Button variant="outline" size="sm" onClick={() => void loadEarlier()} disabled={loadingEarlier}>
+                            {loadingEarlier && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+                            {loadingEarlier ? "加载中…" : "加载更早消息"}
+                          </Button>
+                        ) : messages.length > 0 ? (
+                          <span className="text-[0.68rem] text-text-muted">已到接口返回的最早一条</span>
+                        ) : null}
+                        <span className="text-[0.66rem] text-text-muted">能翻到多早以抖音接口实际返回为准，过期媒体可能已失效</span>
+                      </div>
+                      <div className="space-y-3">
+                        {messages.map((m) => (
+                          <MessageRow
+                            key={`${m.id}-${m.index}`} msg={m} saving={savingId === m.id}
+                            onSave={(msg) => void handleSave(msg)}
+                            onSaveAs={openSaveAs}
+                            onOpenImage={setLightbox}
+                          />
+                        ))}
+                      </div>
+                    </>
                   )}
                 </div>
               </>
@@ -256,6 +722,68 @@ function MessagesPanel() {
           </div>
         </div>
       )}
+
+      {/* 另存为：桌面端无目录选择桥接，用可编辑路径（留空=下载目录） */}
+      <Dialog open={Boolean(saveAsMsg)} onOpenChange={(open) => { if (!open) setSaveAsMsg(null); }}>
+        <DialogContent className="max-w-md">
+          <DialogHeader>
+            <DialogTitle>另存为</DialogTitle>
+            <DialogDescription>
+              把这条{KIND_LABEL[saveAsMsg?.kind || ""] || "媒体"}消息保存到指定目录；留空则保存到默认下载目录。
+            </DialogDescription>
+          </DialogHeader>
+          <input
+            value={saveAsDir} onChange={(e) => setSaveAsDir(e.target.value)} autoFocus
+            placeholder="例如 D:\私信媒体（留空=下载目录）"
+            className="h-10 w-full rounded-[10px] border border-border bg-background-soft px-3 text-[0.85rem] text-text outline-none focus:border-accent"
+          />
+          <DialogFooter>
+            <Button variant="ghost" size="sm" onClick={() => setSaveAsMsg(null)}>取消</Button>
+            <Button size="sm" disabled={!saveAsMsg || savingId === saveAsMsg.id}
+              onClick={() => {
+                if (!saveAsMsg) return;
+                rememberDir(saveAsDir.trim());
+                const msg = saveAsMsg;
+                setSaveAsMsg(null);
+                void handleSave(msg, saveAsDir);
+              }}>
+              <Download className="h-3.5 w-3.5" /> 保存到此目录
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      {/* 图片/表情放大 */}
+      <Dialog open={Boolean(lightbox)} onOpenChange={(open) => { if (!open) setLightbox(null); }}>
+        <DialogContent className="max-w-2xl">
+          <DialogHeader>
+            <DialogTitle>{lightbox?.kind === "emoji" ? "表情" : "图片"}</DialogTitle>
+            <DialogDescription>
+              {lightbox && lightbox.create_time > 0 ? fmtDateTime(lightbox.create_time) : "私信图片"}
+            </DialogDescription>
+          </DialogHeader>
+          {lightbox && (lightbox.media?.url || lightbox.media?.cover) && (
+            <img src={mediaProxyUrl(lightbox.media.url || lightbox.media.cover, "image")} alt=""
+              className="max-h-[68vh] w-full rounded-[12px] object-contain" />
+          )}
+          <DialogFooter>
+            <Button variant="ghost" size="sm"
+              onClick={() => lightbox && void openExternalUrl(mediaProxyUrl(lightbox.media?.url || lightbox.media?.cover || "", "image"))}>
+              <ExternalLink className="h-3.5 w-3.5" /> 新窗口打开
+            </Button>
+            <Button variant="outline" size="sm" disabled={!lightbox}
+              onClick={() => { if (lightbox) { const m = lightbox; setLightbox(null); openSaveAs(m); } }}>
+              <FolderDown className="h-3.5 w-3.5" /> 另存为
+            </Button>
+            <Button size="sm" disabled={!lightbox || savingId === lightbox.id}
+              onClick={() => lightbox && void handleSave(lightbox)}>
+              {lightbox && savingId === lightbox.id
+                ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Download className="h-3.5 w-3.5" />}
+              保存
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
     </div>
   );
 }
