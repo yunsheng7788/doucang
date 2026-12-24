@@ -1333,8 +1333,45 @@ export async function addAccount(cookie?: string): Promise<{ success: boolean; m
 
 export type VerifyBrowserResponse = { success: boolean; message: string; verify_url?: string };
 
-export async function openVerifyBrowser(targetUrl?: string): Promise<VerifyBrowserResponse> {
-  return { success: true, message: "Public shell does not open a real verification browser.", verify_url: targetUrl };
+/** 通知后端解除搜索验证冷却（浏览器里完成验证后调用，v1.3.4）。 */
+export async function markSearchVerifyDone(): Promise<void> {
+  await postJson("/api/app/search-verify-done", {}).catch(() => {});
+}
+
+/**
+ * 打开抖音搜索人机验证窗口（v1.3.4）：桌面版 pywebview 弹抖音搜索页，
+ * 用户完成滑块/验证后关窗，本函数才返回 success，前端自动重试搜索；
+ * 网页版降级为新标签页打开抖音搜索页，提示在浏览器完成验证后点重试。
+ */
+export async function openVerifyBrowser(
+  targetUrl?: string,
+  keyword?: string,
+): Promise<VerifyBrowserResponse> {
+  const verifyUrl = targetUrl
+    || `https://www.douyin.com/search/${encodeURIComponent(keyword || "抖音")}?type=general`;
+  const pyApi = (window as any).pywebview?.api;
+  if (pyApi?.open_search_verify) {
+    try {
+      const res = await pyApi.open_search_verify(verifyUrl, keyword || "");
+      return {
+        success: Boolean(res?.success),
+        message: res?.message || (res?.success ? "验证完成，正在重试" : "验证未完成"),
+        verify_url: verifyUrl,
+      };
+    } catch (e) {
+      return {
+        success: false,
+        message: e instanceof Error ? e.message : "验证窗口打开失败",
+        verify_url: verifyUrl,
+      };
+    }
+  }
+  window.open(verifyUrl, "_blank", "noopener");
+  return {
+    success: false,
+    message: "已在浏览器打开抖音搜索页，请完成验证后回来点「已完成验证」",
+    verify_url: verifyUrl,
+  };
 }
 
 export async function getHistory(_options?: Record<string, unknown>): Promise<HistoryItem[]> {

@@ -65,12 +65,49 @@ def apply_titlebar_theme(caption, text, border, dark):
     except Exception as exc:
         return {"success": False, "message": str(exc)}
 
+def _valid_verify_url(verify_url, keyword=""):
+    """只允许打开抖音站内搜索页，防前端传入任意地址。"""
+    import urllib.parse
+    url = str(verify_url or "").strip()
+    try:
+        p = urllib.parse.urlparse(url)
+    except Exception:
+        p = None
+    if p and p.scheme == "https" and p.netloc in (
+            "www.douyin.com", "douyin.com") and \
+            p.path.startswith("/search/"):
+        return url
+    kw = urllib.parse.quote(str(keyword or "").strip() or "抖音")
+    return f"https://www.douyin.com/search/{kw}?type=general"
+
+
+def _cookie_inject_js(cookie_str):
+    """把 Cookie 串组装成 document.cookie 注入脚本（纯函数可测）。
+    值做 JSON 转义防注入；httpOnly Cookie 浏览器会拒绝写入，无副作用。"""
+    pairs = []
+    for part in str(cookie_str or "").split(";"):
+        part = part.strip()
+        if "=" in part:
+            name, value = part.split("=", 1)
+            name = name.strip()
+            if name and all(c.isalnum() or c in "_-" for c in name):
+                pairs.append(f"{name}={value.strip()}")
+    if not pairs:
+        return ""
+    lines = [
+        "document.cookie = %s + '; domain=.douyin.com; path=/';"
+        % json.dumps(pair) for pair in pairs]
+    return "\n".join(lines)
+
+
 class Api:
     """暴露给前端 window.pywebview.api 的桌面能力。"""
 
     def __init__(self):
         self._login_window = None
         self._login_cancelled = False
+        self._verify_window = None
+        self._verify_cancelled = False
         self._update_progress = {
             "percent": 0, "downloaded": 0, "total": 0, "speed_bps": 0,
             "status": "idle", "message": "",
@@ -250,6 +287,82 @@ class Api:
             except Exception:
                 pass
             self._login_window = None
+
+    def open_search_verify(self, verify_url="", keyword=""):
+        """搜索人机验证窗口（v1.3.4）：打开抖音网页搜索页，用户在窗口内
+        完成滑块/验证后关掉窗口，本方法通知本地服务解除搜索冷却并返回，
+        前端随即自动重试原搜索。与扫码登录共用 WebView 登录态（同一
+        profile），另把已保存 Cookie 中可写部分注入页面兜底。"""
+        url = _valid_verify_url(verify_url, keyword)
+        self._verify_cancelled = False
+        win = webview.create_window(
+            "抖音搜索验证（完成验证后关闭此窗口）", url,
+            width=1100, height=780, min_size=(900, 600))
+        self._verify_window = win
+        closed = threading.Event()
+        try:
+            win.events.closed += lambda: closed.set()
+        except Exception:
+            pass
+        # 页面加载后注入已保存登录 Cookie（httpOnly 的写不进去，靠
+        # WebView profile 里扫码登录留下的登录态；注入失败不阻断）
+        def _inject():
+            time.sleep(2.0)
+            try:
+                cfg = server.get_config()
+                cookie = server.current_cookie(cfg)
+            except Exception:
+                cookie = ""
+            js = _cookie_inject_js(cookie)
+            if js:
+                try:
+                    win.evaluate_js(js)
+                except Exception:
+                    pass
+        threading.Thread(target=_inject, daemon=True).start()
+        deadline = time.time() + 300
+        try:
+            while time.time() < deadline:
+                if self._verify_cancelled:
+                    return {"success": False, "message": "已取消验证"}
+                if closed.wait(0.5):
+                    break
+                # 窗口被用户关掉时 get_cookies 会抛错，作为关闭兜底信号
+                try:
+                    win.get_cookies()
+                except Exception:
+                    break
+            else:
+                return {"success": False,
+                        "message": "验证超时（5 分钟），请重试"}
+        finally:
+            try:
+                win.destroy()
+            except Exception:
+                pass
+            self._verify_window = None
+        if self._verify_cancelled:
+            return {"success": False, "message": "已取消验证"}
+        # 解除后端搜索冷却，前端自动重试
+        try:
+            req = urllib.request.Request(
+                f"http://127.0.0.1:{PORT}/api/app/search-verify-done",
+                data=b"{}", headers={"Content-Type": "application/json"})
+            urllib.request.urlopen(req, timeout=10).read()
+        except Exception:
+            pass
+        return {"success": True,
+                "message": "验证窗口已关闭，正在自动重试搜索"}
+
+    def cancel_search_verify(self):
+        self._verify_cancelled = True
+        win = getattr(self, "_verify_window", None)
+        if win is not None:
+            try:
+                win.destroy()
+            except Exception:
+                pass
+        return {"success": True, "message": "已取消验证"}
 
     def cancel_douyin_login(self):
         self._login_cancelled = True

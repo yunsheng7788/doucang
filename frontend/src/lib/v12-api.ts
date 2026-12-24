@@ -56,7 +56,14 @@ async function request(path: string, init?: RequestInit): Promise<Rec> {
   }
   const data = (await res.json().catch(() => ({}))) as Rec;
   if (!res.ok || data.success === false) {
-    throw new Error(backendError(data, `请求失败 HTTP ${res.status}`));
+    const err = new Error(backendError(data, `请求失败 HTTP ${res.status}`)) as Error & {
+      need_verify?: boolean; verify_url?: string; error_kind?: string;
+    };
+    // 搜索人机验证结构化字段透传，界面据此弹「打开验证窗口」（v1.3.4）
+    err.need_verify = bool(data.need_verify);
+    err.verify_url = str(data.verify_url);
+    err.error_kind = str(data.error_kind);
+    throw err;
   }
   return data;
 }
@@ -357,6 +364,10 @@ export interface Conversation {
   /** 单聊/群聊语义（后端 chat_type 优先，旧后端按 type/成员数兜底） */
   chat_type: "single" | "group"; is_group: boolean;
   group_name: string; member_count: number; display_name: string;
+  /** 群成员头像（群头像缺失时拼宫格，v1.3.4） */
+  member_avatars: string[];
+  /** 免打扰/屏蔽：未读不计角标、列表灰点（v1.3.4） */
+  is_muted: boolean;
 }
 export type ChatMessageKind = "text" | "image" | "video" | "voice" | "emoji" | "share" | "file" | "other";
 export interface ChatMessageMedia {
@@ -368,6 +379,8 @@ export interface ChatMessage {
   /** 兼容旧字段 = message_type */
   type: string; kind: ChatMessageKind; text: string;
   sender_uid: string; sender_sec_uid: string; is_self: boolean; create_time: number;
+  /** 发送者昵称头像（气泡旁头像+群聊昵称，v1.3.4） */
+  sender_nickname: string; sender_avatar: string;
   media: ChatMessageMedia | null; aweme_id: string; aweme_url: string; raw: Rec;
 }
 export async function getConversations(): Promise<{ items: Conversation[]; unreadTotal: number }> {
@@ -407,6 +420,9 @@ export async function getConversations(): Promise<{ items: Conversation[]; unrea
       member_count: memberCount,
       display_name: displayName,
       avatar: str(r.avatar) || str(r.avatar_thumb) || str(u.avatar_thumb) || str(u.avatar),
+      member_avatars: (Array.isArray(r.member_avatars) ? r.member_avatars : [])
+        .map((a: unknown) => str(a)).filter(Boolean).slice(0, 9),
+      is_muted: bool(r.is_muted ?? r.muted ?? r.is_mute),
       last_message: str(r.last_message_text) || str(last.text) || str(last.content) ||
         (typeof r.last_message === "string" ? r.last_message : ""),
       last_time: toMs(r.last_time ?? r.update_time ?? last.create_time),
@@ -414,9 +430,10 @@ export async function getConversations(): Promise<{ items: Conversation[]; unrea
       raw: r,
     };
   });
+  // 后端 unread_total 已排除免打扰；兜底计算同样排除（v1.3.4）
   const unreadTotal = data.unread_total != null || data.unread_count != null
     ? Math.max(0, num(data.unread_total ?? data.unread_count))
-    : items.reduce((sum, c) => sum + c.unread_count, 0);
+    : items.reduce((sum, c) => sum + (c.is_muted ? 0 : c.unread_count), 0);
   return { items, unreadTotal };
 }
 const CHAT_KINDS: ChatMessageKind[] = ["text", "image", "video", "voice", "emoji", "share", "file", "other"];
@@ -449,6 +466,9 @@ function normChatMessage(r: Rec, i: number, selfUid: string): ChatMessage {
     text,
     sender_uid: sender,
     sender_sec_uid: str(r.sender_sec_uid) || str(asRec(r.sender).sec_uid),
+    sender_nickname: str(r.sender_nickname) || str(asRec(r.sender).nickname),
+    sender_avatar: str(r.sender_avatar) || str(asRec(r.sender).avatar)
+      || str(asRec(r.sender).avatar_thumb),
     is_self: bool(r.is_self ?? r.from_me ?? r.is_me) || (Boolean(selfUid) && sender === selfUid),
     create_time: toMs(r.create_time ?? r.time ?? r.timestamp),
     media: normChatMedia(r.media),

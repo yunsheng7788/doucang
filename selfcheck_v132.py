@@ -71,7 +71,10 @@ def advice_for(error):
         return "接口参数问题（多半是抖音改了参数要求）：复制自检报告发给维护者修"
     if any(k in low for k in ("antispam", "verify_check", "captcha")) \
             or "人机" in msg:
-        return "被抖音风控/人机验证拦下：等几分钟、别连续重试，或在抖音网页版完成一次验证后再自检"
+        # 与参数错误明确区分：verify_check 是参数已对、被人机验证拦下
+        return ("被抖音人机验证拦下（verify_check，参数没问题）：到搜索页"
+                "点「打开验证窗口」完成一次验证后会自动重试，再自检；"
+                "别连续重试加重风控")
     if "返回 0" in msg or "search_nil" in low or "未搜到" in msg:
         return ("搜索接口返回 0 条（关键词「抖音」应有结果，疑似搜索参数/解析"
                 "失效或被静默拦截）：复制自检报告发给维护者对照修")

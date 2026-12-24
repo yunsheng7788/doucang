@@ -527,6 +527,49 @@ def _parse_content(raw):
     return {}
 
 
+# 抖音表情码 -> Unicode（v1.3.4）：文本消息里的 [黑脸] 等表情码
+# 渲染成对应表情；表情消息优先用 content 里的图片 URL，没有图片时
+# 用这里的 Unicode 兜底，不再显示 [黑脸] 原始文字。
+DOUYIN_EMOJI = {
+    "微笑": "😊", "撇嘴": "😒", "色": "😍", "发呆": "😳", "得意": "😏",
+    "流泪": "😢", "害羞": "☺️", "闭嘴": "🤐", "睡": "😴", "大哭": "😭",
+    "尴尬": "😅", "发怒": "😡", "调皮": "😜", "呲牙": "😁", "惊讶": "😲",
+    "难过": "😞", "酷": "😎", "冷汗": "😓", "抓狂": "😫", "吐": "🤮",
+    "偷笑": "🤭", "愉快": "🙂", "白眼": "🙄", "傲慢": "😤", "困": "🥱",
+    "惊恐": "😱", "流汗": "😅", "憨笑": "😄", "悠闲": "😌", "奋斗": "💪",
+    "咒骂": "🤬", "疑问": "🤔", "嘘": "🤫", "晕": "😵‍💫", "衰": "😩",
+    "骷髅": "💀", "敲打": "🔨", "再见": "👋", "擦汗": "😓", "抠鼻": "👃",
+    "鼓掌": "👏", "糗大了": "😬", "坏笑": "😏", "左哼哼": "😤",
+    "右哼哼": "😤", "哈欠": "🥱", "鄙视": "😒", "委屈": "🥺",
+    "快哭了": "😢", "阴险": "😈", "亲亲": "😘", "吓": "😨", "可怜": "🥺",
+    "菜刀": "🔪", "西瓜": "🍉", "啤酒": "🍺", "篮球": "🏀", "乒乓": "🏓",
+    "咖啡": "☕", "饭": "🍚", "猪头": "🐷", "玫瑰": "🌹", "凋谢": "🥀",
+    "嘴唇": "👄", "爱心": "❤️", "心碎": "💔", "蛋糕": "🎂", "闪电": "⚡",
+    "炸弹": "💣", "刀": "🔪", "足球": "⚽", "瓢虫": "🐞", "便便": "💩",
+    "月亮": "🌙", "太阳": "☀️", "礼物": "🎁", "拥抱": "🤗", "强": "👍",
+    "弱": "👎", "握手": "🤝", "胜利": "✌️", "抱拳": "🙏", "勾引": "👆",
+    "拳头": "👊", "差劲": "👎", "爱你": "🤟", "NO": "🙅", "OK": "👌",
+    "爱情": "💑", "飞吻": "😘", "跳跳": "💃", "发抖": "🥶", "怄火": "😤",
+    "转圈": "🌀", "磕头": "🙇", "回头": "↩️", "跳绳": "🤸", "挥手": "👋",
+    "激动": "🤩", "街舞": "💃", "献吻": "😘", "黑脸": "🌚", "捂脸": "🤦",
+    "奸笑": "😏", "机智": "🤓", "皱眉": "😟", "耶": "✌️", "吃瓜": "🍉",
+    "哈士奇": "🐶", "柠檬": "🍋", "狗头": "🐶", "狗": "🐶", "猫": "🐱",
+    "裂开": "🫠", "融化": "🫠", "翻白眼": "🙄", "无语": "😑", "汗": "💦",
+    "泪奔": "😭", "笑哭": "😂", "大笑": "😆", "开心": "😄", "生气": "😠",
+    "思考": "🤔", "点赞": "👍", "比心": "🫰", "打call": "📣", "666": "6️⃣",
+    "玫瑰花": "🌹", "红包": "🧧", "烟花": "🎆", "福": "🧧", "喜": "🎊",
+}
+
+
+def render_emoji_text(text):
+    """把文本里的 [表情名] 替换为 Unicode；未知表情码原样保留。"""
+    if not text or "[" not in str(text):
+        return text or ""
+    return re.sub(r"\[([^\[\]]{1,8})\]",
+                  lambda m: DOUYIN_EMOJI.get(m.group(1), m.group(0)),
+                  str(text))
+
+
 def parse_message(fields, self_uid="", self_sec_uid=""):
     """protobuf 消息字段 dict -> 契约 msg dict。"""
     conv_id = pb_str(fields, 1)
@@ -549,12 +592,20 @@ def parse_message(fields, self_uid="", self_sec_uid=""):
         text = _find_str(content, ("text", "content", "msg")) or \
             (content.get("text") if isinstance(content.get("text"), str) else "")
     elif kind == "emoji":
-        urls = _find_urls(content, ("url", "sticker", "emoji",
-                                    "animate_url", "static_url",
-                                    "resource_url"))
+        # 表情图片优先：emoji/sticker 对象里的 url_list、animate/static
+        urls = _find_urls(content, ("animate_url", "emoji_url",
+                                    "sticker_url", "gif_url", "url",
+                                    "sticker", "emoji", "static_url",
+                                    "image_url", "resource_url",
+                                    "url_list"))
         if urls:
             media = _media(urls, cover=urls[0], content=content)
-        text = _find_str(content, ("text", "name", "desc"))
+        text = _find_str(content, ("text", "name", "desc", "emoji_name"))
+        if not urls:
+            # 无图片地址：[黑脸] 等表情码映射 Unicode 渲染，不显示原文
+            name = text.strip("[]")
+            text = DOUYIN_EMOJI.get(name) or render_emoji_text(text) \
+                or "😊"
     elif kind == "image":
         # 原图优先：resource_url.origin_url_list > url_list
         urls = _find_urls(content, ("resource_url", "image", "pic",
@@ -616,6 +667,9 @@ def parse_message(fields, self_uid="", self_sec_uid=""):
     is_self = bool((self_uid and sender_uid and sender_uid == str(self_uid))
                    or (self_sec_uid and sender_sec
                        and sender_sec == self_sec_uid))
+    # 文本里的 [黑脸] 等抖音表情码渲染为 Unicode（会话列表预览同理，
+    # message_summary 走 text 字段自动受益）
+    text = render_emoji_text(text)
     return {
         "id": server_id or (f"{conv_id}_{index}" if conv_id or index else ""),
         "server_message_id": server_id,
@@ -726,6 +780,66 @@ def _chat_type(conv_type_raw, conv_id, participant_count):
     return "single", "default"
 
 
+def _is_muted(core):
+    """会话免打扰/屏蔽判定（v1.3.4），返回 (muted, source)。
+
+    setting(51) 已知字段：read_index=5、read_index_v2=14、
+    read_badge_count=16、conv_unread_union=31；其前布尔位按字节 IM
+    会话设置惯例为 is_top=2、is_mute=3、is_block=4。另扫 metadata
+    字符串里的 mute/disturb/shield 标记兜底。真实字段待本机验证，
+    source 透传供核对。"""
+    setting = pb_msg(core, 51)
+    if pb_int(setting, 3, 0):
+        return True, "setting.is_mute(3)"
+    if pb_int(setting, 4, 0):
+        return True, "setting.is_block(4)"
+    metadata = pb_msg(core, 50)
+    for node in (metadata, core):
+        for value in (node or {}).values():
+            for v in value if isinstance(value, list) else [value]:
+                if isinstance(v, bytes):
+                    v = v.decode("utf-8", "ignore")
+                if isinstance(v, str):
+                    low = v.lower()
+                    if any(k in low for k in ("\"mute\":1", "\"mute\":true",
+                                              "is_mute", "no_disturb",
+                                              "免打扰")):
+                        return True, "metadata.mute"
+    return False, ""
+
+
+def _group_avatar(core):
+    """群头像：扫 core/metadata 里的图片 URL（排除成员块与最近消息，
+    它们不在 core 内）。优先含 avatar/icon 的地址。"""
+    urls = []
+
+    def scan(node, depth=0):
+        if depth > 4 or not isinstance(node, dict):
+            return
+        for key, value in node.items():
+            if key in (6,):  # participants 块，成员头像不算群头像
+                continue
+            for v in value if isinstance(value, list) else [value]:
+                if isinstance(v, bytes):
+                    text = v.decode("utf-8", "ignore")
+                    if text.startswith(("http://", "https://")):
+                        urls.append(text)
+                    elif depth < 4:
+                        scan(pb_parse(v), depth + 1)
+                elif isinstance(v, str) and v.startswith(
+                        ("http://", "https://")):
+                    urls.append(v)
+                elif isinstance(v, dict):
+                    scan(v, depth + 1)
+
+    scan(pb_msg(core, 50))
+    scan(core)
+    for u in urls:
+        if any(k in u.lower() for k in ("avatar", "icon", "group")):
+            return u
+    return urls[0] if urls else ""
+
+
 def parse_conversations(data, self_uid="", self_sec_uid=""):
     """data = envelope body 内 2043 字段的解析 dict。"""
     items = []
@@ -779,6 +893,7 @@ def parse_conversations(data, self_uid="", self_sec_uid=""):
         last = max(recent, key=lambda m: (m["create_time"], m["index"]),
                    default=None)
         unread, badge, read_badge = _unread_count(core)
+        muted, mute_source = _is_muted(core)
         items.append({
             "conversation_id": conv_id,
             # short_id 是 int64 大整数（常 >2^53）：必须以字符串过 JSON，
@@ -798,7 +913,13 @@ def parse_conversations(data, self_uid="", self_sec_uid=""):
             # nickname 兼容旧前端/导出目录名：群聊=群名（或群聊（N人）），
             # 单聊=对方昵称（后续 _fill_nicknames 补齐）。
             "nickname": display_name,
-            "avatar": "",
+            # 群聊优先群头像字段；没有则前端用 member_avatars 拼宫格
+            "avatar": _group_avatar(core) if is_group else "",
+            "participants": participants,
+            "member_avatars": [],
+            # 免打扰/屏蔽：未读不计角标、列表灰点+免打扰图标（v1.3.4）
+            "is_muted": muted,
+            "mute_source": mute_source,
             "peer_sec_uid": peer.get("sec_uid", ""),
             "peer_uid": peer.get("uid", ""),
             "last_message": message_summary(last) if last else "",
@@ -811,21 +932,19 @@ def parse_conversations(data, self_uid="", self_sec_uid=""):
     return items
 
 
-def _fill_nicknames(items, cookie):
-    """POST /aweme/v1/web/im/user/info/ 补对方昵称头像（失败不阻断列表）。"""
-    secs = []
-    for it in items:
-        if it.get("is_group") or it.get("chat_type") == "group":
-            continue  # 群聊显示群名，不能拿某个群成员的昵称/头像覆盖
-        sec = it.get("peer_sec_uid")
-        if sec and sec not in secs and (not it.get("nickname")
-                                        or not it.get("avatar")):
-            secs.append(sec)
-    if not secs:
-        return items
+def _row_avatar(row):
+    return _first_url(row.get("avatar_thumb")) or \
+        _first_url(row.get("avatar_medium")) or \
+        _first_url(row.get("avatar_larger")) or \
+        (row.get("avatar") if isinstance(row.get("avatar"), str) else "")
+
+
+def _user_info_map(secs, cookie):
+    """POST /aweme/v1/web/im/user/info/ 批量补昵称头像（失败返回空）。"""
+    secs = [s for s in dict.fromkeys(secs) if s]
     api_request = getattr(srv, "api_request", None) if srv else None
-    if not api_request:
-        return items
+    if not secs or not api_request:
+        return {}
     info = {}
     for i in range(0, len(secs), 50):
         chunk = secs[i:i + 50]
@@ -848,8 +967,40 @@ def _fill_nicknames(items, cookie):
             sec = row.get("sec_uid") or row.get("sec_user_id") or ""
             if sec:
                 info[sec] = row
+    return info
+
+
+def _fill_nicknames(items, cookie):
+    """补单聊对方昵称头像 + 群成员头像（群头像缺失时拼宫格，v1.3.4）。
+    群聊显示群名，不能拿某个群成员的昵称覆盖。失败不阻断列表。"""
+    secs = []
     for it in items:
         if it.get("is_group") or it.get("chat_type") == "group":
+            for p in (it.get("participants") or [])[:9]:
+                if p.get("sec_uid"):
+                    secs.append(p["sec_uid"])
+            continue
+        sec = it.get("peer_sec_uid")
+        if sec and (not it.get("nickname") or not it.get("avatar")):
+            secs.append(sec)
+    info = _user_info_map(secs, cookie)
+    if not info:
+        return items
+    for it in items:
+        if it.get("is_group") or it.get("chat_type") == "group":
+            avatars = []
+            for p in it.get("participants") or []:
+                row = info.get(p.get("sec_uid") or "")
+                if not row:
+                    continue
+                if row.get("nickname"):
+                    p["nickname"] = row["nickname"]
+                avatar = _row_avatar(row)
+                if avatar:
+                    p["avatar"] = avatar
+                    if len(avatars) < 9:
+                        avatars.append(avatar)
+            it["member_avatars"] = avatars
             continue
         row = info.get(it.get("peer_sec_uid") or "")
         if not row:
@@ -857,13 +1008,23 @@ def _fill_nicknames(items, cookie):
         if row.get("nickname"):
             it["nickname"] = row["nickname"]
             it["display_name"] = row["nickname"]
-        avatar = _first_url(row.get("avatar_thumb")) or \
-            _first_url(row.get("avatar_medium")) or \
-            _first_url(row.get("avatar_larger")) or \
-            (row.get("avatar") if isinstance(row.get("avatar"), str) else "")
+        avatar = _row_avatar(row)
         if avatar:
             it["avatar"] = avatar
     return items
+
+
+def _fill_sender_info(msgs, cookie):
+    """给历史消息补发送者昵称头像（自己/对方/群成员，v1.3.4）。
+    按 sender_sec_uid 批量查 im/user/info，失败不阻断历史。"""
+    secs = [m.get("sender_sec_uid") for m in msgs
+            if m.get("sender_sec_uid")]
+    info = _user_info_map(secs, cookie)
+    for m in msgs:
+        row = info.get(m.get("sender_sec_uid") or "")
+        m["sender_nickname"] = (row or {}).get("nickname") or ""
+        m["sender_avatar"] = _row_avatar(row) if row else ""
+    return msgs
 
 
 def conversations():
@@ -878,10 +1039,15 @@ def conversations():
         if not it["nickname"]:
             it["nickname"] = "未命名群聊" if it.get("is_group") else "未命名会话"
             it["display_name"] = it["nickname"]
-    unread_total = sum(max(0, it.get("unread_count") or 0) for it in items)
+    # 免打扰/屏蔽会话未读不计入角标总数（手机上屏蔽的群不扎眼，v1.3.4）
+    unread_total = sum(max(0, it.get("unread_count") or 0) for it in items
+                       if not it.get("is_muted"))
+    unread_muted = sum(max(0, it.get("unread_count") or 0) for it in items
+                       if it.get("is_muted"))
     return {"success": True, "items": items, "self_uid": self_uid,
             "self_sec_uid": self_sec,
-            "unread_total": unread_total, "unread_count": unread_total}
+            "unread_total": unread_total, "unread_count": unread_total,
+            "unread_muted_total": unread_muted}
 
 
 # ---------------------------------------------------------------- 历史消息
@@ -942,6 +1108,7 @@ def history(query):
     msgs, next_cursor, has_more = _history_page(
         cookie, conv_id, conv_type, short_id, cursor, count,
         self_uid, self_sec)
+    msgs = _fill_sender_info(msgs, cookie)
     # cursor 可能是 64 位大整数：字符串过 JSON，前端原样回传不丢精度
     return {"success": True, "items": msgs, "messages": msgs,
             "cursor": str(next_cursor), "cursor_str": str(next_cursor),

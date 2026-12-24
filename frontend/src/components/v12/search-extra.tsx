@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { CheckSquare, Download, Hash, Loader2, Music, Pause, Play, Search, Square } from "lucide-react";
+import { CheckSquare, Download, Hash, Loader2, Music, Pause, Play, Search, ShieldCheck, Square } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import { VideoCard, VIDEO_CARD_GRID_CLASS } from "@/components/search/video-card";
@@ -7,7 +7,7 @@ import { VideoDetailModal } from "@/components/modals/video-detail";
 import { FullscreenPlayer } from "@/components/player/lazy-fullscreen-player";
 import { useDownloads } from "@/hooks/use-downloads";
 import { useSearchStore } from "@/stores/search-store";
-import { mediaProxyUrl, type VideoInfo } from "@/lib/tauri";
+import { markSearchVerifyDone, mediaProxyUrl, openVerifyBrowser, type VideoInfo } from "@/lib/tauri";
 import { videoAuthorToUserInfo } from "@/lib/video-author";
 import { formatDuration, formatNumber } from "@/lib/utils";
 import { searchMusic, searchTopics, searchVideos, type MusicItem, type TopicItem } from "@/lib/v12-api";
@@ -27,6 +27,8 @@ export function SearchExtraPanel({ kind, initialKeyword }: { kind: SearchExtraKi
   const [loading, setLoading] = useState(false);
   const [loadingMore, setLoadingMore] = useState(false);
   const [error, setError] = useState("");
+  const [verifyUrl, setVerifyUrl] = useState("");
+  const [verifying, setVerifying] = useState(false);
   const [videos, setVideos] = useState<VideoInfo[]>([]);
   const [topics, setTopics] = useState<TopicItem[]>([]);
   const [musics, setMusics] = useState<MusicItem[]>([]);
@@ -66,8 +68,15 @@ export function SearchExtraPanel({ kind, initialKeyword }: { kind: SearchExtraKi
         setMusics(data);
       }
       setError("");
+      setVerifyUrl("");
     } catch (e) {
-      if (req === requestRef.current) setError(e instanceof Error ? e.message : `搜索${META[kind].label}失败`);
+      if (req === requestRef.current) {
+        setError(e instanceof Error ? e.message : `搜索${META[kind].label}失败`);
+        const err = e as Error & { need_verify?: boolean; verify_url?: string };
+        setVerifyUrl(err.need_verify
+          ? err.verify_url || `https://www.douyin.com/search/${encodeURIComponent(keywordTrim)}?type=${kind === "videos" ? "video" : "general"}`
+          : "");
+      }
     } finally {
       if (req === requestRef.current) { setLoading(false); setLoadingMore(false); }
     }
@@ -118,7 +127,45 @@ export function SearchExtraPanel({ kind, initialKeyword }: { kind: SearchExtraKi
             搜索
           </Button>
         </div>
-        {error && <div className="mt-3"><ErrorBanner message={error} onRetry={() => void run(submitted || keyword, true)} /></div>}
+        {error && verifyUrl ? (
+          <div className="mt-3 flex flex-col gap-3 rounded-[16px] bg-warning-soft px-3.5 py-3 text-warning shadow-[inset_0_0_0_1px_rgba(245,158,11,0.22)] sm:flex-row sm:items-center sm:justify-between">
+            <div className="flex min-w-0 items-start gap-3">
+              <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-[11px] bg-warning/15">
+                <ShieldCheck className="h-4.5 w-4.5" />
+              </div>
+              <div className="min-w-0">
+                <div className="text-[0.82rem] font-semibold text-text">搜索被抖音人机验证拦下</div>
+                <div className="mt-0.5 text-[0.74rem] leading-relaxed text-text-secondary">
+                  点「打开验证窗口」完成一次验证，关窗后自动重试；网页版在浏览器完成验证后点「已完成验证」。
+                </div>
+              </div>
+            </div>
+            <div className="flex shrink-0 flex-wrap items-center gap-2">
+              <Button size="sm" disabled={loading || verifying} onClick={() => void (async () => {
+                setVerifying(true);
+                try {
+                  const result = await openVerifyBrowser(verifyUrl, submitted || keyword);
+                  if (result.success) {
+                    await markSearchVerifyDone();
+                    await run(submitted || keyword, true);
+                  }
+                } finally { setVerifying(false); }
+              })()}>
+                {verifying ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <ShieldCheck className="h-3.5 w-3.5" />}
+                {verifying ? "等待验证完成…" : "打开验证窗口"}
+              </Button>
+              <Button size="sm" variant="success-outline" disabled={loading || verifying}
+                onClick={() => void (async () => {
+                  await markSearchVerifyDone();
+                  await run(submitted || keyword, true);
+                })()}>
+                已完成验证
+              </Button>
+            </div>
+          </div>
+        ) : error ? (
+          <div className="mt-3"><ErrorBanner message={error} onRetry={() => void run(submitted || keyword, true)} /></div>
+        ) : null}
       </section>
 
       {loading && resultCount === 0 ? (

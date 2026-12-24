@@ -18,7 +18,7 @@ import {
   type RecentSearch,
   type RecentSearchUser,
 } from "@/lib/recent-searches";
-import type { UserInfo } from "@/lib/tauri";
+import { openVerifyBrowser, type UserInfo } from "@/lib/tauri";
 import { cn, formatNumber } from "@/lib/utils";
 import { UserAvatar } from "./user-detail";
 import { SearchExtraPanel, type SearchExtraKind } from "@/components/v12/search-extra";
@@ -50,6 +50,7 @@ export function SearchView() {
   const [history, setHistory] = useState<RecentSearchUser[]>([]);
   const [recentKeywords, setRecentKeywords] = useState<RecentSearch[]>([]);
   const [historyPage, setHistoryPage] = useState(1);
+  const [verifying, setVerifying] = useState(false);
 
   const totalHistoryPages = Math.max(1, Math.ceil(history.length / HISTORY_PAGE_SIZE));
   const safeHistoryPage = Math.min(historyPage, totalHistoryPages);
@@ -79,6 +80,22 @@ export function SearchView() {
     setRecentKeywords(saveRecentSearch(keyword));
     await search(keyword);
     syncHistory();
+  };
+
+  const handleOpenVerifyWindow = async () => {
+    if (!pendingVerifySearch || searching || verifying) return;
+    setVerifying(true);
+    try {
+      const result = await openVerifyBrowser(
+        pendingVerifySearch.verifyUrl, pendingVerifySearch.keyword);
+      if (result.success) {
+        // 桌面版关窗即完成：自动重试原搜索
+        await handleResumeVerifySearch();
+      }
+      // 网页版已新开标签：等用户回来点「已完成验证」
+    } finally {
+      setVerifying(false);
+    }
   };
 
   const handleResumeVerifySearch = async () => {
@@ -277,17 +294,25 @@ export function SearchView() {
                     <ShieldCheck className="h-4.5 w-4.5" />
                   </div>
                   <div className="min-w-0">
-                    <div className="text-[0.82rem] font-semibold text-text">完成验证后继续搜索</div>
-                    <div className="mt-0.5 truncate text-[0.74rem] text-text-secondary">
-                      {pendingVerifySearch.message}，将继续搜索“{pendingVerifySearch.keyword}”
+                    <div className="text-[0.82rem] font-semibold text-text">搜索被抖音人机验证拦下</div>
+                    <div className="mt-0.5 text-[0.74rem] leading-relaxed text-text-secondary">
+                      点「打开验证窗口」在抖音页面完成一次验证，关窗后自动继续搜索“{pendingVerifySearch.keyword}”；网页版在浏览器完成验证后点「已完成验证」。
                     </div>
                   </div>
                 </div>
-                <div className="flex shrink-0 items-center gap-2 sm:justify-end">
+                <div className="flex shrink-0 flex-wrap items-center gap-2 sm:justify-end">
+                  <Button
+                    size="sm"
+                    disabled={searching || verifying}
+                    onClick={() => void handleOpenVerifyWindow()}
+                  >
+                    {verifying ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <ShieldCheck className="h-3.5 w-3.5" />}
+                    {verifying ? "等待验证完成…" : "打开验证窗口"}
+                  </Button>
                   <Button
                     size="sm"
                     variant="success-outline"
-                    disabled={searching}
+                    disabled={searching || verifying}
                     onClick={() => void handleResumeVerifySearch()}
                   >
                     {searching ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <ShieldCheck className="h-3.5 w-3.5" />}

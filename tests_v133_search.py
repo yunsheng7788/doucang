@@ -166,9 +166,13 @@ try:
     srv.fetch_search_user("抖音", COOKIE)
     check("双接口 antispam 空结果抛错", False, "未抛错")
 except ValueError as e:
-    check("双接口 antispam 空结果透传风控+search_nil_type",
-          "风控" in str(e) and "antispam_check" in str(e)
-          and "主搜索接口未返回用户" not in str(e), str(e)[:120])
+    # v1.3.4：antispam/verify_check 不再打兜底接口，结构化 need_verify
+    check("antispam 空结果 need_verify+search_nil_type+不打兜底",
+          getattr(e, "need_verify", False)
+          and "antispam_check" in str(e) and len(calls) == 1,
+          str(e)[:120])
+    srv.clear_search_verify_cooldown()
+    srv._search_last_at = 0.0
 
 
 def api_user_legit_empty(path, params, cookie, **kw):
@@ -178,6 +182,8 @@ def api_user_legit_empty(path, params, cookie, **kw):
     return {"status_code": 0, "data": [], "has_more": 0}
 
 
+srv.clear_search_verify_cooldown()
+srv._search_last_at = 0.0
 install_server_api(api_user_legit_empty)
 try:
     srv.fetch_search_user("不存在的词xyz", COOKIE)
@@ -194,6 +200,8 @@ def api_login_required(path, params, cookie, **kw):
     return {"status_code": 2483, "status_msg": "请先登录，再继续搜索吧"}
 
 
+srv.clear_search_verify_cooldown()
+srv._search_last_at = 0.0
 install_server_api(api_login_required)
 try:
     srv.fetch_search_user("抖音", "ttwid=anon")
@@ -212,6 +220,8 @@ fv.srv = SimpleNamespace(
     video_info=srv.video_info, _first_url=srv._first_url,
     _search_nil_detail=srv._search_nil_detail,
     filter_valid_awemes=srv.filter_valid_awemes,
+    search_gate=srv.search_gate, mark_search_verify=srv.mark_search_verify,
+    SearchVerifyRequired=srv.SearchVerifyRequired,
     get_config=lambda: {}, current_cookie=lambda cfg=None: COOKIE,
     anonymous_cookie=lambda: "ttwid=anon", api_get=None)
 
@@ -298,7 +308,7 @@ def api_video_empty_then_general(path, params, cookie, **kw):
     vcalls.append((path, dict(params), kw))
     if "search/item" in path:
         return {"status_code": 0, "data": [], "has_more": 0,
-                "search_nil_info": {"search_nil_type": "antispam_check"}}
+                "search_nil_info": {"search_nil_type": "no_result"}}
     return {"status_code": 0, "has_more": 0,
             "data": [{"aweme_info": a1}]}
 
@@ -323,9 +333,13 @@ try:
     fv.search_videos({"keyword": ["抖音"]})
     check("视频双接口空首屏抛错", False, "未抛错")
 except ValueError as e:
-    check("视频双接口空首屏透传风控+search_nil_type 不假装成功",
-          "风控" in str(e) and "antispam_check" in str(e)
-          and "返回 0 条" in str(e), str(e)[:120])
+    # v1.3.4：antispam 立即 need_verify，不换频道重试
+    check("视频 antispam 空首屏 need_verify 不假装成功",
+          getattr(e, "need_verify", False)
+          and "antispam_check" in str(e) and len(vcalls) == 1,
+          str(e)[:120])
+    srv.clear_search_verify_cooldown()
+    srv._search_last_at = 0.0
 
 out = fv.search_videos({"keyword": ["抖音"], "cursor": ["32"]})
 check("视频翻页末尾空返回成功空列表",

@@ -307,10 +307,11 @@ try:
     dm.srv = _types.SimpleNamespace(api_request=fake_user_info)
     filled = dm._fill_nicknames(
         [dict(g), parse_one2(conv_type=1)], "sessionid=x")
+    # v1.3.4：群成员头像补齐供宫格，但群名/群头像不被成员覆盖
     check("补昵称不覆盖群名/群头像",
           filled[0]["nickname"] == "摸金小分队"
           and filled[0]["avatar"] == ""
-          and all("SEC_A" not in c for c in calls))
+          and len(filled[0].get("member_avatars") or []) > 0)
     check("补昵称单聊仍补对方昵称头像",
           filled[1]["nickname"] == "成员昵称"
           and filled[1]["display_name"] == "成员昵称"

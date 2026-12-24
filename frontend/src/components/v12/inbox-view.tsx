@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
-  AtSign, Bell, BellRing, Download, ExternalLink, File, FolderDown, Heart, Loader2,
+  AtSign, Bell, BellOff, BellRing, Download, ExternalLink, File, FolderDown, Heart, Loader2,
   MessageCircle, MessageSquareText, Pause, Play, Radio, RefreshCw, ShieldCheck, Star, User, UserPlus, Users,
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
@@ -374,8 +374,8 @@ function VideoBlock({ msg }: { msg: ChatMessage }) {
   );
 }
 
-function MessageRow({ msg, saving, onSave, onSaveAs, onOpenImage }: {
-  msg: ChatMessage; saving: boolean;
+function MessageRow({ msg, conv, saving, onSave, onSaveAs, onOpenImage }: {
+  msg: ChatMessage; conv: Conversation; saving: boolean;
   onSave: (m: ChatMessage) => void; onSaveAs: (m: ChatMessage) => void; onOpenImage: (m: ChatMessage) => void;
 }) {
   const media = msg.media;
@@ -390,6 +390,11 @@ function MessageRow({ msg, saving, onSave, onSaveAs, onOpenImage }: {
         <img src={mediaProxyUrl(src, "image")} alt={msg.kind === "emoji" ? "表情" : "图片"} loading="lazy"
           className={cn("rounded-[12px] object-contain", msg.kind === "emoji" ? "max-h-[140px] max-w-[140px]" : "max-h-[320px] max-w-[280px]")} />
       </button>
+    ) : msg.kind === "emoji" ? (
+      // 无表情图片地址：后端已把 [黑脸] 等映射为 Unicode，大号渲染
+      <span className="block px-1 text-[2.4rem] leading-none" title="表情">
+        {msg.text || "😊"}
+      </span>
     ) : <p className="text-[0.82rem] text-text-secondary">[{KIND_LABEL[msg.kind]}消息，暂无图片地址]</p>;
   } else if (msg.kind === "video") {
     body = <VideoBlock msg={msg} />;
@@ -435,16 +440,25 @@ function MessageRow({ msg, saving, onSave, onSaveAs, onOpenImage }: {
   }
 
   const isPlainText = msg.kind === "text";
+  // 发送者头像：自己/对方都显示；后端没补到时单聊对方用会话头像兜底
+  const senderAvatar = msg.sender_avatar
+    || (!msg.is_self && !conv.is_group ? conv.avatar : "");
+  const senderName = msg.sender_nickname
+    || (msg.is_self ? "我" : conv.is_group ? "" : conv.nickname);
   return (
-    <div className={cn("flex", msg.is_self ? "justify-end" : "justify-start")}>
-      <div className="max-w-[78%]">
+    <div className={cn("flex items-start gap-2.5", msg.is_self ? "flex-row-reverse" : "flex-row")}>
+      <Avatar src={senderAvatar} name={senderName || "?"} className="mt-0.5 h-9 w-9" />
+      <div className="min-w-0 max-w-[72%]">
+        {conv.is_group && !msg.is_self && senderName && (
+          <div className="mb-1 truncate text-[0.68rem] font-medium text-text-muted">{senderName}</div>
+        )}
         <div className={cn("rounded-[16px]",
           isPlainText ? "px-3.5 py-2.5" : "p-2",
           msg.is_self
             ? isPlainText ? "rounded-br-[6px] bg-accent" : "rounded-br-[6px] bg-accent-soft"
             : "rounded-bl-[6px] bg-surface-raised")}>
           {body}
-          {!isPlainText && msg.kind !== "share" && msg.text && (
+          {!isPlainText && msg.kind !== "share" && msg.kind !== "emoji" && msg.text && (
             <p className="mt-1.5 whitespace-pre-wrap break-words px-1 text-[0.78rem] leading-relaxed text-text-secondary">{msg.text}</p>
           )}
         </div>
@@ -487,6 +501,23 @@ function ChatTypeBadge({ conv }: { conv: Conversation }) {
 }
 
 function ConvAvatar({ conv, className }: { conv: Conversation; className?: string }) {
+  // 群聊无群头像：成员头像拼宫格（最多 9 张），不再是占位图标（v1.3.4）
+  if (conv.is_group && !conv.avatar && conv.member_avatars.length > 0) {
+    const avatars = conv.member_avatars.slice(0, 9);
+    const cols = avatars.length <= 1 ? 1 : avatars.length <= 4 ? 2 : 3;
+    return (
+      <span
+        className={cn("grid shrink-0 overflow-hidden rounded-full bg-surface-raised", className)}
+        style={{ gridTemplateColumns: `repeat(${cols}, 1fr)` }}
+        title={conv.group_name ? `群聊「${conv.group_name}」` : "群聊"}
+      >
+        {avatars.map((src, i) => (
+          <img key={`${src}-${i}`} src={mediaProxyUrl(src, "image")} alt="" loading="lazy"
+            className="h-full w-full object-cover" />
+        ))}
+      </span>
+    );
+  }
   if (conv.is_group && !conv.avatar) {
     return (
       <span className={cn("flex shrink-0 items-center justify-center rounded-full bg-accent-soft text-accent", className)}
@@ -733,11 +764,20 @@ function MessagesPanel({ onUnreadTotal }: { onUnreadTotal?: (total: number) => v
                       {c.is_group ? (c.group_name || c.display_name) : c.nickname}
                     </span>
                     <ChatTypeBadge conv={c} />
-                    {c.unread_count > 0 && (
+                    {c.is_muted && (
+                      <span className="flex shrink-0 items-center text-text-muted" title="已设为免打扰，未读不计入角标">
+                        <BellOff className="h-3.5 w-3.5" />
+                      </span>
+                    )}
+                    {c.unread_count > 0 && (c.is_muted ? (
+                      // 免打扰会话：灰色小点，不显示红数字（v1.3.4）
+                      <span className="h-2 w-2 shrink-0 rounded-full bg-text-muted/50"
+                        title={`${c.unread_count} 条未读（免打扰）`} />
+                    ) : (
                       <span className="flex h-4 min-w-4 shrink-0 items-center justify-center rounded-full bg-red-500 px-1 text-[0.62rem] font-bold leading-none text-white">
                         {c.unread_count > 99 ? "99+" : c.unread_count}
                       </span>
-                    )}
+                    ))}
                   </span>
                   <span className="mt-0.5 block truncate text-[0.74rem] text-text-muted">{c.last_message || "暂无消息预览"}</span>
                 </span>
@@ -826,7 +866,7 @@ function MessagesPanel({ onUnreadTotal }: { onUnreadTotal?: (total: number) => v
                       <div className="space-y-3">
                         {messages.map((m) => (
                           <MessageRow
-                            key={`${m.id}-${m.index}`} msg={m} saving={savingId === m.id}
+                            key={`${m.id}-${m.index}`} msg={m} conv={selected} saving={savingId === m.id}
                             onSave={(msg) => void handleSave(msg)}
                             onSaveAs={openSaveAs}
                             onOpenImage={setLightbox}

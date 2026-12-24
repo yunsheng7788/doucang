@@ -43,7 +43,7 @@ def make_srv(fail_keys=()):
     dm = SimpleNamespace(
         conversations=lambda: maybe("dm", {"items": [1, 2]}))
     return SimpleNamespace(
-        APP_VERSION="1.3.3",
+        APP_VERSION="1.3.4",
         get_config=lambda: {},
         current_cookie=lambda cfg=None: FAKE_COOKIE,
         current_sec_uid=lambda cfg=None: FAKE_SEC,
@@ -77,7 +77,7 @@ for want in ("推荐视频", "搜索用户", "搜索视频", "用户主页", "�
     check(f"含检查项 {want}", want in names)
 
 report = sc.build_report(res)
-check("报告含版本号", "v1.3.3" in report)
+check("报告含版本号", "v1.3.4" in report)
 check("报告汇总 17/17", "17/17" in report)
 check("报告明说只读不测写操作", "写操作" in report)
 check("报告不含 sessionid 值", "SECRETSESSION123" not in report)

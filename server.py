@@ -879,6 +879,72 @@ def _check_status(data, what):
                          f" {data.get('status_msg') or ''}（可能被风控或 Cookie 失效）")
     return data
 
+# ---------- 搜索人机验证（v1.3.4） ----------
+# Gao 自检 v1.3.3：搜索参数已对，但 search_nil_type=verify_check 被
+# 抖音人机验证拦下。处理：结构化 need_verify 给前端弹「打开验证窗口」
+# （桌面版 pywebview 打开抖音搜索页、注入登录态，用户完成滑块后自动
+# 重试）；同时搜索降频+验证冷却，避免连续重试风暴加重风控。
+class SearchVerifyRequired(ValueError):
+    """搜索被 verify_check 拦下：need_verify/verify_url 供前端开验证窗。"""
+    need_verify = True
+    error_kind = "verify_check"
+
+    def __init__(self, message, keyword="", search_type="general"):
+        super().__init__(message)
+        self.keyword = keyword or ""
+        self.search_type = search_type or "general"
+        self.verify_url = search_verify_url(self.keyword, self.search_type)
+
+
+def search_verify_url(keyword, search_type="general"):
+    """抖音网页搜索页地址：在该页完成人机验证后搜索接口恢复。"""
+    kw = urllib.parse.quote(str(keyword or "").strip() or "抖音")
+    t = search_type if search_type in ("user", "video", "general") else "general"
+    return f"https://www.douyin.com/search/{kw}?type={t}"
+
+
+_SEARCH_MIN_INTERVAL = 1.0     # 两次上游搜索请求最小间隔（秒）
+_SEARCH_VERIFY_COOLDOWN = 20.0  # verify_check 后冷却，避免重试风暴
+_search_throttle_lock = threading.Lock()
+_search_last_at = 0.0
+_search_verify_until = 0.0
+
+
+def mark_search_verify():
+    global _search_verify_until
+    with _search_throttle_lock:
+        _search_verify_until = time.monotonic() + _SEARCH_VERIFY_COOLDOWN
+
+
+def clear_search_verify_cooldown():
+    """用户完成验证后调用：解除冷却，允许立即重试搜索。"""
+    global _search_verify_until
+    with _search_throttle_lock:
+        _search_verify_until = 0.0
+    return True
+
+
+def search_gate(keyword="", search_type="general"):
+    """上游搜索请求前降频：冷却期内直接抛 need_verify 不打接口；
+    否则保证与上次搜索至少间隔 _SEARCH_MIN_INTERVAL 秒。"""
+    global _search_last_at
+    while True:
+        with _search_throttle_lock:
+            now = time.monotonic()
+            if now < _search_verify_until:
+                wait = _search_verify_until - now
+                raise SearchVerifyRequired(
+                    "搜索被抖音人机验证拦下（verify_check），"
+                    f"请点「打开验证窗口」完成一次验证后再搜"
+                    f"（冷却中，约 {max(1, int(wait + 0.5))} 秒内别连续重试）",
+                    keyword, search_type)
+            gap = _search_last_at + _SEARCH_MIN_INTERVAL - now
+            if gap <= 0:
+                _search_last_at = now
+                return
+        time.sleep(min(gap, 0.5))
+
+
 def _search_identity(cookie):
     """搜索接口的身份参数（对照 DouYin_Spider 搜索实现核对的协议事实，
     自写实现）：uifid 取 UIFID_TEMP/UIFID Cookie 且要同时放请求头，
@@ -1046,6 +1112,7 @@ def fetch_search_user(keyword, cookie):
     errors = []
     # 主接口 discover/search 用户频道（对照 DouYin_Spider search_user）
     try:
+        search_gate(keyword, "user")
         params, headers = _search_user_params(keyword, cookie)
         data = api_get("/aweme/v1/web/discover/search/", params, cookie,
                        referer=referer, extra_headers=headers or None)
@@ -1056,7 +1123,19 @@ def fetch_search_user(keyword, cookie):
             # 抖音号/昵称精确命中排最前
             users.sort(key=_search_user_sort_key(keyword))
             return _cache_put(cache_key, users, 120)
-        errors.append(f"用户搜索接口返回 0 位用户（{_search_nil_detail(data)}）")
+        detail = _search_nil_detail(data)
+        if _search_is_antispam(detail):
+            # verify_check 已明确：不再打兜底接口加重风控，直接给前端
+            # need_verify 开验证窗口（v1.3.4 降频防重试风暴）
+            mark_search_verify()
+            raise SearchVerifyRequired(
+                "搜索被抖音人机验证拦下（verify_check）："
+                f"用户搜索接口返回 0 位用户（{detail}）。"
+                "点「打开验证窗口」完成一次验证后会自动重试",
+                keyword, "user")
+        errors.append(f"用户搜索接口返回 0 位用户（{detail}）")
+    except SearchVerifyRequired:
+        raise
     except Exception as e:
         if "请先登录" in str(e) or "status_code=2483" in str(e):
             raise ValueError("搜索需要登录：请先在设置里扫码登录抖音账号再搜索"
@@ -1065,6 +1144,7 @@ def fetch_search_user(keyword, cookie):
     # 兜底 general/search/single 综合频道（结果里可能带用户卡片）
     try:
         import uuid as _uuid
+        search_gate(keyword, "user")
         params, headers = _search_general_params(keyword, cookie)
         data = api_get("/aweme/v1/web/general/search/single/", params, cookie,
                        referer=("https://www.douyin.com/search/" +
@@ -1088,8 +1168,11 @@ def fetch_search_user(keyword, cookie):
         raise ValueError("搜索需要登录：请先在设置里扫码登录抖音账号再搜索"
                          f"（{joined}）")
     if _search_is_antispam(joined):
-        raise ValueError(f"搜索被抖音风控/人机验证拦下（{joined}）。"
-                         "等几分钟、别连续重试，或在抖音网页版完成一次验证后再试")
+        mark_search_verify()
+        raise SearchVerifyRequired(
+            f"搜索被抖音人机验证拦下（verify_check：{joined}）。"
+            "点「打开验证窗口」完成一次验证后会自动重试",
+            keyword, "user")
     raise ValueError(f"未搜到相关用户（{joined}）。"
                      "关键词没问题的话多半是接口参数/解析失效，"
                      "复制自检报告发给维护者")
@@ -1787,7 +1870,7 @@ def remove_failed(aweme_id):
 
 
 # ---------- better-douyin 界面契约（contracts.ts 形状） ----------
-APP_VERSION = "1.3.3"
+APP_VERSION = "1.3.4"
 
 def _first_url(obj):
     if isinstance(obj, dict):
@@ -2236,9 +2319,18 @@ class Handler(BaseHTTPRequestHandler):
                   "反复出现请截图反馈"
         else:
             msg = str(e)
-        need_login = any(k in msg for k in ("Cookie", "sec_uid", "登录"))
-        self.send_json({"success": False, "message": msg, "error": msg,
-                        "need_login": need_login})
+        need_verify = bool(getattr(e, "need_verify", False)) or \
+            "verify_check" in msg
+        need_login = (not need_verify) and \
+            any(k in msg for k in ("Cookie", "sec_uid", "登录"))
+        payload = {"success": False, "message": msg, "error": msg,
+                   "need_login": need_login, "need_verify": need_verify}
+        if need_verify:
+            payload["error_kind"] = getattr(e, "error_kind", "verify_check")
+            payload["verify_url"] = getattr(e, "verify_url", "") or \
+                search_verify_url(getattr(e, "keyword", ""),
+                                  getattr(e, "search_type", "general"))
+        self.send_json(payload)
 
     # ----- 静态前端 dist/ -----
     def serve_static(self, path):
@@ -2640,6 +2732,12 @@ class Handler(BaseHTTPRequestHandler):
                               "/api/app/comments/images-download"):
                     return self.fail(ValueError(
                         "v1.2.0 功能模块不可用：" + _f120_error))
+            if path == "/api/app/search-verify-done":
+                # 用户在验证窗口/浏览器完成人机验证：解除搜索冷却，
+                # 前端随后自动重试原搜索（v1.3.4）
+                clear_search_verify_cooldown()
+                return self.send_json({"success": True,
+                                       "message": "已解除搜索验证冷却"})
             if path == "/api/app/config":
                 save_app_config(body)
                 return self.send_json({"success": True, "message": "已保存", "config": app_config()})

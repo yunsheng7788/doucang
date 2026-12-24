@@ -1558,6 +1558,10 @@ def _search_single(keyword, channel, offset, cookie, referer_type="general"):
                + f"?aid={_uuid.uuid4()}&type={referer_type}")
     path, params, headers, _count = _search_params(
         keyword, channel, offset, cookie)
+    # v1.3.4 搜索降频+验证冷却：冷却期直接抛 need_verify 不打接口
+    gate = getattr(srv, "search_gate", None)
+    if gate:
+        gate(keyword, referer_type)
     data = srv.api_get(path, params, cookie, referer=referer,
                        extra_headers=headers or None)
     if isinstance(data, dict) and data.get("status_code") not in (0, None):
@@ -1570,15 +1574,32 @@ def _search_single(keyword, channel, offset, cookie, referer_type="general"):
     return data
 
 
+def _raise_if_verify(data, keyword, referer_type):
+    """响应是 verify_check 时标记冷却并抛结构化 need_verify（v1.3.4），
+    调用方不再换频道重试加重风控。"""
+    detail = _search_nil_detail(data)
+    low = detail.lower()
+    if any(k in low for k in ("antispam", "verify_check", "captcha")):
+        mark = getattr(srv, "mark_search_verify", None)
+        if mark:
+            mark()
+        exc = getattr(srv, "SearchVerifyRequired", ValueError)
+        raise exc("搜索被抖音人机验证拦下（verify_check）："
+                  f"接口返回 0 条（{detail}）。"
+                  "点「打开验证窗口」完成一次验证后会自动重试",
+                  keyword, referer_type)
+
+
 def _search_with_fallback(keyword, channels, offset, cookie, referer_type):
     errors = []
     for channel in channels:
         try:
             data = _search_single(keyword, channel, offset, cookie,
                                   referer_type)
+            _raise_if_verify(data, keyword, referer_type)
             return data
         except ValueError as e:
-            if "需要登录" in str(e):
+            if getattr(e, "need_verify", False) or "需要登录" in str(e):
                 raise
             errors.append(f"{channel}: {e}")
     raise ValueError("搜索失败（" + "；".join(errors) + "）")
@@ -1636,8 +1657,10 @@ def search_videos(query):
     for channel in ("aweme_video_web", "aweme_general"):
         try:
             data = _search_single(keyword, channel, offset, cookie, "video")
+            if offset == 0:
+                _raise_if_verify(data, keyword, "video")
         except ValueError as e:
-            if "需要登录" in str(e):
+            if getattr(e, "need_verify", False) or "需要登录" in str(e):
                 raise
             errors.append(f"{channel}: {e}")
             continue
@@ -1666,8 +1689,13 @@ def search_videos(query):
     low = joined.lower()
     if any(k in low for k in ("antispam", "verify_check", "captcha",
                               "风控", "人机", "验证码")):
-        raise ValueError(f"搜索被抖音风控/人机验证拦下（{joined}）。"
-                         "等几分钟、别连续重试，或在抖音网页版完成一次验证后再试")
+        mark = getattr(srv, "mark_search_verify", None)
+        if mark:
+            mark()
+        exc = getattr(srv, "SearchVerifyRequired", ValueError)
+        raise exc(f"搜索被抖音人机验证拦下（verify_check：{joined}）。"
+                  "点「打开验证窗口」完成一次验证后会自动重试",
+                  keyword, "video")
     raise ValueError(f"未搜到相关视频（{joined}）。"
                      "关键词没问题的话多半是接口参数/解析失效，"
                      "复制自检报告发给维护者")

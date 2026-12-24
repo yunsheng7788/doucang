@@ -3,8 +3,8 @@ import {
   getUserDetail,
   type UserDetailResponse,
   getUserVideos,
+  markSearchVerifyDone,
   searchUser,
-  verifyCookie,
   type UserInfo,
   type VideoInfo,
 } from "@/lib/tauri";
@@ -329,13 +329,7 @@ export const useSearchStore = create<SearchStoreState>((set, get) => ({
           },
         });
         addLog(message, "warning");
-        requestVerifyRecovery({
-          verifyUrl: result.verify_url,
-          message,
-          title: "需要验证",
-          actionLabel: "已完成验证",
-          onResume: () => void get().resumeVerifySearch(),
-        });
+        // 搜索页内已有「打开验证窗口」横幅，不再叠加全局横幅/toast
         return;
       }
 
@@ -405,25 +399,8 @@ export const useSearchStore = create<SearchStoreState>((set, get) => ({
   resumeVerifySearch: async () => {
     const pending = get().pendingVerifySearch;
     if (!pending || get().searching) return;
-
-    try {
-      const status = await verifyCookie();
-      if (!status.valid) {
-        if (status.need_verify) {
-          const message = status.message || "验证尚未完成，请完成后重试";
-          useLogStore.getState().addLog(message, "warning");
-          useToastStore.getState().toast(message, "warning", "需要验证");
-          return;
-        }
-
-        const message = status.message || "Cookie 已失效，请重新登录";
-        emitCookieInvalid({ message });
-        return;
-      }
-    } catch {
-      // 继续执行原有重试逻辑
-    }
-
+    // 验证完成：解除后端搜索冷却后自动重试原搜索（v1.3.4）
+    await markSearchVerifyDone();
     await get().search(pending.keyword);
   },
 
