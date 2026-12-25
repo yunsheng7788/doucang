@@ -37,6 +37,7 @@ interface PlayerMediaStageProps {
   noteTitle?: string;
   noteText?: string;
   hasBgm?: boolean;
+  bgmError?: string;
   mediaItems?: VideoMediaItem[];
   onSelectMedia?: (index: number) => void;
   onPrevMedia?: () => void;
@@ -100,6 +101,7 @@ export function PlayerMediaStage({
   noteTitle = "",
   noteText = "",
   hasBgm = false,
+  bgmError = "",
   mediaItems = [],
   onSelectMedia,
   onPrevMedia,
@@ -240,11 +242,16 @@ export function PlayerMediaStage({
           {mediaCount > 1 && (
             <span className="tabular-nums text-white/70">{mediaIndex + 1}/{mediaCount}</span>
           )}
-          {hasBgm && (mediaKind === "images" || mediaKind === "note" || mediaKind === "live_photo") && (
-            <span className="flex items-center gap-0.5 text-white/70">
-              <Music2 className="h-3 w-3" /> BGM
-            </span>
+          {(mediaKind === "images" || mediaKind === "note" || mediaKind === "live_photo") && (
+            hasBgm ? (
+              <span className="flex items-center gap-0.5 text-white/70">
+                <Music2 className="h-3 w-3" /> BGM
+              </span>
+            ) : (
+              <span className="text-white/50">无配乐地址</span>
+            )
           )}
+          {bgmError && <span className="text-amber-300">{bgmError}</span>}
         </div>
       )}
       {mediaCount > 1 && currentMedia && (

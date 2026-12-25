@@ -35,6 +35,7 @@ export interface VideoQualityOption {
 type VideoLikeSource = VideoInfo & {
   cover_url?: string | null;
   bgm_url?: string | null;
+  bgm_candidates?: string[] | null;
   images?: string[] | null;
   live_photos?: string[] | null;
   note_images?: unknown;
@@ -324,6 +325,20 @@ export function getVideoBgmUrl(
     if (audioUrl) return audioUrl;
   }
   return "";
+}
+
+export function getVideoBgmCandidates(
+  video: VideoInfo | null | undefined
+): string[] {
+  if (!video) return [];
+  const source = video as VideoLikeSource;
+  const out: string[] = [];
+  for (const u of [...(source.bgm_candidates || []),
+                   video.music?.play_url || "", source.bgm_url || ""]) {
+    const url = readUrl(u);
+    if (url && !out.includes(url)) out.push(url);
+  }
+  return out;
 }
 
 export function getVideoDurationSeconds(video: VideoInfo | null | undefined): number {

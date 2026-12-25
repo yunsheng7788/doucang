@@ -202,16 +202,27 @@ def _valid_verify_url(verify_url, keyword=""):
     return f"https://www.douyin.com/search/{kw}?type=general"
 
 
+_INJECT_SKIP_KEYS = {
+    "UIFID", "UIFID_TEMP", "s_v_web_id", "ttwid", "msToken",
+    "__ac_nonce", "__ac_signature", "__ac_referer",
+    "bd_ticket_guard_client_data", "bd_ticket_guard_ree_public_key",
+    "sessionid", "sessionid_ss", "sid_guard", "uid_tt", "uid_tt_ss",
+}
+
+
 def _cookie_inject_js(cookie_str):
     """把 Cookie 串组装成 document.cookie 注入脚本（纯函数可测）。
-    值做 JSON 转义防注入；httpOnly Cookie 浏览器会拒绝写入，无副作用。"""
+    v1.4.3：身份票据键不注入——旧值会覆盖 WebView 里刚刷新的
+    UIFID/s_v_web_id/msToken，正是验证后仍被拦的嫌疑之一；
+    登录态靠 WebView profile 本身。"""
     pairs = []
     for part in str(cookie_str or "").split(";"):
         part = part.strip()
         if "=" in part:
             name, value = part.split("=", 1)
             name = name.strip()
-            if name and all(c.isalnum() or c in "_-" for c in name):
+            if name and name not in _INJECT_SKIP_KEYS and \
+                    all(c.isalnum() or c in "_-" for c in name):
                 pairs.append(f"{name}={value.strip()}")
     if not pairs:
         return ""
@@ -463,7 +474,7 @@ class Api:
                         for name, morsel in c.items():
                             harvested[name] = morsel.value
                 except Exception:
-                    break
+                    continue  # 页面跳转期读不到是常态，不能就此放弃收获
             else:
                 return {"success": False,
                         "message": "验证超时（5 分钟），请重试"}
@@ -475,7 +486,9 @@ class Api:
             self._verify_window = None
         if self._verify_cancelled:
             return {"success": False, "message": "已取消验证"}
-        # 把收获的 Cookie 回写后端合并 + 解除冷却，前端自动重试
+        # 把收获的 Cookie 回写后端合并 + 解除冷却，前端自动重试；
+        # 回写诊断（收获/更新键名，脱敏）透传前端显示
+        diag = f"收获{len(harvested)}键"
         try:
             cookie_str = "; ".join(
                 f"{k}={v}" for k, v in harvested.items() if v)
@@ -483,11 +496,80 @@ class Api:
                 f"http://127.0.0.1:{PORT}/api/app/search-verify-done",
                 data=json.dumps({"cookie": cookie_str}).encode(),
                 headers={"Content-Type": "application/json"})
-            urllib.request.urlopen(req, timeout=10).read()
+            with urllib.request.urlopen(req, timeout=10) as r:
+                resp = json.loads(r.read().decode("utf-8", "ignore"))
+            diag = resp.get("verify_diag") or diag
         except Exception:
             pass
         return {"success": True,
-                "message": "验证窗口已关闭，正在自动重试搜索"}
+                "message": f"验证窗口已关闭，正在自动重试搜索（{diag}）"}
+
+    def search_via_webview(self, path, params, keyword=""):
+        """WebView 同源 fetch 搜索（v1.4.3）：隐藏窗口打开抖音搜索页，
+        在页面上下文 fetch 搜索接口——页面 secsdk 自动补 a_bogus/
+        msToken/x-secsdk-web-signature/webid 动态签名，与验证窗内
+        能搜的请求形态一致；后端裸请求补不齐这些，合并 Cookie
+        票据也无济于事。顺带收获 Cookie 回写后端。失败返回 None。"""
+        if webview is None:
+            return None
+        import urllib.parse as _up
+        kw = _up.quote(str(keyword or "抖音"))
+        win = webview.create_window(
+            "抖藏搜索通道", f"https://www.douyin.com/search/{kw}?type=general",
+            width=1100, height=780, hidden=True)
+        try:
+            # 等页面与 secsdk 就绪（loaded 事件 + 缓冲）
+            loaded = threading.Event()
+            try:
+                win.events.loaded += lambda: loaded.set()
+            except Exception:
+                pass
+            loaded.wait(12)
+            time.sleep(2.5)
+            query = _up.urlencode(params or {})
+            js = (
+                "window.__dc_search = null;"
+                "fetch(%s, {credentials: 'include', headers: "
+                "{'Accept': 'application/json'}})"
+                ".then(r => r.text())"
+                ".then(t => { window.__dc_search = t; })"
+                ".catch(e => { window.__dc_search = "
+                "JSON.stringify({__dc_error: String(e)}); });"
+                "'started'" % json.dumps(f"{path}?{query}"))
+            win.evaluate_js(js)
+            deadline = time.time() + 25
+            while time.time() < deadline:
+                time.sleep(0.5)
+                try:
+                    raw = win.evaluate_js("window.__dc_search")
+                except Exception:
+                    continue
+                if raw:
+                    try:
+                        data = json.loads(raw)
+                    except Exception:
+                        return None
+                    # 收获刷新后的身份票据回写后端（键名诊断在 server）
+                    try:
+                        jar = {}
+                        for c in win.get_cookies() or []:
+                            for name, morsel in c.items():
+                                jar[name] = morsel.value
+                        if jar:
+                            server.merge_verify_cookies(
+                                "; ".join(f"{k}={v}" for k, v in jar.items() if v))
+                    except Exception:
+                        pass
+                    return data if isinstance(data, dict) and \
+                        "__dc_error" not in data else None
+            return None
+        except Exception:
+            return None
+        finally:
+            try:
+                win.destroy()
+            except Exception:
+                pass
 
     def cancel_search_verify(self):
         self._verify_cancelled = True
@@ -587,9 +669,11 @@ def main(argv=None):
                        "请关掉已在运行的抖藏后重试。")
         return 2
     threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    api = Api()
+    server.register_webview_search(api.search_via_webview)
     webview.create_window("抖藏 DouCang", f"http://127.0.0.1:{PORT}",
                           width=1180, height=800, min_size=(900, 600),
-                          js_api=Api())
+                          js_api=api)
     # 图标随打包内嵌在 _MEIPASS/assets（--add-data），源码版在同目录
     icon_root = getattr(sys, "_MEIPASS", None) or os.path.dirname(
         os.path.abspath(__file__))

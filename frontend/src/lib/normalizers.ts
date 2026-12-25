@@ -682,6 +682,10 @@ export function normalizeVideo(video: unknown): VideoInfo | null {
     media_urls: normalizedMediaUrls.length > 0 ? normalizedMediaUrls : null,
     return_media_urls: returnMediaUrls,
     bgm_url: musicPlayUrl || null,
+    bgm_candidates: uniqueStrings([
+      ...extractUrls(source.bgm_candidates),
+      ...(musicPlayUrl ? [musicPlayUrl] : []),
+    ]),
     cover_url: cover || null,
     music: musicPlayUrl
       ? {

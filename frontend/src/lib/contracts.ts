@@ -339,6 +339,7 @@ export interface VideoInfo {
   note_title?: string | null;
   status?: VideoStatus | null;
   bgm_url?: string | null;
+  bgm_candidates?: string[] | null;
   cover_url?: string | null;
   music: MusicInfo | null;
 }

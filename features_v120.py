@@ -1027,7 +1027,8 @@ def _user_list(kind, query):
                       "unique_id": info.get("unique_id") or "",
                       "follower_count": info.get("follower_count") or 0,
                       "following_count": info.get("following_count") or 0,
-                      "is_follow": bool(info.get("is_follow"))})
+                      "is_follow": bool(info.get("is_follow")),
+                      "follow_status": info.get("follow_status") or 0})
     has_more = bool(data.get("has_more")) and bool(items)
     next_cursor = str(data.get("max_time") or max_time)
     if has_more and next_cursor == max_time:
@@ -1564,6 +1565,22 @@ def _search_params(keyword, channel, offset, cookie):
     return "/aweme/v1/web/general/search/single/", params, headers, 20
 
 
+def _webview_fallback(path, params, cookie, keyword):
+    fn = getattr(srv, "webview_search", None)
+    if fn is None:
+        return None
+    base = srv._base_params(cookie) if hasattr(srv, "_base_params") else {}
+    data = fn(path, {**base, **params}, keyword)
+    if isinstance(data, dict) and not any(
+            k in _search_nil_detail(data).lower()
+            for k in ("antispam", "verify_check", "captcha")):
+        clear = getattr(srv, "clear_search_verify_cooldown", None)
+        if clear:
+            clear()
+        return data
+    return None
+
+
 def _search_single(keyword, channel, offset, cookie, referer_type="general"):
     import uuid as _uuid
     referer = ("https://www.douyin.com/search/"
@@ -1571,12 +1588,26 @@ def _search_single(keyword, channel, offset, cookie, referer_type="general"):
                + f"?aid={_uuid.uuid4()}&type={referer_type}")
     path, params, headers, _count = _search_params(
         keyword, channel, offset, cookie)
-    # v1.3.4 搜索降频+验证冷却：冷却期直接抛 need_verify 不打接口
     gate = getattr(srv, "search_gate", None)
-    if gate:
-        gate(keyword, referer_type)
+    try:
+        if gate:
+            gate(keyword, referer_type)
+    except ValueError as e:
+        # 冷却期：桌面版走 WebView 同源 fetch 通道
+        wv = _webview_fallback(path, params, cookie, keyword)
+        if wv is not None:
+            return wv
+        raise
     data = srv.api_get(path, params, cookie, referer=referer,
                        extra_headers=headers or None)
+    # verify_check 空结果：WebView 同源 fetch 再试一次（页面 secsdk
+    # 动态签名），成功就不用让用户开验证窗口反复验证
+    if isinstance(data, dict) and any(
+            k in _search_nil_detail(data).lower()
+            for k in ("antispam", "verify_check", "captcha")):
+        wv = _webview_fallback(path, params, cookie, keyword)
+        if wv is not None:
+            return wv
     if isinstance(data, dict) and data.get("status_code") not in (0, None):
         msg = data.get("status_msg") or ""
         if data.get("status_code") == 2483 or "登录" in msg:
@@ -1775,37 +1806,76 @@ def search_music(query):
     return {"success": True, "items": items, "count": len(items)}
 
 
+def _all_user_secs(kind, cap=500):
+    """拉全关注/粉丝 sec_uid 集合（上限 cap），返回 (items, secs)。"""
+    items, fcursor = [], "0"
+    while len(items) < cap:
+        page = _user_list(kind, {"cursor": [fcursor]})
+        items.extend(page["items"])
+        if not page["has_more"] or not page["items"]:
+            break
+        fcursor = str(page["cursor_str"])
+    return items[:cap], {u["sec_uid"] for u in items if u.get("sec_uid")}
+
+
 def following_feed(query):
-    """关注动态流：无独立网页接口证据，走聚合——关注列表（前 50 位）
-    并发拉各自最新 5 条作品，合并按发布时间排序，cursor 为合并列表偏移。
-    聚合结果缓存 2 分钟，翻页不重复请求。"""
+    """关注动态流聚合。v1.4.3 修复好友新动态不进流：此前只聚合
+    关注列表前 50 位，排在后面的好友（互关）永远扫不到。现拉全
+    关注（上限 500）+ 粉丝求互关好友，好友优先扫描（上限 200 位
+    作者、每人最新 5 条按时间取），scope=friends 只看好友。
+    合并按发布时间倒序，缓存 2 分钟，refresh=1 绕过缓存。"""
     cookie = _require_login("关注动态")
     sec = _self_sec_uid(cookie)
+    scope = ((query.get("scope") or ["all"])[0] or "all").strip()
+    if scope not in ("all", "friends"):
+        scope = "all"
+    refresh = ((query.get("refresh") or ["0"])[0] or "0") in ("1", "true")
     try:
         offset = max(0, int((query.get("cursor") or ["0"])[0]))
     except (TypeError, ValueError):
         offset = 0
-    cache_key = srv._ck("following-feed", sec)
-    merged = srv._cache_get(cache_key)
+    cache_key = srv._ck("following-feed", sec, scope)
+    merged = None if refresh else srv._cache_get(cache_key)
+    meta = {}
     if merged is None:
-        followings, fcursor = [], "0"
-        while len(followings) < 50:
-            page = _user_list("following", {"cursor": [fcursor]})
-            followings.extend(page["items"])
-            if not page["has_more"] or not page["items"]:
-                break
-            fcursor = str(page["cursor_str"])
-        secs = [u["sec_uid"] for u in followings if u.get("sec_uid")][:50]
-        if not secs:
+        followings, following_secs = _all_user_secs("following")
+        if not following_secs:
             raise ValueError("关注列表为空，先关注几位作者再看动态")
+        try:
+            _followers, follower_secs = _all_user_secs("follower")
+        except Exception:
+            follower_secs = set()
+        friend_secs = following_secs & follower_secs
+        # follow_status=2 也是互关信号（粉丝列表拉不全时兜底）
+        for u in followings:
+            if u.get("follow_status") == 2 and u.get("sec_uid"):
+                friend_secs.add(u["sec_uid"])
+        ordered = sorted(
+            followings,
+            key=lambda u: 0 if u.get("sec_uid") in friend_secs else 1)
+        if scope == "friends":
+            ordered = [u for u in ordered
+                       if u.get("sec_uid") in friend_secs]
+            if not ordered:
+                raise ValueError("暂无互关好友，或粉丝列表没拉全，稍后刷新再试")
+        secs = [u["sec_uid"] for u in ordered if u.get("sec_uid")][:200]
+        meta = {"following_total": len(following_secs),
+                "friend_count": len(friend_secs),
+                "authors_scanned": len(secs), "scope": scope}
         merged, seen = [], set()
 
         def _latest(s):
             try:
-                return srv.fetch_user_videos(s, cookie, "0", 5)["items"]
+                items = srv.fetch_user_videos(s, cookie, "0", 10)["items"]
             except Exception:
                 return []
-        with ThreadPoolExecutor(max_workers=6) as ex:
+            # 置顶旧作会挤占名额：按发布时间取最新 3 条
+            items = sorted(items, key=lambda v: v.get("create_time") or 0,
+                           reverse=True)[:5]
+            for v in items:
+                v["is_friend"] = s in friend_secs
+            return items
+        with ThreadPoolExecutor(max_workers=8) as ex:
             for videos in ex.map(_latest, secs):
                 for v in videos:
                     if str(v["aweme_id"]) not in seen:
@@ -1813,14 +1883,17 @@ def following_feed(query):
                         merged.append(v)
         merged.sort(key=lambda v: v.get("create_time") or 0, reverse=True)
         srv._cache_put(cache_key, merged, 120)
-    # 组装层同类过滤（缓存里可能还有旧的未过滤聚合结果）
     merged = srv.filter_valid_items(merged)
     page_items = merged[offset:offset + 20]
-    videos = [srv.video_info(v) for v in page_items]
+    videos = []
+    for v in page_items:
+        info = srv.video_info(v)
+        info["is_friend"] = bool(v.get("is_friend"))
+        videos.append(info)
     has_more = offset + 20 < len(merged)
     return {"success": True, "items": videos, "videos": videos,
             "count": len(videos), "has_more": has_more,
-            "source": "aggregate:following+user-videos",
+            "source": "aggregate:following+user-videos", **meta,
             **_cursor_pair(str(offset + 20 if has_more else offset))}
 
 

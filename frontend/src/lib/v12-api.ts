@@ -627,8 +627,8 @@ export async function searchMusic(keyword: string): Promise<MusicItem[]> {
     };
   });
 }
-export async function getFollowingFeed(cursor?: string): Promise<{ videos: VideoInfo[]; cursor: string; hasMore: boolean }> {
-  const data = await apiGet(`/api/app/following-feed${qs({ cursor, count: 30 })}`);
+export async function getFollowingFeed(cursor?: string, scope: "all" | "friends" = "all", refresh = false): Promise<{ videos: VideoInfo[]; cursor: string; hasMore: boolean }> {
+  const data = await apiGet(`/api/app/following-feed${qs({ cursor, count: 30, scope, refresh: refresh ? "1" : undefined })}`);
   return {
     videos: normalizeVideos(pickItems(data, ["videos", "feed"])),
     cursor: str(data.cursor_str) || str(data.cursor) || str(data.next_cursor),

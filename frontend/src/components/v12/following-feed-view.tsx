@@ -24,11 +24,12 @@ export function FollowingFeedView() {
   const [detail, setDetail] = useState<VideoInfo | null>(null);
   const [playerIndex, setPlayerIndex] = useState<number | null>(null);
   const [authorLoadingId, setAuthorLoadingId] = useState<string | null>(null);
+  const [scope, setScope] = useState<"all" | "friends">("all");
 
   const load = useCallback(async (reset: boolean) => {
     if (reset) setLoading(true); else setLoadingMore(true);
     try {
-      const data = await getFollowingFeed(reset ? undefined : cursor || undefined);
+      const data = await getFollowingFeed(reset ? undefined : cursor || undefined, scope, reset);
       setVideos((cur) => {
         if (reset) return data.videos;
         const seen = new Set(cur.map((v) => v.aweme_id));
@@ -43,9 +44,9 @@ export function FollowingFeedView() {
       setLoading(false);
       setLoadingMore(false);
     }
-  }, [cursor]);
+  }, [cursor, scope]);
 
-  useEffect(() => { void load(true); }, []); // eslint-disable-line react-hooks/exhaustive-deps
+  useEffect(() => { void load(true); }, [scope]); // eslint-disable-line react-hooks/exhaustive-deps // eslint-disable-line react-hooks/exhaustive-deps
 
   const openAuthor = async (video: VideoInfo) => {
     const user = videoAuthorToUserInfo(video);
@@ -62,6 +63,15 @@ export function FollowingFeedView() {
           <RefreshCw className={loading ? "h-3.5 w-3.5 animate-spin" : "h-3.5 w-3.5"} /> 刷新
         </Button>
       </PageHeader>
+
+      <div className="mb-4 flex gap-2">
+        {([["all", "全部关注"], ["friends", "好友（互关）"]] as const).map(([key, label]) => (
+          <Button key={key} size="sm" variant={scope === key ? "default" : "outline"}
+            onClick={() => { setVideos([]); setCursor(""); setScope(key); }}>
+            {label}
+          </Button>
+        ))}
+      </div>
 
       <ErrorBanner message={error} onRetry={() => void load(true)} />
 

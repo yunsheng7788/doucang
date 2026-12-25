@@ -9,6 +9,7 @@ interface UsePlayerBgmProps {
   currentMedia: VideoMediaItem | null;
   musicUrl: string;
   bgmProxyUrl: string;
+  bgmProxyCandidates?: string[];
   shouldUseBgmForCurrentMedia: boolean;
   effectiveVolume: number;
   muted: boolean;
@@ -27,6 +28,7 @@ export function usePlayerBgm({
   currentMedia,
   musicUrl,
   bgmProxyUrl,
+  bgmProxyCandidates = [],
   shouldUseBgmForCurrentMedia,
   effectiveVolume,
   muted,
@@ -39,6 +41,8 @@ export function usePlayerBgm({
   bgmRef,
 }: UsePlayerBgmProps) {
   const [bgmPlaying, setBgmPlaying] = useState(false);
+  const [bgmError, setBgmError] = useState("");
+  const bgmCandidateIndexRef = useRef(0);
   const bgmSourceKeyRef = useRef("");
   const bgmDesiredPlayingRef = useRef(false);
   const bgmPlayPendingRef = useRef(false);
@@ -47,16 +51,20 @@ export function usePlayerBgm({
 
   useEffect(() => {
     bgmManuallyPausedRef.current = false;
+    bgmCandidateIndexRef.current = 0;
+    setBgmError("");
   }, [currentVideo?.aweme_id, musicUrl]);
 
   const ensureBgmSource = useCallback(() => {
     const audio = bgmRef.current;
     if (!audio || !bgmProxyUrl) return null;
-    if (bgmSourceKeyRef.current !== bgmProxyUrl) {
+    const candidates = bgmProxyCandidates.length > 0 ? bgmProxyCandidates : [bgmProxyUrl];
+    const target = candidates[Math.min(bgmCandidateIndexRef.current, candidates.length - 1)];
+    if (bgmSourceKeyRef.current !== target) {
       bgmPlayRequestSeqRef.current += 1;
       bgmPlayPendingRef.current = false;
-      bgmSourceKeyRef.current = bgmProxyUrl;
-      audio.src = bgmProxyUrl;
+      bgmSourceKeyRef.current = target;
+      audio.src = target;
       audio.loop = true;
       audio.preload = "auto";
       audio.load();
@@ -65,7 +73,7 @@ export function usePlayerBgm({
     audio.muted = muted || volume === 0;
     applyPlaybackRateToNode(audio, playbackRateRef.current);
     return audio;
-  }, [bgmProxyUrl, effectiveVolume, muted, playbackRateRef, volume]);
+  }, [bgmProxyUrl, bgmProxyCandidates, effectiveVolume, muted, playbackRateRef, volume]);
 
   const playBgm = useCallback(() => {
     if (bgmManuallyPausedRef.current) {
@@ -93,12 +101,29 @@ export function usePlayerBgm({
         return;
       }
       setBgmPlaying(true);
-    }).catch(() => {
+    }).catch((err: unknown) => {
       if (requestSeq !== bgmPlayRequestSeqRef.current) return;
       bgmPlayPendingRef.current = false;
       setBgmPlaying(false);
+      const name = err instanceof Error ? err.name : "";
+      if (name === "NotAllowedError") {
+        setBgmError("BGM 被自动播放策略拦下，点一下画面即可出声");
+        return;
+      }
+      // 当前地址播不了（CDN 403/格式）：换候选链下一个
+      const candidates = bgmProxyCandidates.length > 0 ? bgmProxyCandidates : [bgmProxyUrl];
+      if (bgmCandidateIndexRef.current + 1 < candidates.length) {
+        bgmCandidateIndexRef.current += 1;
+        bgmSourceKeyRef.current = "";
+        playBgmRef.current();
+      } else {
+        setBgmError("BGM 地址全部播不了（CDN 拒绝或已过期），刷新详情后重试");
+      }
     });
   }, [ensureBgmSource]);
+
+  const playBgmRef = useRef<() => void>(() => {});
+  playBgmRef.current = playBgm;
 
   const pauseBgm = useCallback(() => {
     bgmDesiredPlayingRef.current = false;
@@ -138,7 +163,8 @@ export function usePlayerBgm({
       open &&
         currentMedia &&
         shouldUseBgmForCurrentMedia &&
-        (playing || desiredPlayingRef.current) &&
+        (playing || desiredPlayingRef.current ||
+          currentMedia.type === "image") &&
         loadState !== "error"
     );
 
@@ -165,22 +191,35 @@ export function usePlayerBgm({
     const audio = bgmRef.current;
     if (!audio) return;
 
-    const handlePlay = () => setBgmPlaying(true);
+    const handlePlay = () => { setBgmPlaying(true); setBgmError(""); };
+    const handleError = () => {
+      const candidates = bgmProxyCandidates.length > 0 ? bgmProxyCandidates : [bgmProxyUrl];
+      if (bgmCandidateIndexRef.current + 1 < candidates.length) {
+        bgmCandidateIndexRef.current += 1;
+        bgmSourceKeyRef.current = "";
+        if (bgmDesiredPlayingRef.current) playBgmRef.current();
+      } else if (bgmProxyUrl) {
+        setBgmError("BGM 地址全部播不了（CDN 拒绝或已过期），刷新详情后重试");
+      }
+    };
     const handlePause = () => setBgmPlaying(false);
     audio.addEventListener("play", handlePlay);
+    audio.addEventListener("error", handleError);
     audio.addEventListener("pause", handlePause);
     audio.addEventListener("ended", handlePause);
     audio.addEventListener("emptied", handlePause);
     return () => {
       audio.removeEventListener("play", handlePlay);
+      audio.removeEventListener("error", handleError);
       audio.removeEventListener("pause", handlePause);
       audio.removeEventListener("ended", handlePause);
       audio.removeEventListener("emptied", handlePause);
     };
-  }, []);
+  }, [bgmProxyUrl, bgmProxyCandidates]);
 
   return {
     bgmPlaying,
+    bgmError,
     setBgmPlaying,
     bgmRef,
     bgmDesiredPlayingRef,

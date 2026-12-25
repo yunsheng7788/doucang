@@ -237,7 +237,8 @@ def _build_checks():
         muted = sum(1 for i in items
                     if isinstance(i, dict) and i.get("is_muted"))
         return (_count_detail(len(items), "个会话")
-                + f"，未读角标 {r.get('unread_total', 0)}"
+                + f"，未屏蔽未读 {r.get('unread_unmuted_total', r.get('unread_total', 0))}"
+                + f"，屏蔽未读 {r.get('unread_muted_total', 0)}（不计角标）"
                 + f"，免打扰 {muted} 个")
 
     def check_subscriptions():

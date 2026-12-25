@@ -172,14 +172,9 @@ def _pooled_fetch(url, method, headers, body):
             try: conn.close()
             except Exception: pass
 
-def api_request(path, params, cookie, method="GET", data=None, referer=None, host=None,
-                extra_headers=None, gated=None, raw_body=None):
-    """抖音 Web 接口，带 a_bogus 签名；门禁端点再补 websign。
-    签名实现来自 jiji262/douyin-downloader（MIT），见 signing/ 目录。
-    v1.2.0：extra_headers 供写操作注入 bd-ticket-guard/csrf 头；
-    gated 显式指定是否走 websign 门禁签名；raw_body 供头像 multipart 上传。"""
-    from signing.abogus import ABogus, BrowserFingerprintGenerator
-    from signing.websign import sign_web_url, uifid_from_cookies, VERIFY_FP_COOKIE_KEY
+
+def _base_params(cookie):
+    """Web 接口通用参数（api_request 与 WebView 同源搜索共用同一形态）。"""
     cookies = parse_cookie(cookie)
     base = {"device_platform": "webapp", "aid": "6383", "channel": "channel_pc_web",
             "update_version_code": "170400", "pc_client_type": "1",
@@ -194,6 +189,18 @@ def api_request(path, params, cookie, method="GET", data=None, referer=None, hos
             "platform": "PC", "downlink": "10", "effective_type": "4g",
             "round_trip_time": "200", "support_h265": "1", "support_dash": "1",
             "uifid": "", "msToken": cookies.get("msToken", "")}
+    return base
+
+def api_request(path, params, cookie, method="GET", data=None, referer=None, host=None,
+                extra_headers=None, gated=None, raw_body=None):
+    """抖音 Web 接口，带 a_bogus 签名；门禁端点再补 websign。
+    签名实现来自 jiji262/douyin-downloader（MIT），见 signing/ 目录。
+    v1.2.0：extra_headers 供写操作注入 bd-ticket-guard/csrf 头；
+    gated 显式指定是否走 websign 门禁签名；raw_body 供头像 multipart 上传。"""
+    from signing.abogus import ABogus, BrowserFingerprintGenerator
+    from signing.websign import sign_web_url, uifid_from_cookies, VERIFY_FP_COOKIE_KEY
+    cookies = parse_cookie(cookie)
+    base = _base_params(cookie)
     base.update(params)
     gated = (path in GATED_PATHS) if gated is None else gated
     uifid = uifid_from_cookies(cookies) if gated else ""
@@ -235,6 +242,7 @@ def api_request(path, params, cookie, method="GET", data=None, referer=None, hos
     if not body:
         raise ValueError("接口返回空响应，多半被风控，稍后再试或换 Cookie")
     return json.loads(body.decode("utf-8", "ignore"))
+
 
 def api_get(path, params, cookie, **kw):
     return api_request(path, params, cookie, **kw)
@@ -542,28 +550,47 @@ def _aweme_live_photos(aweme):
     return out
 
 
-def _aweme_bgm_url(aweme, is_image_post=False):
-    """作品配乐地址：music.play_url 优先；图集/图文的
-    video.play_addr 里放的是配乐音频（*.mp3）不是视频流，
-    music 缺失时从那里兜底。普通视频不取 play_addr 当 BGM。"""
+def _url_list_all(node):
+    """url_list 全部地址（保序去重）；字符串/ dict 形态兼容。"""
+    out = []
+    def add(u):
+        if isinstance(u, str) and u and u not in out:
+            out.append(u)
+    if isinstance(node, str):
+        add(node)
+    elif isinstance(node, dict):
+        for u in node.get("url_list") or []:
+            add(u)
+        add(node.get("url"))
+    elif isinstance(node, list):
+        for u in node:
+            add(u if isinstance(u, str) else _url_list_first(u))
+    return out
+
+
+def _aweme_bgm_candidates(aweme, is_image_post=False):
+    """配乐候选链：music 各字段全部 url_list + 图集幻灯片流兜底。
+    此前只取第一个地址，CDN 首址 403（prime 直链常见）就静默无声，
+    前端按候选链逐个重试。"""
     music = aweme.get("music") or {}
+    out = []
     for key in ("play_url", "play_url_lowbr", "play_addr", "audio_url",
                 "audio_addr", "url", "download_url"):
-        url = _url_list_first(music.get(key))
-        if url:
-            return url
+        for u in _url_list_all(music.get(key)):
+            if u not in out:
+                out.append(u)
     if is_image_post:
-        # 图集/图文/实况的 video.play_addr 是配乐音频或带配乐的
-        # 幻灯片流（不一定带 .mp3 后缀）；此前只认 mp3/m4a，
-        # 幻灯片 mp4 被丢弃导致 BGM 没声音。audio 元素可直接
-        # 播放 mp4 的音轨，整串作为 BGM 兜底。
         video = aweme.get("video") or {}
-        cand = _url_list_first(video.get("play_addr")) or \
-            _url_list_first(video.get("audio_addr")) or \
-            _url_list_first(video.get("download_addr"))
-        if cand:
-            return cand
-    return ""
+        for key in ("play_addr", "audio_addr", "download_addr"):
+            for u in _url_list_all(video.get(key)):
+                if u not in out:
+                    out.append(u)
+    return out
+
+
+def _aweme_bgm_url(aweme, is_image_post=False):
+    cands = _aweme_bgm_candidates(aweme, is_image_post)
+    return cands[0] if cands else ""
 
 
 def classify_media(aweme, images=None, live_photos=None, cands=None):
@@ -754,6 +781,7 @@ def summarize(aweme):
         "statistics": stats,
         "music": music,
         "bgm_url": _aweme_bgm_url(aweme, is_image_post),
+        "bgm_candidates": _aweme_bgm_candidates(aweme, is_image_post),
         "is_liked": bool((aweme.get("status") or {}).get("is_liked")) if isinstance(aweme.get("status"), dict) else False,
         "author": author.get("nickname") or "",
         "remark_name": author.get("remark_name") or "",
@@ -1146,6 +1174,10 @@ class SearchVerifyRequired(ValueError):
     error_kind = "verify_check"
 
     def __init__(self, message, keyword="", search_type="general"):
+        try:
+            message = f"{message}（{verify_diag_text()}）"
+        except Exception:
+            pass
         super().__init__(message)
         self.keyword = keyword or ""
         self.search_type = search_type or "general"
@@ -1180,6 +1212,52 @@ def clear_search_verify_cooldown():
     return True
 
 
+# v1.4.3 诊断：最近一次验证票据回写状态（只记键名，脱敏）。
+# Gao v1.4.2 实测网页验证后仍被拦，且无从判断收获/合并是否真执行，
+# 搜索失败提示必须带上这段。
+_last_verify_diag = {"harvested_keys": [], "changed_keys": [],
+                     "source": "尚未回写", "at": 0}
+
+
+def verify_diag_text():
+    d = _last_verify_diag
+    keys = set(d.get("harvested_keys") or [])
+    core = [k for k in ("UIFID", "UIFID_TEMP", "s_v_web_id", "ttwid",
+                        "msToken", "sessionid") if k in keys]
+    return (f"票据回写[{d.get('source')}]：收获{len(keys)}键"
+            f"（关键键{','.join(core) or '无'}），"
+            f"更新{len(d.get('changed_keys') or [])}键")
+
+
+# v1.4.3 WebView 同源搜索通道：桌面版注册回调，后端搜索被
+# verify_check 拦时改在抖音页面上下文里 fetch（页面 secsdk 自动补
+# a_bogus/msToken/x-secsdk-web-signature/webid 等动态签名——这正是
+# 验证窗内能搜、后端裸请求不能搜的差别，光合并 Cookie 票据补不齐）。
+_webview_search_fn = None
+_webview_search_lock = threading.Lock()
+
+
+def register_webview_search(fn):
+    global _webview_search_fn
+    _webview_search_fn = fn
+
+
+def webview_search(path, params, keyword=""):
+    """经 WebView 同源 fetch 搜索，返回响应 dict；不可用/失败返回 None。"""
+    fn = _webview_search_fn
+    if fn is None:
+        return None
+    if not _webview_search_lock.acquire(blocking=False):
+        return None
+    try:
+        data = fn(path, dict(params), keyword)
+        return data if isinstance(data, dict) else None
+    except Exception:
+        return None
+    finally:
+        _webview_search_lock.release()
+
+
 # 验证窗口收获的身份票据键：验证通过后抖音在 WebView 里刷新这些
 # Cookie，后端若继续用旧 Cookie 请求，搜索仍被 verify_check 拦
 # （Gao 实测：验证窗内能出结果，关窗重试仍无结果的根因）。
@@ -1203,6 +1281,10 @@ def merge_verify_cookies(cookie_str):
     登录了别的账号把当前账号顶掉；身份票据键无条件以新值为准。
     返回合并的键数。"""
     incoming = parse_cookie(cookie_str or "")
+    _last_verify_diag.update(
+        harvested_keys=sorted(incoming), changed_keys=[],
+        source="验证窗回写" if incoming else "空回写（外部浏览器验证或收获失败）",
+        at=int(time.time()))
     if not incoming:
         clear_search_verify_cooldown()
         return 0
@@ -1213,6 +1295,7 @@ def merge_verify_cookies(cookie_str):
                     or not incoming.get("sessionid")
                     or merged.get("sessionid") == incoming.get("sessionid"))
     changed = 0
+    changed_keys = []
     for key, value in incoming.items():
         if not value:
             continue
@@ -1222,6 +1305,7 @@ def merge_verify_cookies(cookie_str):
             if merged.get(key) != value:
                 merged[key] = value
                 changed += 1
+                changed_keys.append(key)
     if changed:
         new_cookie = "; ".join(f"{k}={v}" for k, v in merged.items())
         if acc is not None:
@@ -1232,6 +1316,7 @@ def merge_verify_cookies(cookie_str):
         _sync_legacy(cfg)
         save_json(CONFIG_FILE, cfg)
         _clear_account_status_cache()
+    _last_verify_diag["changed_keys"] = sorted(changed_keys)
     with _cache_lock:
         _resp_cache.clear()
     clear_search_verify_cooldown()
@@ -1425,9 +1510,9 @@ def fetch_search_user(keyword, cookie):
                urllib.parse.quote(keyword) + "?type=user")
     errors = []
     # 主接口 discover/search 用户频道（对照 DouYin_Spider search_user）
+    params, headers = _search_user_params(keyword, cookie)
     try:
         search_gate(keyword, "user")
-        params, headers = _search_user_params(keyword, cookie)
         data = api_get("/aweme/v1/web/discover/search/", params, cookie,
                        referer=referer, extra_headers=headers or None)
         if isinstance(data, dict) and data.get("status_code") not in (0, None):
@@ -1439,8 +1524,17 @@ def fetch_search_user(keyword, cookie):
             return _cache_put(cache_key, users, 120)
         detail = _search_nil_detail(data)
         if _search_is_antispam(detail):
-            # verify_check 已明确：不再打兜底接口加重风控，直接给前端
-            # need_verify 开验证窗口（v1.3.4 降频防重试风暴）
+            # v1.4.3：先走 WebView 同源 fetch（页面 secsdk 动态签名，
+            # 验证窗内能搜就是这条链），成功直接出结果，不再让用户
+            # 反复验证；失败才抛 need_verify 开验证窗口。
+            wv = webview_search("/aweme/v1/web/discover/search/",
+                                {**_base_params(cookie), **params}, keyword)
+            if wv is not None:
+                wusers = _extract_search_users(wv)
+                if wusers:
+                    clear_search_verify_cooldown()
+                    wusers.sort(key=_search_user_sort_key(keyword))
+                    return _cache_put(cache_key, wusers, 120)
             mark_search_verify()
             raise SearchVerifyRequired(
                 "搜索被抖音人机验证拦下（verify_check）："
@@ -1449,6 +1543,15 @@ def fetch_search_user(keyword, cookie):
                 keyword, "user")
         errors.append(f"用户搜索接口返回 0 位用户（{detail}）")
     except SearchVerifyRequired:
+        # 冷却期被 gate 拦下时也试 WebView 同源通道
+        wv = webview_search("/aweme/v1/web/discover/search/",
+                            {**_base_params(cookie), **params}, keyword)
+        if wv is not None:
+            wusers = _extract_search_users(wv)
+            if wusers:
+                clear_search_verify_cooldown()
+                wusers.sort(key=_search_user_sort_key(keyword))
+                return _cache_put(cache_key, wusers, 120)
         raise
     except Exception as e:
         if "请先登录" in str(e) or "status_code=2483" in str(e):
@@ -2254,7 +2357,7 @@ def remove_failed(aweme_id):
 
 
 # ---------- better-douyin 界面契约（contracts.ts 形状） ----------
-APP_VERSION = "1.4.2"
+APP_VERSION = "1.4.3"
 
 def _is_desktop_backend():
     return os.environ.get("DOUCANG_DESKTOP") == "1" or bool(getattr(sys, "frozen", False))
@@ -2356,7 +2459,11 @@ def video_info(item):
         "live_photo" if live_urls else
         "images" if images and item.get("is_image_post") else
         "video" if cands else "unknown")
+    bgm_candidates = item.get("bgm_candidates") or (
+        [item["bgm_url"]] if item.get("bgm_url") else [])
     bgm_url = item.get("bgm_url") or _first_url(music.get("play_url"))
+    if bgm_url and bgm_url not in bgm_candidates:
+        bgm_candidates = [bgm_url] + bgm_candidates
     # 封面缺失时用图集首图顶上；仍没有则 cover_missing 标记，
     # 前端 VideoCover 已有占位渲染，不再出现空白卡
     cover = item.get("cover") or (images[0] if images else "")
@@ -2437,6 +2544,7 @@ def video_info(item):
         else media_kind,
         "raw_media_type": media_kind,
         "status": None, "bgm_url": bgm_url or None,
+        "bgm_candidates": bgm_candidates,
         "cover_url": cover,
         "already_downloaded": item["aweme_id"] in downloaded_aweme_ids(),
         "music": ({"title": music.get("title") or "", "author": music.get("author") or "",
@@ -3288,7 +3396,11 @@ class Handler(BaseHTTPRequestHandler):
                     str(body.get("cookie") or ""))
                 return self.send_json({
                     "success": True, "merged_cookies": changed,
-                    "message": "验证状态已同步，正在重试搜索"})
+                    "verify_diag": verify_diag_text(),
+                    "harvested_keys": _last_verify_diag["harvested_keys"],
+                    "changed_keys": _last_verify_diag["changed_keys"],
+                    "message": "验证状态已同步，正在重试搜索（"
+                               + verify_diag_text() + "）"})
             if path in ("/api/app/cache/clear","/api/app/cache/clean"):
                 return self.send_json(_cache_clear())
             if path == "/api/app/config":

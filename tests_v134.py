@@ -145,10 +145,10 @@ check("验证 URL 白名单放行抖音搜索页",
 check("验证 URL 拒绝站外地址改默认搜索页",
       desktop._valid_verify_url("https://evil.example.com/", "抖音")
       .startswith("https://www.douyin.com/search/"))
-js = desktop._cookie_inject_js("sessionid=abc; bad name=x; UIFID=def")
-check("Cookie 注入脚本只含合法名且转义",
-      "sessionid=abc" in js and "UIFID=def" in js
-      and "bad name" not in js, js[:120])
+js = desktop._cookie_inject_js("sessionid=abc; bad name=x; UIFID=def; foo=bar")
+check("Cookie 注入跳过身份票据只含合法名",
+      "sessionid" not in js and "UIFID" not in js
+      and "foo=bar" in js and "bad name" not in js, js[:120])
 check("空 Cookie 不生成注入脚本", desktop._cookie_inject_js("") == "")
 
 # ============================================================ 私信表情

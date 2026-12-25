@@ -843,7 +843,8 @@ _MUTE_JSON_TRUE = re.compile(
     r'"(?:is_mute|mute|is_muted|mute_type|no_disturb|is_no_disturb|'
     r'disturb|disturb_type|is_shield|shield|shield_type|is_block|'
     r'block_type|msg_notify_type|notify_type|is_silent|silent|'
-    r'dnd|do_not_disturb)"\s*:\s*(?:[1-9][0-9]*|true|"1"|"true")'
+    r'dnd|do_not_disturb|mute_status|disturb_status|notification_type|'
+    r'receive_msg_type|msg_receive_type|push_type|is_mute_msg)"\s*:\s*(?:[1-9][0-9]*|true|"1"|"true")'
     r'(?![0-9])',
     re.IGNORECASE)
 # ext JSON 有时整串被转义嵌套（\"is_mute\":1），两种形态都认
@@ -854,7 +855,7 @@ _MUTE_JSON_TRUE_ESCAPED = re.compile(
     re.IGNORECASE)
 
 
-def _is_muted(core):
+def _is_muted(core, entry=None):
     """会话免打扰/屏蔽判定（v1.4.0 收紧），返回 (muted, source)。
 
     setting(51) 字段（字节 IM ConversationSetting 协议事实，参考
@@ -866,19 +867,29 @@ def _is_muted(core):
     metadata(50) ext JSON 兜底只认显式真值，见 _MUTE_JSON_TRUE。
     source 透传供本机核对。"""
     setting = pb_msg(core, 51)
-    if pb_int(setting, 3, 0) == 1:
+    # v1.4.3：布尔位可能下发枚举值（>=1 即免打扰/屏蔽），此前只认
+    # 恰好 1，屏蔽群漏检导致未读进角标（Gao 实测角标 346）。
+    if 1 <= pb_int(setting, 3, 0) <= 3:
         return True, "setting.is_mute(3)"
-    if pb_int(setting, 4, 0) == 1:
+    if 1 <= pb_int(setting, 4, 0) <= 3:
         return True, "setting.is_block(4)"
-    metadata = pb_msg(core, 50)
-    for node in (metadata, core):
-        for value in (node or {}).values():
-            for v in value if isinstance(value, list) else [value]:
-                if isinstance(v, bytes):
-                    v = v.decode("utf-8", "ignore")
-                if isinstance(v, str) and (_MUTE_JSON_TRUE.search(v)
-                                           or _MUTE_JSON_TRUE_ESCAPED.search(v)):
-                    return True, "metadata.mute"
+    # 递归扫 core/metadata/entry 全部字符串里的 ext JSON 显式真值
+    seen_nodes = set()
+    def walk(node, depth=0):
+        if depth > 6 or id(node) in seen_nodes:
+            return False
+        seen_nodes.add(id(node))
+        if isinstance(node, dict):
+            return any(walk(v, depth + 1) for v in node.values())
+        if isinstance(node, list):
+            return any(walk(v, depth + 1) for v in node)
+        if isinstance(node, bytes):
+            node = node.decode("utf-8", "ignore")
+        return isinstance(node, str) and bool(
+            _MUTE_JSON_TRUE.search(node)
+            or _MUTE_JSON_TRUE_ESCAPED.search(node))
+    if walk(pb_msg(core, 50)) or walk(core) or walk(entry):
+        return True, "metadata.mute"
     return False, ""
 
 
@@ -978,7 +989,7 @@ def parse_conversations(data, self_uid="", self_sec_uid=""):
         last = max(recent, key=lambda m: (m["create_time"], m["index"]),
                    default=None)
         unread, badge, read_badge = _unread_count(core)
-        muted, mute_source = _is_muted(core)
+        muted, mute_source = _is_muted(core, entry)
         items.append({
             "conversation_id": conv_id,
             # short_id 是 int64 大整数（常 >2^53）：必须以字符串过 JSON，

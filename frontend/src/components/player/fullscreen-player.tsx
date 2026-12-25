@@ -30,6 +30,7 @@ import {
   getMediaProxyType,
   getNoteText,
   getNoteTitle,
+  getVideoBgmCandidates,
   getVideoBgmUrl,
   isVideoLikeMedia,
   shouldUseSeparateBgmForVideo,
@@ -269,6 +270,8 @@ export function FullscreenPlayer({
   const mediaMusicUrl = getVideoBgmUrl(currentVideo, currentMedia);
   const musicUrl = hasMultipleMedia ? workMusicUrl || mediaMusicUrl : mediaMusicUrl;
   const bgmProxyUrl = musicUrl ? mediaProxyUrl(musicUrl, "audio") : "";
+  const bgmProxyCandidates = getVideoBgmCandidates(currentVideo).map(
+    (u) => mediaProxyUrl(u, "audio"));
   const effectiveVolume = muted ? 0 : volume;
   // 独立 BGM 只用于图片/实况（无原声）与 DASH 纯视频流；
   // 普通视频自带原声，再叠 BGM 就是双重声音（hasMultipleMedia 不能作为触发条件）。
@@ -858,6 +861,7 @@ export function FullscreenPlayer({
 
   const {
     bgmPlaying,
+    bgmError,
     bgmDesiredPlayingRef,
     bgmManuallyPausedRef,
     playBgm,
@@ -870,6 +874,7 @@ export function FullscreenPlayer({
     currentMedia,
     musicUrl,
     bgmProxyUrl,
+    bgmProxyCandidates,
     shouldUseBgmForCurrentMedia,
     effectiveVolume,
     muted,
@@ -1574,6 +1579,7 @@ export function FullscreenPlayer({
             noteTitle={noteTitle}
             noteText={noteText}
             hasBgm={Boolean(musicUrl)}
+            bgmError={bgmError}
             mediaItems={mediaItems}
             onSelectMedia={(index) => switchToMedia(index)}
             onPrevMedia={playPrevMedia}
