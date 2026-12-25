@@ -234,6 +234,11 @@ class Api:
             "status": "idle", "message": "", "source_label": "",
         }
 
+    def desktop_ping(self):
+        """前端确认 pywebview api 已就绪且内置更新通道可用。"""
+        return {"success": True, "desktop": True,
+                "frozen": bool(getattr(sys, "frozen", False))}
+
     def get_update_progress(self):
         """更新进度：percent/downloaded/total/speed_bps/status/message/
         source_label（当前下载源名称，如「国内镜像 gh-proxy.com」，
@@ -442,15 +447,21 @@ class Api:
                     pass
         threading.Thread(target=_inject, daemon=True).start()
         deadline = time.time() + 300
+        harvested = {}
         try:
             while time.time() < deadline:
                 if self._verify_cancelled:
                     return {"success": False, "message": "已取消验证"}
                 if closed.wait(0.5):
                     break
-                # 窗口被用户关掉时 get_cookies 会抛错，作为关闭兜底信号
+                # 持续收获验证窗口 Cookie：验证通过后抖音刷新
+                # UIFID/s_v_web_id 等身份票据，关窗后 get_cookies
+                # 就读不到了，必须在窗口活着时滚动保存最新一份，
+                # 回写后端合并，否则后端旧 Cookie 重试仍被拦。
                 try:
-                    win.get_cookies()
+                    for c in win.get_cookies() or []:
+                        for name, morsel in c.items():
+                            harvested[name] = morsel.value
                 except Exception:
                     break
             else:
@@ -464,11 +475,14 @@ class Api:
             self._verify_window = None
         if self._verify_cancelled:
             return {"success": False, "message": "已取消验证"}
-        # 解除后端搜索冷却，前端自动重试
+        # 把收获的 Cookie 回写后端合并 + 解除冷却，前端自动重试
         try:
+            cookie_str = "; ".join(
+                f"{k}={v}" for k, v in harvested.items() if v)
             req = urllib.request.Request(
                 f"http://127.0.0.1:{PORT}/api/app/search-verify-done",
-                data=b"{}", headers={"Content-Type": "application/json"})
+                data=json.dumps({"cookie": cookie_str}).encode(),
+                headers={"Content-Type": "application/json"})
             urllib.request.urlopen(req, timeout=10).read()
         except Exception:
             pass
@@ -529,6 +543,7 @@ def main(argv=None):
             # 避免无头构建机上进程不退出卡死流水线
             os._exit(code)
         return code
+    os.environ["DOUCANG_DESKTOP"] = "1"
     _load_webview()
     if webview is None:
         _fatal_message(

@@ -12,6 +12,8 @@ export type FontSizeMode = "small" | "medium" | "large" | "xlarge";
 
 export type DownloadStatus = "pending" | "downloading" | "completed" | "error" | "paused" | "cancelled";
 
+export type AccountLoginState = "unknown" | "checking" | "valid" | "expired" | "logged_out";
+
 export interface CurrentDownloadItem {
   awemeId: string;
   name: string;
@@ -48,6 +50,15 @@ export interface AppState {
   cookieNickname: string;
   currentSecUid: string;
   setCookieLoggedIn: (loggedIn: boolean, nickname?: string, secUid?: string) => void;
+  // CK 过期检测三态（unknown/checking 为校验中/无法确认的过渡态）
+  accountStatus: AccountLoginState;
+  accountStatusMessage: string;
+  setAccountState: (state: {
+    status: AccountLoginState;
+    message?: string;
+    nickname?: string;
+    secUid?: string;
+  }) => void;
   friendUnreadCount: number;
   setFriendUnreadCount: (count: number) => void;
   noticeUnreadCount: number;

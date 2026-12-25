@@ -166,11 +166,15 @@ export function collectVideoMedia(video: VideoInfo | null | undefined): VideoMed
     const videoItems = progressiveItems.filter((item) => item.type === "video");
     // 按原形态播放：图集/图文只轮播图片（+BGM），不播抖音生成的幻灯片视频；
     // 实况只播动效；普通视频只播视频。对应形态无媒体时才跨形态兜底。
-    if (kind === "images" || kind === "note") {
-      if (imageItems.length > 0) return uniqueMediaItems(imageItems);
-    } else if (kind === "live_photo") {
-      if (livePhotoItems.length > 0) return uniqueMediaItems(livePhotoItems);
-      if (videoItems.length > 0) return uniqueMediaItems(videoItems.map((item) => ({ ...item, type: "live_photo" as const })));
+    if (kind === "images" || kind === "note" || kind === "live_photo") {
+      // 按槽位全量轮播：实况动效与静态图混排时全部显示，
+      // 此前实况只留动效、图集只留静态图，混排作品只剩第一张。
+      const slots = progressiveItems.filter(
+        (item) => item.type === "image" || item.type === "live_photo");
+      if (slots.length > 0) return slots;
+      if (kind === "live_photo" && videoItems.length > 0) {
+        return uniqueMediaItems(videoItems.map((item) => ({ ...item, type: "live_photo" as const })));
+      }
     } else if (kind === "video" && videoItems.length > 0) {
       return uniqueMediaItems(videoItems);
     }
@@ -185,18 +189,19 @@ export function collectVideoMedia(video: VideoInfo | null | undefined): VideoMed
   }
 
   const items: VideoMediaItem[] = [];
-  const livePhotoUrls = readUrlList(source.live_photo_urls || source.live_photos);
+  const livePhotoUrls = readAlignedUrlList(source.live_photos || source.live_photo_urls);
   const imageUrls = readUrlList(
     source.image_urls || source.images || source.note_images || source.image_list
   );
 
-  for (const url of livePhotoUrls) {
-    items.push({ type: "live_photo", url, poster });
-  }
-
-  if (livePhotoUrls.length === 0) {
-    for (const url of imageUrls) {
-      items.push({ type: "image", url });
+  // 槽位对齐：live_photos 与 images 等长（无实况位为空串）时
+  // 逐槽取动效或静态图；旧数据只有动效列表时动效在前、静态补齐。
+  const slotCount = Math.max(livePhotoUrls.length, imageUrls.length);
+  for (let i = 0; i < slotCount; i += 1) {
+    if (livePhotoUrls[i]) {
+      items.push({ type: "live_photo", url: livePhotoUrls[i], poster: imageUrls[i] || poster });
+    } else if (imageUrls[i]) {
+      items.push({ type: "image", url: imageUrls[i] });
     }
   }
 
@@ -594,6 +599,13 @@ function readUrl(value: unknown): string {
     );
   }
   return "";
+}
+
+function readAlignedUrlList(value: unknown): string[] {
+  if (!Array.isArray(value)) return [];
+  const urls = value.map((item) => readUrl(item));
+  while (urls.length > 0 && !urls[urls.length - 1]) urls.pop();
+  return urls;
 }
 
 function readUrlList(value: unknown): string[] {

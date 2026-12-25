@@ -10,6 +10,8 @@ import {
 import { Button } from "@/components/ui/button";
 import { cn } from "@/lib/utils";
 import { SettingGroup } from "./settings-components";
+import { refreshAccountState } from "@/lib/account-status";
+import { emitAccountsChanged } from "@/lib/app-events";
 
 interface CheckItem {
   key: string;
@@ -59,6 +61,10 @@ export function SettingsSelfcheckTab() {
     setResults(data.results || []);
     setTotal(data.total || ITEM_NAMES.length);
     if (data.status === "done") {
+      // 自检登录项已强制重查并刷新后端缓存，这里同步左下角/账号管理三态
+      void refreshAccountState()
+        .then((st) => emitAccountsChanged({ action: "status", sec_uid: st.sec_uid }))
+        .catch(() => {});
       setRunning(false);
       setSummary(data.summary || "");
       setReport(data.report || "");

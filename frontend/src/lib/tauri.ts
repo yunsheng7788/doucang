@@ -559,8 +559,59 @@ export interface UpdateProgressInfo {
   source_label?: string;
 }
 
-export async function checkUpdate(): Promise<{ success: boolean; has_update: boolean; version?: string; current_version?: string; notes?: string; message?: string; html_url?: string; download_url?: string; asset_name?: string; asset_size?: number; asset_digest?: string; portable?: boolean; install_mode?: string; manual_only?: boolean; check_source?: string; source_label?: string }> {
+
+type UpdateInfo = { success: boolean; has_update: boolean; version?: string; current_version?: string; notes?: string; message?: string; html_url?: string; download_url?: string; asset_name?: string; asset_size?: number; asset_digest?: string; portable?: boolean; install_mode?: string; manual_only?: boolean; check_source?: string; source_label?: string; desktop?: boolean };
+
+/** 等 pywebview api 注入就绪（注入可能晚于首屏/点击）。
+ * 旧版只同步读一次，api 未就绪就静默 fallback 跳浏览器下载——
+ * 这是桌面版点更新跳下载的根因之一。现在轮询+ready 事件等最多 6 秒。 */
+export async function waitForPyApi(timeoutMs = 6000): Promise<any | null> {
+  const get = () => {
+    const api = (window as any).pywebview?.api;
+    return api && typeof api.download_and_apply_update === "function" ? api : null;
+  };
+  const ready = get();
+  if (ready) return ready;
+  return new Promise((resolve) => {
+    const started = Date.now();
+    const timer = setInterval(() => {
+      const api = get();
+      if (api || Date.now() - started >= timeoutMs) {
+        clearInterval(timer);
+        window.removeEventListener("pywebviewready", onReady);
+        resolve(api);
+      }
+    }, 100);
+    const onReady = () => {
+      const api = get();
+      if (api) { clearInterval(timer); window.removeEventListener("pywebviewready", onReady); resolve(api); }
+    };
+    window.addEventListener("pywebviewready", onReady);
+  });
+}
+
+async function isDesktopBackend(): Promise<boolean> {
+  try {
+    const resp = await fetch("/api/health");
+    if (!resp.ok) return false;
+    const data = await resp.json();
+    return data?.desktop === true;
+  } catch { return false; }
+}
+
+export async function checkUpdate(): Promise<UpdateInfo> {
   const releasesUrl = `${GITHUB_URL}/releases/latest`;
+  // 优先后端查（直连失败自动换国内镜像）：前端 WebView 直连
+  // api.github.com 在国内常被网络拦，旧版因此拿不到 download_url
+  // 而误走手动下载。桌面版必走此通道。
+  try {
+    const resp = await fetch("/api/app/update/check");
+    if (resp.ok) {
+      const data = await resp.json();
+      if (data?.success) return data as UpdateInfo;
+      if (data?.desktop) return data as UpdateInfo; // 桌面版透传失败，不静默降级
+    }
+  } catch {}
   try {
     const repo = GITHUB_URL.replace("https://github.com/", "");
     const resp = await fetch(`https://api.github.com/repos/${repo}/releases/latest`);
@@ -578,9 +629,9 @@ export async function checkUpdate(): Promise<{ success: boolean; has_update: boo
       portable: true, install_mode: "manual", manual_only: !asset, check_source: "github", source_label: "GitHub Release" };
   } catch {
     // 私有仓库未登录时 API 不可读：降级为打开 Release 页面手动下载
-    return { success: true, has_update: false, version: APP_VERSION, current_version: APP_VERSION,
-      notes: "点「打开 Release 页面」查看并下载最新 DouCang.exe（私有仓库需在浏览器登录 GitHub）。",
-      message: "无法自动检查（私有仓库），可手动查看最新版", html_url: releasesUrl,
+    return { success: false, has_update: false, version: APP_VERSION, current_version: APP_VERSION,
+      notes: "检查更新失败，请稍后重试。",
+      message: "检查更新失败：无法连接 GitHub 及国内镜像，请稍后重试", html_url: releasesUrl,
       download_url: "", asset_name: "", asset_size: 0, asset_digest: "", portable: true,
       install_mode: "manual", manual_only: true, check_source: "github-manual", source_label: "GitHub Release 页面" };
   }
@@ -623,7 +674,15 @@ function normalizeUpdateProgress(p: any, fallbackTotal: number): UpdateProgressI
 
 export async function downloadUpdate(onProgress?: (info: UpdateProgressInfo) => void) {
   const info = await checkUpdate();
-  const pyApi = (window as any).pywebview?.api;
+  if (!info.success) {
+    return { success: false, message: info.message || "检查更新失败，请稍后重试", restart_required: false };
+  }
+  if (!info.has_update) {
+    return { success: false, message: "当前已是最新版本", restart_required: false };
+  }
+  // 桌面版必走内置：等 api 就绪（最多 6 秒），不再同步读一次就放弃
+  const desktop = info.desktop === true || (await isDesktopBackend());
+  const pyApi = desktop ? await waitForPyApi() : (window as any).pywebview?.api;
   // 桌面版内置更新：页面内显示进度，跑满后静默安装并自动重启（data 配置不动）
   if (pyApi?.download_and_apply_update && info.download_url) {
     const expectedSize = info.asset_size || 0;
@@ -655,6 +714,11 @@ export async function downloadUpdate(onProgress?: (info: UpdateProgressInfo) => 
     } finally {
       if (poller) clearInterval(poller);
     }
+  }
+  if (desktop) {
+    // 桌面版绝不静默跳浏览器：透传具体原因，让用户重试/反馈
+    if (!pyApi) return { success: false, message: "内置更新通道未就绪（桌面接口未注入），请重启抖藏后再点更新", restart_required: false };
+    return { success: false, message: "未拿到新版下载地址，无法内置更新，请稍后重试", restart_required: false };
   }
   const url = info.download_url || info.html_url;
   if (url) { await openExternalUrl(url); return { success: true, message: "已打开下载，下载新 DouCang.exe 替换旧的即可（data 配置不用动）", restart_required: false }; }
@@ -747,7 +811,22 @@ export async function selectDirectory(): Promise<string | null> {
 }
 
 export async function searchUser(keyword: string): Promise<SearchUserResponse> {
-  return api<SearchUserResponse>(`/api/app/search-user?keyword=${encodeURIComponent(keyword)}`);
+  // 超时透传：验证后重试若上游挂住，不再无限「正在搜索」
+  const controller = new AbortController();
+  const timer = window.setTimeout(() => controller.abort(), 35000);
+  try {
+    return await api<SearchUserResponse>(
+      `/api/app/search-user?keyword=${encodeURIComponent(keyword)}`,
+      { signal: controller.signal });
+  } catch (e) {
+    if (e instanceof DOMException && e.name === "AbortError") {
+      return { success: false,
+        message: "搜索超时（35 秒）：抖音接口无响应，请稍后重试；若刚完成验证仍超时，重新打开验证窗口完成一次再搜" } as SearchUserResponse;
+    }
+    throw e;
+  } finally {
+    window.clearTimeout(timer);
+  }
 }
 
 export async function getUserDetail(secUid?: string, _nickname?: string): Promise<UserDetailResponse> {
@@ -1315,6 +1394,28 @@ export async function logoutCookie(): Promise<{ success: boolean; message: strin
 
 export async function getAccounts(..._args: any[]): Promise<{ success: boolean; accounts: AccountInfo[]; current_sec_uid: string }> {
   return api("/api/app/accounts");
+}
+
+export interface AccountStatusResponse {
+  success: boolean;
+  state: "valid" | "expired" | "logged_out" | "unknown";
+  valid: boolean;
+  expired?: boolean;
+  need_login?: boolean;
+  need_verify?: boolean;
+  message: string;
+  nickname?: string;
+  sec_uid?: string;
+  avatar_thumb?: string;
+  accounts: AccountInfo[];
+  current_sec_uid: string;
+  checked_at?: number;
+  cached?: boolean;
+}
+
+/** CK 过期检测（后端带缓存；force=true 仅手动刷新/自检时用，避免频繁打接口）。 */
+export async function getAccountStatus(force = false): Promise<AccountStatusResponse> {
+  return api(`/api/app/accounts/status${force ? "?force=1" : ""}`);
 }
 
 export async function refreshAccountProfile(secUid: string): Promise<{

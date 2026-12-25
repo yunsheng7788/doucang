@@ -1,6 +1,7 @@
 export const COOKIE_INVALID_EVENT = "dy-cookie-invalid";
 export const COOKIE_LOGIN_STATUS_EVENT = "cookie-login-status";
 export const ACCOUNTS_CHANGED_EVENT = "dy-accounts-changed";
+export const OPEN_ACCOUNT_SETTINGS_EVENT = "dy-open-account-settings";
 
 export type CookieInvalidDetail = {
   message?: string;
@@ -16,7 +17,7 @@ export type CookieLoginStatusDetail = {
 };
 
 export type AccountsChangedDetail = {
-  action: "login" | "logout" | "switch" | "delete" | "refresh";
+  action: "login" | "logout" | "switch" | "delete" | "refresh" | "expired" | "status";
   sec_uid?: string;
   nickname?: string;
 };
@@ -57,4 +58,12 @@ export function emitAccountsChanged(detail: AccountsChangedDetail): void {
 
 export function onAccountsChanged(handler: (detail: AccountsChangedDetail) => void): () => void {
   return onAppEvent(ACCOUNTS_CHANGED_EVENT, handler);
+}
+
+export function emitOpenAccountSettings(): void {
+  emitAppEvent(OPEN_ACCOUNT_SETTINGS_EVENT, {});
+}
+
+export function onOpenAccountSettings(handler: () => void): () => void {
+  return onAppEvent(OPEN_ACCOUNT_SETTINGS_EVENT, handler);
 }

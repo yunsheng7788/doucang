@@ -138,6 +138,18 @@ def _build_checks():
     def check_login():
         if not cookie or "sessionid" not in srv.parse_cookie(cookie):
             raise ValueError("尚未登录：请先在设置里扫码登录抖音账号")
+        # 与左下角/账号管理同一数据源：强制重查并刷新缓存，
+        # 自检结论与界面三态一致（过期即红点）。
+        status_fn = getattr(srv, "account_status", None)
+        if callable(status_fn):
+            st = status_fn(force=True)
+            if st.get("state") == "valid":
+                return "登录态有效"
+            if st.get("state") == "expired":
+                raise ValueError("登录已过期：Cookie 已失效，请重新扫码登录")
+            if st.get("state") == "logged_out":
+                raise ValueError("尚未登录：请先在设置里扫码登录抖音账号")
+            raise ValueError(st.get("message") or "登录状态暂时无法确认")
         srv.fetch_self(cookie)  # 只验证有效，不回传昵称/ID
         return "登录态有效"
 

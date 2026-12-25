@@ -17,17 +17,18 @@ import {
   saveConfig,
   selectDirectory,
   suggestAiInteraction,
-  verifyCookie,
-  getAccounts,
   switchAccount,
   deleteAccount,
   addAccount,
 } from "@/lib/tauri";
 import {
   COOKIE_LOGIN_STATUS_EVENT,
+  emitAccountsChanged,
   onAccountsChanged,
+  onOpenAccountSettings,
   type CookieLoginStatusDetail,
 } from "@/lib/app-events";
+import { refreshAccountState } from "@/lib/account-status";
 import type { AccountInfo } from "@/lib/tauri";
 import type { AiProviderPreset } from "@/lib/contracts";
 import type { ThemeMode, FontSizeMode } from "@/types";
@@ -51,9 +52,7 @@ export function SettingsView() {
   const setTheme = useAppStore((s) => s.setTheme);
   const fontSize = useAppStore((s) => s.fontSize);
   const setFontSize = useAppStore((s) => s.setFontSize);
-  const cookieLoggedIn = useAppStore((s) => s.cookieLoggedIn);
-  const cookieNickname = useAppStore((s) => s.cookieNickname);
-  const setCookieLoggedIn = useAppStore((s) => s.setCookieLoggedIn);
+  const accountStatus = useAppStore((s) => s.accountStatus);
   const addLog = useLogStore((s) => s.addLog);
   const toast = useToast();
   const showAlert = useAlertStore((s) => s.showAlert);
@@ -77,30 +76,20 @@ export function SettingsView() {
   const [currentSecUid, setCurrentSecUid] = useState("");
   const [accountActionPending, setAccountActionPending] = useState(false);
 
-  const loadAccounts = useCallback(async () => {
+  const loadAccounts = useCallback(async (force = false) => {
     try {
-      const res = await getAccounts();
-      if (res.success) {
-        setAccounts(res.accounts || []);
-        setCurrentSecUid(res.current_sec_uid || "");
-        const active = res.accounts?.find((a) => a.sec_uid === res.current_sec_uid);
-        if (active) {
-          setCookieLoggedIn(true, active.nickname, active.sec_uid);
-        } else {
-          setCookieLoggedIn(false);
-        }
-      } else {
-        setAccounts([]);
-        setCurrentSecUid("");
-        setCookieLoggedIn(false);
+      // 与左下角同一数据源（后端带缓存）：进设置校验一次，
+      // 退出/切换/登录事件同步刷新，过期标记与左下角红点一致。
+      const res = await refreshAccountState(force);
+      setAccounts(res.accounts || []);
+      setCurrentSecUid(res.current_sec_uid || "");
+      if (res.state === "expired") {
+        setLoginMessage("登录已过期，请重新扫码登录");
       }
     } catch {
-      setAccounts([]);
-      setCurrentSecUid("");
-      setCookieLoggedIn(false);
-      console.warn("加载账号列表失败");
+      console.warn("校验登录状态失败");
     }
-  }, [setCookieLoggedIn]);
+  }, []);
 
   // Config state
   const [downloadPath, setDownloadPath] = useState("");
@@ -398,23 +387,6 @@ export function SettingsView() {
           aiAutoScanIntervalSeconds: String(nextAi.auto_scan_interval_seconds ?? 30),
           aiAutoMaxActionsPerRun: String(nextAi.auto_max_actions_per_run ?? 5),
         };
-        if (config.cookie_set) {
-          verifyCookie()
-            .then((status) => {
-              if (disposed) return;
-              setCookieLoggedIn(status.valid, status.user_name || undefined, status.sec_uid || status.user_id || undefined);
-              if (!status.valid) {
-                setLoginMessage(status.message || "Cookie 已失效，请重新登录");
-              }
-            })
-            .catch((error) => {
-              if (disposed) return;
-              setCookieLoggedIn(false);
-              setLoginMessage(error instanceof Error ? error.message : "Cookie 校验失败");
-            });
-        } else {
-          setCookieLoggedIn(false);
-        }
       })
       .catch(() => {});
     void loadAccounts();
@@ -425,7 +397,7 @@ export function SettingsView() {
       disposed = true;
       cleanup();
     };
-  }, [cleanup, setCookieLoggedIn, loadAccounts]);
+  }, [cleanup, loadAccounts]);
 
   useEffect(() => {
     const handleAccountsChanged = () => {
@@ -463,17 +435,16 @@ export function SettingsView() {
             setLoginStatus("success");
             setLoginMessage(message || "Cookie 已自动保存");
             if (cookie_set) {
-              void verifyCookie()
+              void refreshAccountState(true)
                 .then((status) => {
-                  setCookieLoggedIn(status.valid, status.user_name || undefined, status.sec_uid || status.user_id || undefined);
-                  if (!status.valid) {
+                  if (status.state !== "valid") {
                     setLoginStatus("error");
                     setLoginMessage(status.message || "Cookie 校验失败，请重新登录");
                   }
+                  emitAccountsChanged({ action: "login", sec_uid: status.sec_uid });
                   void loadAccounts();
                 })
                 .catch((error) => {
-                  setCookieLoggedIn(false);
                   setLoginStatus("error");
                   setLoginMessage(error instanceof Error ? error.message : "Cookie 校验失败，请重新登录");
                 });
@@ -556,13 +527,13 @@ export function SettingsView() {
         }
         throw new Error(result.message || "添加账号失败");
       }
-      setCookieLoggedIn(true, result.nickname, result.sec_uid);
       setCookieInputStatus("valid");
       setLoginMessage(result.message || "账号添加成功并激活");
       addLog(`成功添加并切换账号: ${result.nickname}`, "success");
       toast.success(`已切换为账号: ${result.nickname}`, "添加成功");
       setCookieValue("");
       rejectedCookieRef.current = "";
+      emitAccountsChanged({ action: "login", sec_uid: result.sec_uid, nickname: result.nickname });
       await loadAccounts();
       await initClient().catch(() => {});
     } catch (error) {
@@ -1095,6 +1066,7 @@ export function SettingsView() {
       const res = await switchAccount(secUid);
       if (res.success) {
         toast.success(`已切换为: ${res.nickname || "当前账号"}`, "切换成功");
+        emitAccountsChanged({ action: "switch", sec_uid: secUid });
         await loadAccounts();
         await initClient().catch(() => {});
       } else if (res.message.includes("账号不存在")) {
@@ -1117,6 +1089,7 @@ export function SettingsView() {
       const res = await deleteAccount(secUid);
       if (res.success) {
         toast.success("账号状态已同步", "退出成功");
+        emitAccountsChanged({ action: "logout", sec_uid: secUid });
         await loadAccounts();
         await initClient().catch(() => {});
       } else if (res.message.includes("账号不存在")) {
@@ -1133,6 +1106,8 @@ export function SettingsView() {
   };
 
   const [activeTab, setActiveTab] = useState<"accounts" | "download" | "preferences" | "ai" | "mcp" | "selfcheck" | "about">("accounts");
+
+  useEffect(() => onOpenAccountSettings(() => setActiveTab("accounts")), []);
 
   const TABS = [
     { id: "accounts", label: "账号管理", icon: Key },
@@ -1172,7 +1147,7 @@ export function SettingsView() {
             <motion.div key={activeTab} initial={{ opacity: 0, y: 4 }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0, y: -4 }} transition={{ duration: 0.18 }} className="space-y-4">
               {activeTab === "accounts" && (
                 <div className="space-y-4">
-                  <AccountListSection accounts={accounts} currentSecUid={currentSecUid} startLogin={startLogin} switchAccount={handleSwitchAccount} deleteAccount={handleDeleteAccount} onAccountsChanged={loadAccounts} showAlert={showAlert} actionPending={accountActionPending} />
+                  <AccountListSection accounts={accounts} currentSecUid={currentSecUid} accountStatus={accountStatus} onCheckStatus={() => loadAccounts(true)} startLogin={startLogin} switchAccount={handleSwitchAccount} deleteAccount={handleDeleteAccount} onAccountsChanged={loadAccounts} showAlert={showAlert} actionPending={accountActionPending} />
                   <LoginSection loginStatus={loginStatus} loginMessage={loginMessage} loginQrcode={loginQrcode} countdown={countdown} browserType={browserType} setBrowserType={setBrowserType} startLogin={() => startLogin()} handleCancel={handleCancel} resetLogin={resetLogin} />
                   {loginStatus === "idle" && (<CookieInputSection cookieValue={cookieValue} setCookieValue={setCookieValue} cookieInputStatus={cookieInputStatus} savingCookie={savingCookie} loginMessage={loginMessage} handleValidateCookie={handleValidateCookie} handleSaveCookie={handleSaveCookie} />)}
                 </div>

@@ -2,8 +2,9 @@ import { useState, useEffect, useCallback } from "react";
 import { useAppStore, useDownloadStore } from "@/stores/app-store";
 import type { ViewType } from "@/types";
 import { Badge } from "@/components/ui/badge";
-import { getAccounts, switchAccount, deleteAccount, mediaProxyUrl, type AccountInfo } from "@/lib/tauri";
-import { onAccountsChanged } from "@/lib/app-events";
+import { switchAccount, deleteAccount, mediaProxyUrl, type AccountInfo } from "@/lib/tauri";
+import { refreshAccountState } from "@/lib/account-status";
+import { emitAccountsChanged, emitOpenAccountSettings, onAccountsChanged } from "@/lib/app-events";
 import { readBoolean, writeBoolean } from "@/lib/storage";
 import { ThemeLogo } from "@/components/common/theme-logo";
 import {
@@ -26,6 +27,7 @@ import {
   BellRing,
   PanelLeftClose,
   PanelLeftOpen,
+  RefreshCw,
 } from "lucide-react";
 import { motion, AnimatePresence } from "framer-motion";
 import { cn } from "@/lib/utils";
@@ -96,7 +98,7 @@ function AccountAvatar({ account, className }: { account: AccountInfo; className
 export function Sidebar() {
   const currentView = useAppStore((s) => s.currentView);
   const setView = useAppStore((s) => s.setView);
-  const cookieLoggedIn = useAppStore((s) => s.cookieLoggedIn);
+  const accountStatus = useAppStore((s) => s.accountStatus);
   const friendUnreadCount = useAppStore((s) => s.friendUnreadCount);
   const noticeUnreadCount = useAppStore((s) => s.noticeUnreadCount);
   const dmUnreadCount = useAppStore((s) => s.dmUnreadCount);
@@ -123,26 +125,17 @@ export function Sidebar() {
     return () => media.removeEventListener("change", syncViewport);
   }, []);
 
-  const fetchActiveAccount = useCallback(async () => {
+  const fetchActiveAccount = useCallback(async (force = false) => {
     try {
-      const res = await getAccounts();
-      if (res.success) {
-        setAllAccounts(res.accounts || []);
-        setCurrentSecUid(res.current_sec_uid || "");
-        if (res.current_sec_uid) {
-          const activeAcc = res.accounts?.find((a) => a.sec_uid === res.current_sec_uid);
-          setActiveAccount(activeAcc || null);
-          useAppStore.getState().setCookieLoggedIn(Boolean(activeAcc), activeAcc?.nickname, activeAcc?.sec_uid);
-        } else {
-          setActiveAccount(null);
-          useAppStore.getState().setCookieLoggedIn(false);
-        }
-      } else {
-        setActiveAccount(null);
-        useAppStore.getState().setCookieLoggedIn(false);
-      }
+      // CK 过期检测统一数据源：后端带缓存，启动/事件同步时校验，
+      // 不再只看本地有没有账号记录（过期仍显示已登录的根因）。
+      const res = await refreshAccountState(force);
+      setAllAccounts(res.accounts || []);
+      setCurrentSecUid(res.current_sec_uid || "");
+      const activeAcc = res.accounts?.find((a) => a.sec_uid === res.current_sec_uid);
+      setActiveAccount(activeAcc || null);
     } catch {
-      console.warn("加载边栏头像失败");
+      console.warn("校验登录状态失败");
     }
   }, []);
 
@@ -152,6 +145,7 @@ export function Sidebar() {
     try {
       const res = await switchAccount(secUid);
       if (res.success) {
+        emitAccountsChanged({ action: "switch", sec_uid: secUid });
         await fetchActiveAccount();
       }
     } catch {
@@ -167,6 +161,8 @@ export function Sidebar() {
     try {
       const res = await deleteAccount(secUid);
       if (res.success) {
+        // 同步设置→账号管理：此前只刷左下角，设置页仍显示原账号当前激活
+        emitAccountsChanged({ action: "logout", sec_uid: secUid });
         await fetchActiveAccount();
       }
     } catch {
@@ -178,7 +174,7 @@ export function Sidebar() {
 
   useEffect(() => {
     void fetchActiveAccount();
-  }, [currentView, cookieLoggedIn, fetchActiveAccount]);
+  }, [fetchActiveAccount]);
 
   useEffect(() => {
     const handleAccountsChanged = () => {
@@ -199,6 +195,13 @@ export function Sidebar() {
     });
   };
 
+  const isExpired = accountStatus === "expired" && Boolean(activeAccount);
+  const hasAccount = Boolean(activeAccount) && accountStatus !== "logged_out";
+  const goAccountSettings = () => {
+    emitOpenAccountSettings();
+    setView("settings");
+    setShowPopover(false);
+  };
   const isTauri = typeof window !== "undefined" && Boolean((window as any).__TAURI_INTERNALS__);
   const isMacOS = typeof navigator !== "undefined" && /Mac|iPhone|iPad|iPod/i.test(navigator.platform || "");
 
@@ -360,14 +363,24 @@ export function Sidebar() {
                 isCollapsed ? "w-[220px]" : "w-[172px]"
               )}
             >
-              {cookieLoggedIn && activeAccount ? (
+              {hasAccount && activeAccount ? (
                 <div className="flex items-center gap-2.5 pb-2.5 border-b border-white/[0.06]">
                   <AccountAvatar account={activeAccount} className="h-9 w-9 border border-accent/20" />
                   <div className="flex-1 min-w-0">
                     <div className="text-[0.78rem] font-bold text-text truncate">{activeAccount.nickname}</div>
-                    <div className="text-[0.62rem] text-success font-semibold flex items-center gap-1">
-                      <span className="w-1 h-1 rounded-full bg-success animate-pulse" /> 已登录
-                    </div>
+                    {isExpired ? (
+                      <div className="text-[0.62rem] text-danger font-semibold flex items-center gap-1">
+                        <span className="w-1 h-1 rounded-full bg-danger" /> 登录已过期，点击重新扫码
+                      </div>
+                    ) : accountStatus === "valid" ? (
+                      <div className="text-[0.62rem] text-success font-semibold flex items-center gap-1">
+                        <span className="w-1 h-1 rounded-full bg-success animate-pulse" /> 已登录
+                      </div>
+                    ) : (
+                      <div className="text-[0.62rem] text-text-muted font-semibold flex items-center gap-1">
+                        <span className="w-1 h-1 rounded-full bg-warning animate-pulse" /> 正在校验登录状态…
+                      </div>
+                    )}
                   </div>
                 </div>
               ) : (
@@ -377,7 +390,7 @@ export function Sidebar() {
                   </div>
                   <div className="flex-1 min-w-0">
                     <div className="text-[0.78rem] font-bold text-text-muted">未登录</div>
-                    <div className="text-[0.62rem] text-text-muted">需要登录 Cookie</div>
+                    <div className="text-[0.62rem] text-text-muted">点击扫码登录</div>
                   </div>
                 </div>
               )}
@@ -403,6 +416,22 @@ export function Sidebar() {
               )}
 
               <div className="flex flex-col gap-0.5">
+                {isExpired && (
+                  <button
+                    onClick={goAccountSettings}
+                    className="flex items-center gap-2 rounded-lg px-2.5 py-1.5 hover:bg-danger/10 text-[0.7rem] font-semibold text-danger transition-colors cursor-pointer"
+                  >
+                    <UserRound className="w-3.5 h-3.5" />
+                    <span>重新扫码登录</span>
+                  </button>
+                )}
+                <button
+                  onClick={() => { void fetchActiveAccount(true); }}
+                  className="flex items-center gap-2 rounded-lg px-2.5 py-1.5 hover:bg-white/5 text-[0.7rem] font-semibold text-text transition-colors cursor-pointer"
+                >
+                  <RefreshCw className="w-3.5 h-3.5 text-text-muted" />
+                  <span>检测登录状态</span>
+                </button>
                 <button
                   onClick={() => { setView("settings"); setShowPopover(false); }}
                   className="flex items-center gap-2 rounded-lg px-2.5 py-1.5 hover:bg-white/5 text-[0.7rem] font-semibold text-text transition-colors cursor-pointer"
@@ -410,7 +439,7 @@ export function Sidebar() {
                   <Settings className="w-3.5 h-3.5 text-text-muted" />
                   <span>账号与设置</span>
                 </button>
-                {cookieLoggedIn && activeAccount && (
+                {hasAccount && activeAccount && (
                   <button
                     onClick={() => { handleLogout(activeAccount.sec_uid); setShowPopover(false); }}
                     disabled={accountActionPending}
@@ -426,27 +455,34 @@ export function Sidebar() {
         </AnimatePresence>
 
         <button
-          onClick={() => setView("settings")}
+          onClick={goAccountSettings}
           className={cn(
             "group relative flex h-[48px] items-center rounded-[14px] hover:bg-surface-raised active:scale-95 transition-[background-color,transform] cursor-pointer",
             isCollapsed ? "w-[44px] justify-center px-0" : "w-full gap-3 px-[13px]"
           )}
-          title={cookieLoggedIn && activeAccount ? `当前账号: ${activeAccount.nickname} (点击进入设置)` : "需要登录 Cookie"}
+          title={isExpired && activeAccount ? `${activeAccount.nickname} 登录已过期，点击重新扫码` : hasAccount && activeAccount ? `当前账号: ${activeAccount.nickname} (点击进入设置)` : "未登录，点击扫码登录"}
         >
-          {cookieLoggedIn && activeAccount ? (
+          {hasAccount && activeAccount ? (
             <>
               <AccountAvatar account={activeAccount} className="h-7 w-7 border border-accent/20" />
-              {isCollapsed && <SidebarHint>{activeAccount.nickname}</SidebarHint>}
+              {isCollapsed && <SidebarHint>{isExpired ? "登录已过期，点击重新扫码" : activeAccount.nickname}</SidebarHint>}
               <div
                 className={cn(
                   "flex min-w-0 items-center gap-1.5 overflow-hidden transition-opacity duration-100",
                   isCollapsed ? "w-0 opacity-0" : "flex-1 opacity-100"
                 )}
               >
-                <span className="text-[0.72rem] font-semibold text-text truncate max-w-[100px]">
-                  {activeAccount.nickname}
+                <span className="flex min-w-0 flex-col">
+                  <span className="flex items-center gap-1.5">
+                    <span className="text-[0.72rem] font-semibold text-text truncate max-w-[100px]">
+                      {activeAccount.nickname}
+                    </span>
+                    <span className={cn("w-1.5 h-1.5 rounded-full shrink-0", isExpired ? "bg-danger" : accountStatus === "valid" ? "bg-success" : "bg-warning animate-pulse")} title={isExpired ? "登录已过期" : accountStatus === "valid" ? "已登录" : "校验中"} />
+                  </span>
+                  {isExpired && (
+                    <span className="truncate text-[0.62rem] font-semibold text-danger">登录已过期，点击重新扫码</span>
+                  )}
                 </span>
-                <span className="w-1.5 h-1.5 rounded-full bg-success shrink-0" title="已登录" />
               </div>
             </>
           ) : (
@@ -454,7 +490,7 @@ export function Sidebar() {
               <div className="w-7 h-7 rounded-full overflow-hidden flex items-center justify-center border border-white/10 bg-white/5 shrink-0">
                 <UserRound className="w-4 h-4 text-text-muted" />
               </div>
-              {isCollapsed && <SidebarHint>需要登录 Cookie</SidebarHint>}
+              {isCollapsed && <SidebarHint>未登录，点击扫码登录</SidebarHint>}
               <div
                 className={cn(
                   "flex min-w-0 items-center gap-1.5 overflow-hidden transition-opacity duration-100",

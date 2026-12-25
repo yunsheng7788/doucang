@@ -387,7 +387,7 @@ export interface ChatMessage {
   emoji_images: unknown;
   media: ChatMessageMedia | null; aweme_id: string; aweme_url: string; raw: Rec;
 }
-export async function getConversations(): Promise<{ items: Conversation[]; unreadTotal: number }> {
+export async function getConversations(): Promise<{ items: Conversation[]; unreadTotal: number; unreadMutedTotal: number }> {
   const data = await apiGet("/api/app/messages/conversations");
   const items = pickItems(data, ["conversations"]).map((r) => {
     const u = asRec(r.user || r.peer || r.friend);
@@ -439,11 +439,13 @@ export async function getConversations(): Promise<{ items: Conversation[]; unrea
       raw: r,
     };
   });
-  // 后端 unread_total 已排除免打扰；兜底计算同样排除（v1.3.4）
-  const unreadTotal = data.unread_total != null || data.unread_count != null
-    ? Math.max(0, num(data.unread_total ?? data.unread_count))
-    : items.reduce((sum, c) => sum + (c.is_muted ? 0 : c.unread_count), 0);
-  return { items, unreadTotal };
+  // 角标只算未屏蔽未读；屏蔽未读单独统计灰显区分（Gao 要求）。
+  // 以逐会话 is_muted 现场汇总为准，不盲信后端总数口径。
+  const unreadTotal = items.reduce(
+    (sum, c) => sum + (c.is_muted ? 0 : c.unread_count), 0);
+  const unreadMutedTotal = items.reduce(
+    (sum, c) => sum + (c.is_muted ? c.unread_count : 0), 0);
+  return { items, unreadTotal, unreadMutedTotal };
 }
 const CHAT_KINDS: ChatMessageKind[] = ["text", "image", "video", "voice", "emoji", "share", "file", "other"];
 function normChatMedia(v: unknown): ChatMessageMedia | null {

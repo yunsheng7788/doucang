@@ -878,6 +878,7 @@ export function FullscreenPlayer({
     loadState,
     mediaSwitchingRef,
     desiredPlayingRef,
+    playing,
     bgmRef,
   });
 
@@ -1348,13 +1349,19 @@ export function FullscreenPlayer({
   }, [clearLoadTimers, currentMedia?.type, currentMedia?.url, mediaIndex, mediaKey, preloadMediaItem, scheduleLoadTimeout]);
 
   useEffect(() => {
-    if (!open || !currentVideo || mediaItems.length > 0) return;
+    if (!open || !currentVideo) return;
+    // 列表条目可能只有首图/缺 BGM：实况/图文/图集打开时若
+    // 媒体不全或没配乐，自动刷新详情补全全部图片与 BGM，
+    // 此前只在媒体为空时刷新，只显示第一张且没声音。
+    const incompleteGallery = mediaKind !== "video"
+      && (mediaItems.length <= 1 || !musicUrl);
+    if (mediaItems.length > 0 && !incompleteGallery) return;
     void refreshCurrentVideoDetail().then((refreshed) => {
-      if (refreshed) return;
+      if (refreshed || mediaItems.length > 0) return;
       setLoadState("error");
       setShowLoadStatus(true);
     });
-  }, [currentVideo, mediaItems.length, open, refreshCurrentVideoDetail]);
+  }, [currentVideo, mediaItems.length, mediaKind, musicUrl, open, refreshCurrentVideoDetail]);
 
   useEffect(() => {
     if (!open || !onLoadMore || videos.length === 0) return;
@@ -1567,6 +1574,10 @@ export function FullscreenPlayer({
             noteTitle={noteTitle}
             noteText={noteText}
             hasBgm={Boolean(musicUrl)}
+            mediaItems={mediaItems}
+            onSelectMedia={(index) => switchToMedia(index)}
+            onPrevMedia={playPrevMedia}
+            onNextMedia={playNextMedia}
             setVideoElementRef={setVideoElementRef}
             surfaceHitRef={surfaceHitRef}
             handleSurfacePointerDown={handleSurfacePointerDown}

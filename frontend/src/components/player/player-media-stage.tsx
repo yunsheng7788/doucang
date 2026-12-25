@@ -1,5 +1,5 @@
 import { AnimatePresence, motion } from "framer-motion";
-import { Images, Music2, NotebookText, Sparkles } from "lucide-react";
+import { ChevronLeft, ChevronRight, Images, Music2, NotebookText, Sparkles } from "lucide-react";
 import {
   MEDIA_KIND_LABELS,
   isVideoLikeMedia,
@@ -37,6 +37,10 @@ interface PlayerMediaStageProps {
   noteTitle?: string;
   noteText?: string;
   hasBgm?: boolean;
+  mediaItems?: VideoMediaItem[];
+  onSelectMedia?: (index: number) => void;
+  onPrevMedia?: () => void;
+  onNextMedia?: () => void;
 
   // Refs
   setVideoElementRef: (node: HTMLVideoElement | null) => void;
@@ -96,6 +100,10 @@ export function PlayerMediaStage({
   noteTitle = "",
   noteText = "",
   hasBgm = false,
+  mediaItems = [],
+  onSelectMedia,
+  onPrevMedia,
+  onNextMedia,
 
   setVideoElementRef,
   surfaceHitRef,
@@ -252,6 +260,45 @@ export function PlayerMediaStage({
             />
           ))}
         </div>
+      )}
+
+      {/* 多图/实况：左右切换 + 缩略图条，全部可翻看 */}
+      {mediaCount > 1 && currentMedia && (
+        <>
+          <button type="button" aria-label="上一张" title="上一张"
+            className="absolute left-3 top-1/2 z-30 flex h-10 w-10 -translate-y-1/2 items-center justify-center rounded-full border border-white/15 bg-black/50 text-white backdrop-blur-md transition hover:bg-black/70"
+            onClick={(e) => { e.stopPropagation(); onPrevMedia?.(); }}>
+            <ChevronLeft className="h-5 w-5" />
+          </button>
+          <button type="button" aria-label="下一张" title="下一张"
+            className="absolute right-3 top-1/2 z-30 flex h-10 w-10 -translate-y-1/2 items-center justify-center rounded-full border border-white/15 bg-black/50 text-white backdrop-blur-md transition hover:bg-black/70"
+            onClick={(e) => { e.stopPropagation(); onNextMedia?.(); }}>
+            <ChevronRight className="h-5 w-5" />
+          </button>
+          <div className="absolute bottom-24 left-1/2 z-30 flex max-w-[92%] -translate-x-1/2 gap-1.5 overflow-x-auto rounded-2xl border border-white/12 bg-black/45 p-1.5 backdrop-blur-md"
+            onClick={(e) => e.stopPropagation()}>
+            {mediaItems.map((item, index) => (
+              <button key={`${item.type}-${item.url}-${index}`} type="button"
+                aria-label={`第 ${index + 1} 张`} title={`第 ${index + 1}/${mediaCount} 张`}
+                className={index === mediaIndex
+                  ? "relative h-12 w-10 shrink-0 overflow-hidden rounded-lg ring-2 ring-white"
+                  : "relative h-12 w-10 shrink-0 overflow-hidden rounded-lg opacity-60 transition hover:opacity-100"}
+                onClick={() => onSelectMedia?.(index)}>
+                {item.type === "image" || item.poster ? (
+                  <img src={item.type === "image" ? item.url : item.poster}
+                    alt="" className="h-full w-full object-cover" loading="lazy" />
+                ) : (
+                  <span className="flex h-full w-full items-center justify-center bg-white/10 text-[0.6rem] text-white">
+                    {item.type === "live_photo" ? "实况" : index + 1}
+                  </span>
+                )}
+                {item.type === "live_photo" && (
+                  <span className="absolute bottom-0.5 right-0.5 rounded bg-black/60 px-1 text-[0.55rem] text-white">实况</span>
+                )}
+              </button>
+            ))}
+          </div>
+        </>
       )}
 
       {/* 图文正文：按原形态在图片上叠加可滚动正文卡 */}

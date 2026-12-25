@@ -248,8 +248,10 @@ check("video_info 实况字段统一输出",
       info["media_kind"] == "live_photo"
       and info["live_photo_urls"] == lv["live_photo_urls"]
       and info["has_live_photo"] is True
-      and {"type": "live_photo",
-           "url": "https://example.com/l1.mp4"} in info["media_urls"])
+      and any(m.get("type") == "live_photo"
+              and m.get("url") == "https://example.com/l1.mp4"
+              for m in info["media_urls"])
+      and len(info["media_urls"]) == 3)  # 槽位对齐全量
 info_im = srv.video_info(im)
 check("video_info 图集字段（media_type 兼容 image）",
       info_im["media_kind"] == "images"

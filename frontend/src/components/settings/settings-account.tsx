@@ -8,6 +8,7 @@ import {
   Globe,
   Key,
   Loader2,
+  RefreshCw,
   UserRound,
   X,
   XCircle,
@@ -21,6 +22,8 @@ import { SettingGroup } from "./settings-components";
 interface AccountListSectionProps {
   accounts: AccountInfo[];
   currentSecUid: string;
+  accountStatus?: string;
+  onCheckStatus?: () => Promise<void> | void;
   startLogin: (cookie?: string) => void;
   switchAccount: (secUid: string) => Promise<void>;
   deleteAccount: (secUid: string) => Promise<void>;
@@ -77,6 +80,8 @@ function AccountAvatar({
 export function AccountListSection({
   accounts,
   currentSecUid,
+  accountStatus,
+  onCheckStatus,
   startLogin,
   switchAccount,
   deleteAccount,
@@ -86,11 +91,29 @@ export function AccountListSection({
 }: AccountListSectionProps) {
   return (
     <SettingGroup icon={Key} label="当前账号">
+      <div className="mb-2 flex items-center justify-between gap-2">
+        <span className={cn("text-[0.72rem] font-semibold",
+          accountStatus === "valid" ? "text-success"
+          : accountStatus === "expired" ? "text-danger" : "text-text-muted")}>
+          {accountStatus === "valid" ? "登录状态正常"
+            : accountStatus === "expired" ? "登录已过期，请重新扫码"
+            : accountStatus === "logged_out" ? "未登录"
+            : "正在校验登录状态…"}
+        </span>
+        {onCheckStatus && (
+          <Button variant="ghost" size="sm" onClick={() => void onCheckStatus()}
+            className="h-7 rounded-[6px] px-2 text-[0.72rem] font-semibold cursor-pointer">
+            <RefreshCw className="mr-1 h-3.5 w-3.5" />检测登录状态
+          </Button>
+        )}
+      </div>
       {accounts.length > 0 ? (
         <div className="grid gap-2">
           {accounts.map((acc) => {
-            const isActive = acc.sec_uid === currentSecUid;
-            const isExpired = acc.is_valid === false;
+            const isCurrent = acc.sec_uid === currentSecUid;
+            const isLoggedOut = isCurrent && accountStatus === "logged_out";
+            const isActive = isCurrent && !isLoggedOut;
+            const isExpired = acc.is_valid === false || (isCurrent && accountStatus === "expired");
             return (
               <div
                 key={acc.sec_uid}
@@ -110,9 +133,14 @@ export function AccountListSection({
                         当前激活
                       </span>
                     )}
-                    {isExpired && (
+                    {isExpired && !isLoggedOut && (
                       <span className="px-1.5 py-0.5 rounded-[4px] bg-danger/15 text-danger text-[0.58rem] font-bold">
-                        已失效
+                        登录已过期
+                      </span>
+                    )}
+                    {isLoggedOut && (
+                      <span className="px-1.5 py-0.5 rounded-[4px] bg-white/[0.08] text-text-muted text-[0.58rem] font-bold">
+                        已退出
                       </span>
                     )}
                   </div>

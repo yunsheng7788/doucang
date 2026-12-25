@@ -68,6 +68,8 @@ _img_cache = {}   # url -> (content_type, bytes) 封面/头像内存缓存
 _img_cache_lock = threading.Lock()
 _conn_pool = {}   # host -> [HTTPSConnection] keep-alive 连接池
 _conn_pool_lock = threading.Lock()
+_account_status_cache = {}  # cookie 指纹 -> (expire_ts, result) CK 过期检测缓存
+_account_status_lock = threading.Lock()
 
 def _cache_get(key):
     with _cache_lock:
@@ -466,14 +468,43 @@ def _url_list_first(obj):
     return ""
 
 
+def _aweme_image_nodes(aweme):
+    """图片节点全量提取：aweme.images / image_post_info.images /
+    note_info.images / image_list 等形态都认，避免只拿到首图。"""
+    candidates = [aweme.get("images"), aweme.get("image_list")]
+    for key in ("image_post_info", "note_info", "note", "image_info"):
+        node = aweme.get(key)
+        if isinstance(node, dict):
+            candidates += [node.get("images"), node.get("image_list"),
+                           node.get("note_images")]
+    best = []
+    for cand in candidates:
+        if isinstance(cand, list) and len(cand) > len(best):
+            best = cand
+    return [x for x in best if isinstance(x, (dict, str))]
+
+
+def _image_node_url(img):
+    if isinstance(img, str):
+        return img
+    if not isinstance(img, dict):
+        return ""
+    for key in ("url_list", "display_image", "origin_image",
+                "download_image", "large_image", "image", "cover"):
+        node = img.get(key)
+        url = next((str(u) for u in node if u), "") \
+            if isinstance(node, list) else _url_list_first(node)
+        if url:
+            return url
+    for key in ("url", "display_url", "download_url"):
+        if isinstance(img.get(key), str) and img[key]:
+            return img[key]
+    return ""
+
+
 def _aweme_images(aweme):
-    images = []
-    for img in aweme.get("images") or []:
-        if isinstance(img, dict):
-            urls = img.get("url_list") or []
-            if urls:
-                images.append(no_watermark(urls[0]))
-    return images
+    return [no_watermark(u) for u in
+            (_image_node_url(x) for x in _aweme_image_nodes(aweme)) if u]
 
 
 def _aweme_cover(aweme):
@@ -494,7 +525,7 @@ def _aweme_live_photos(aweme):
     （个别形态为 images[i].live_photo.play_addr / video_url）。
     普通图集没有 video 字段，不会凭空多出动效。"""
     out = []
-    for img in aweme.get("images") or []:
+    for img in _aweme_image_nodes(aweme):
         url = ""
         if isinstance(img, dict):
             for node in (img.get("video"), img.get("live_photo")):
@@ -516,15 +547,21 @@ def _aweme_bgm_url(aweme, is_image_post=False):
     video.play_addr 里放的是配乐音频（*.mp3）不是视频流，
     music 缺失时从那里兜底。普通视频不取 play_addr 当 BGM。"""
     music = aweme.get("music") or {}
-    url = _url_list_first(music.get("play_url")) or \
-        _url_list_first(music.get("play_url_lowbr"))
-    if url:
-        return url
+    for key in ("play_url", "play_url_lowbr", "play_addr", "audio_url",
+                "audio_addr", "url", "download_url"):
+        url = _url_list_first(music.get(key))
+        if url:
+            return url
     if is_image_post:
+        # 图集/图文/实况的 video.play_addr 是配乐音频或带配乐的
+        # 幻灯片流（不一定带 .mp3 后缀）；此前只认 mp3/m4a，
+        # 幻灯片 mp4 被丢弃导致 BGM 没声音。audio 元素可直接
+        # 播放 mp4 的音轨，整串作为 BGM 兜底。
         video = aweme.get("video") or {}
-        cand = _url_list_first(video.get("play_addr"))
-        if cand and (".mp3" in cand or ".m4a" in cand
-                     or "/audio" in cand):
+        cand = _url_list_first(video.get("play_addr")) or \
+            _url_list_first(video.get("audio_addr")) or \
+            _url_list_first(video.get("download_addr"))
+        if cand:
             return cand
     return ""
 
@@ -985,7 +1022,103 @@ def public_accounts(cfg):
     return [{"sec_uid": a.get("sec_uid", ""), "nickname": a.get("nickname", ""),
              "avatar_thumb": a.get("avatar_thumb", ""), "unique_id": a.get("unique_id", ""),
              "is_valid": bool(a.get("is_valid", True)),
+             "ck_state": a.get("ck_state", ""),
+             "ck_checked_at": a.get("ck_checked_at", 0),
              "cookie": a.get("cookie", "")} for a in _accounts(cfg)]
+
+# ---------- CK 过期检测（v1.4.2） ----------
+# 背景：左下角此前只看本地有没有账号记录，Cookie 过期仍显示已登录，
+# 与自检「登录状态失败」矛盾。统一用 profile/self 轻量校验当前账号，
+# 结果写回 is_valid/ck_state 并缓存：启动一次、进设置/自检走缓存、
+# 手动刷新才强制重查，避免频繁打接口触发风控。
+_ACCOUNT_STATUS_TTL = 300       # valid/expired/logged_out 缓存 5 分钟
+_ACCOUNT_STATUS_UNKNOWN_TTL = 30  # 网络/风控无法确认时短缓存
+_EXPIRED_MARKERS = ("没拿到账号信息", "Cookie 可能已失效", "status_code=8",
+                    "用户未登录", "请先登录", "登录已过期", "sessionid")
+
+
+def _account_status_result(cfg, state, message, me=None, cached=False):
+    acc = current_account(cfg) or {}
+    return {
+        "success": True,
+        "state": state,  # valid | expired | logged_out | unknown
+        "valid": state == "valid",
+        "expired": state == "expired",
+        "need_login": state in ("expired", "logged_out"),
+        "need_verify": state == "unknown",
+        "message": message,
+        "nickname": (me or {}).get("nickname") or acc.get("nickname", ""),
+        "user_name": (me or {}).get("nickname") or acc.get("nickname", "") or None,
+        "unique_id": (me or {}).get("unique_id") or acc.get("unique_id", ""),
+        "user_id": (me or {}).get("unique_id") or acc.get("unique_id", "") or None,
+        "sec_uid": (me or {}).get("sec_uid") or acc.get("sec_uid", ""),
+        "avatar_thumb": (me or {}).get("avatar_thumb") or acc.get("avatar_thumb", ""),
+        "accounts": public_accounts(cfg),
+        "current_sec_uid": current_sec_uid(cfg),
+        "checked_at": int(time.time()),
+        "cached": cached,
+    }
+
+
+def _clear_account_status_cache():
+    with _account_status_lock:
+        _account_status_cache.clear()
+
+
+def account_status(force=False):
+    """校验当前账号 Cookie 有效性（带缓存）。三处状态统一数据源：
+    左下角、设置账号管理、自检登录项都以本结果为准。"""
+    with _account_status_lock:
+        cfg = get_config()
+        acc = current_account(cfg)
+        cookie = current_cookie(cfg)
+        if not acc or not cookie or "sessionid" not in parse_cookie(cookie):
+            return _account_status_result(
+                cfg, "logged_out", "尚未登录，请先扫码登录抖音账号")
+        key = hashlib.sha256(cookie.encode()).hexdigest()
+        if not force:
+            hit = _account_status_cache.get(key)
+            if hit and hit[0] > time.time():
+                # 账号列表可能已变（退出/切换），用最新 cfg 重组外壳，
+                # 但校验结论沿用缓存，不再打上游接口。
+                cached = dict(hit[1])
+                fresh = _account_status_result(
+                    cfg, cached["state"], cached["message"], cached=True)
+                fresh["checked_at"] = cached.get("checked_at", fresh["checked_at"])
+                return fresh
+        try:
+            me = fetch_self(cookie)
+        except Exception as e:  # noqa: BLE001 - 分类后透传人话原因
+            msg = str(e)
+            if any(m in msg for m in _EXPIRED_MARKERS):
+                state, ttl = "expired", _ACCOUNT_STATUS_TTL
+                message = "登录已过期，点击重新扫码"
+                if acc.get("is_valid") is not False or acc.get("ck_state") != state:
+                    acc["is_valid"] = False
+                    acc["ck_state"] = state
+                    acc["ck_checked_at"] = int(time.time())
+                    save_json(CONFIG_FILE, cfg)
+            else:
+                # 网络抖动/风控拦截无法确认过期，不误报红点
+                state, ttl = "unknown", _ACCOUNT_STATUS_UNKNOWN_TTL
+                message = f"登录状态暂时无法确认：{msg}"
+            result = _account_status_result(cfg, state, message)
+        else:
+            state, ttl = "valid", _ACCOUNT_STATUS_TTL
+            changed = (acc.get("is_valid") is not True
+                       or acc.get("ck_state") != state
+                       or acc.get("nickname") != (me.get("nickname") or acc.get("nickname")))
+            cfg = upsert_account(cfg, cookie, me)
+            acc = current_account(cfg)
+            if acc is not None:
+                acc["ck_state"] = state
+                acc["ck_checked_at"] = int(time.time())
+            if changed:
+                save_json(CONFIG_FILE, cfg)
+            result = _account_status_result(cfg, state, "登录有效", me=me)
+        _account_status_cache.clear()
+        _account_status_cache[key] = (time.time() + ttl, result)
+        return result
 
 
 # ---------- P0 内容接口（搜索/主页/评论/合集） ----------
@@ -1045,6 +1178,64 @@ def clear_search_verify_cooldown():
     with _search_throttle_lock:
         _search_verify_until = 0.0
     return True
+
+
+# 验证窗口收获的身份票据键：验证通过后抖音在 WebView 里刷新这些
+# Cookie，后端若继续用旧 Cookie 请求，搜索仍被 verify_check 拦
+# （Gao 实测：验证窗内能出结果，关窗重试仍无结果的根因）。
+_VERIFY_IDENTITY_KEYS = {
+    "UIFID", "UIFID_TEMP", "s_v_web_id", "ttwid", "msToken",
+    "passport_csrf_token", "passport_csrf_token_default",
+    "__ac_nonce", "__ac_signature", "__ac_referer",
+    "bd_ticket_guard_client_data", "bd_ticket_guard_ree_public_key",
+    "bd_ticket_guard_client_web_domain", "odin_tt", "tt_chain_token",
+    "sessionid_ss", "sid_guard", "uid_tt", "uid_tt_ss", "sid_tt",
+    "sso_uid_tt", "sso_uid_tt_ss", "toutiao_sso_user",
+    "toutiao_sso_user_ss", "is_staff_user", "has_biz_token",
+    "biz_token", "store-region", "store-region-src",
+}
+
+
+def merge_verify_cookies(cookie_str):
+    """把验证窗口收获的 Cookie 合并进当前账号并清搜索缓存/冷却。
+
+    sessionid 只在与已保存一致（或本地缺失）时更新，防止验证窗
+    登录了别的账号把当前账号顶掉；身份票据键无条件以新值为准。
+    返回合并的键数。"""
+    incoming = parse_cookie(cookie_str or "")
+    if not incoming:
+        clear_search_verify_cooldown()
+        return 0
+    cfg = get_config()
+    acc = current_account(cfg)
+    merged = parse_cookie(current_cookie(cfg))
+    same_session = (not merged.get("sessionid")
+                    or not incoming.get("sessionid")
+                    or merged.get("sessionid") == incoming.get("sessionid"))
+    changed = 0
+    for key, value in incoming.items():
+        if not value:
+            continue
+        if key == "sessionid" and not same_session:
+            continue
+        if key in _VERIFY_IDENTITY_KEYS or same_session:
+            if merged.get(key) != value:
+                merged[key] = value
+                changed += 1
+    if changed:
+        new_cookie = "; ".join(f"{k}={v}" for k, v in merged.items())
+        if acc is not None:
+            acc["cookie"] = new_cookie
+            acc["is_valid"] = True
+            acc["ck_state"] = "valid"
+        cfg["cookie"] = new_cookie
+        _sync_legacy(cfg)
+        save_json(CONFIG_FILE, cfg)
+        _clear_account_status_cache()
+    with _cache_lock:
+        _resp_cache.clear()
+    clear_search_verify_cooldown()
+    return changed
 
 
 def search_gate(keyword="", search_type="general"):
@@ -2063,7 +2254,59 @@ def remove_failed(aweme_id):
 
 
 # ---------- better-douyin 界面契约（contracts.ts 形状） ----------
-APP_VERSION = "1.4.1"
+APP_VERSION = "1.4.2"
+
+def _is_desktop_backend():
+    return os.environ.get("DOUCANG_DESKTOP") == "1" or bool(getattr(sys, "frozen", False))
+
+def _cmp_version(a, b):
+    pa=[int(x) if x.isdigit() else 0 for x in str(a).lstrip("v").split(".")]
+    pb=[int(x) if x.isdigit() else 0 for x in str(b).lstrip("v").split(".")]
+    pa += [0]*(3-len(pa)); pb += [0]*(3-len(pb))
+    return (pa>pb)-(pa<pb)
+
+def check_latest_release(opener=None):
+    """后端查最新 Release：直连 GitHub API 失败自动换国内镜像查，
+    避免 WebView 前端 fetch 被网络/CORS 拦下后误判为只能手动下载。
+    返回与前端 checkUpdate 相同形状；全失败 success=False 透传原因。"""
+    api="https://api.github.com/repos/yunsheng7788/doucang/releases/latest"
+    sources=[("GitHub Release",api),
+             ("国内镜像 gh-proxy.org","https://gh-proxy.org/"+api),
+             ("国内镜像 gh-proxy.com","https://gh-proxy.com/"+api),
+             ("国内镜像 ghproxy.vip","https://ghproxy.vip/"+api)]
+    errors=[]
+    for label,url in sources:
+        try:
+            req=urllib.request.Request(url,headers={"User-Agent":"DouCang/"+APP_VERSION,
+                "Accept":"application/vnd.github+json"})
+            open_fn=opener or (lambda r,timeout=15: urllib.request.urlopen(r,timeout=timeout))
+            with open_fn(req,timeout=15) as resp:
+                rel=json.loads(resp.read().decode("utf-8","ignore"))
+            latest=str(rel.get("tag_name") or "").lstrip("v")
+            if not latest: raise ValueError("Release 数据缺少版本号")
+            assets=rel.get("assets") or []
+            asset=next((a for a in assets if a.get("name")=="DouCang.exe"),None) or                   next((a for a in assets if str(a.get("name","")).lower().endswith(".exe")
+                        and "setup" not in str(a.get("name","")).lower()),None)
+            has=_cmp_version(latest,APP_VERSION)>0
+            return {"success":True,"has_update":has,"version":latest,
+                "current_version":APP_VERSION,"notes":str(rel.get("body") or ""),
+                "message":(f"发现新版本 v{latest}" if has else "已是最新版本"),
+                "html_url":rel.get("html_url") or "https://github.com/yunsheng7788/doucang/releases/latest",
+                "download_url":(asset or {}).get("browser_download_url") or "",
+                "asset_name":(asset or {}).get("name") or "",
+                "asset_size":(asset or {}).get("size") or 0,
+                "asset_digest":(asset or {}).get("digest") or "",
+                "portable":True,"install_mode":"inplace" if _is_desktop_backend() else "manual",
+                "manual_only":not bool(asset),"check_source":"backend",
+                "source_label":label,"desktop":_is_desktop_backend()}
+        except Exception as e:
+            errors.append(f"{label}：{e}")
+    return {"success":False,"has_update":False,"version":APP_VERSION,
+        "current_version":APP_VERSION,"download_url":"","manual_only":True,
+        "desktop":_is_desktop_backend(),
+        "message":"检查更新失败（"+"；".join(errors)+"），请稍后重试",
+        "html_url":"https://github.com/yunsheng7788/doucang/releases/latest",
+        "source_label":"GitHub Release"}
 
 def _first_url(obj):
     if isinstance(obj, dict):
@@ -2171,11 +2414,18 @@ def video_info(item):
             "collect_count": stats.get("collect_count") or 0, "forward_count": stats.get("forward_count") or 0,
         },
         "media_kind": media_kind,
-        "media_urls": ([{"type": "live_photo", "url": u}
-                        for u in live_urls]
-                       + [{"type": "image", "url": u} for u in images])
-                      or ([{"type": "video", "url": play["url"]}]
-                          if play else []),
+        # 按槽位对齐下发：每张图一个槽，有实况动效播动效、
+        # 无动效播静态图；此前实况与图片分开拼，混排时静态图
+        # 被前端过滤，只剩第一张实况。
+        "media_urls": ([{"type": "live_photo", "url": live_photos[i],
+                         "poster": images[i]}
+                        if i < len(live_photos) and live_photos[i]
+                        else {"type": "image", "url": images[i]}
+                        for i in range(len(images))]
+                       or [{"type": "live_photo", "url": u}
+                           for u in live_urls]
+                       or ([{"type": "video", "url": play["url"]}]
+                           if play else [])),
         "image_urls": images or None, "images": images or None,
         "image_count": len(images),
         "live_photo_urls": live_urls or None,
@@ -2190,7 +2440,7 @@ def video_info(item):
         "cover_url": cover,
         "already_downloaded": item["aweme_id"] in downloaded_aweme_ids(),
         "music": ({"title": music.get("title") or "", "author": music.get("author") or "",
-                   "play_url": _first_url(music.get("play_url")),
+                   "play_url": _first_url(music.get("play_url")) or bgm_url or "",
                    "cover": _first_url(music.get("cover")), "duration": music.get("duration") or 0}
                   if music else None),
     }
@@ -2804,24 +3054,27 @@ class Handler(BaseHTTPRequestHandler):
                 return self.local_file(query)
             if path == "/api/health":
                 return self.send_json({"success": True, "service": "better-douyin-maintained",
-                                       "version": APP_VERSION, "mode": "real-backend"})
+                                       "version": APP_VERSION, "mode": "real-backend",
+                                       "desktop": _is_desktop_backend()})
+            if path == "/api/app/update/check":
+                return self.send_json(check_latest_release())
             if path == "/api/app/config":
                 return self.send_json(app_config())
             if path in ("/api/app/cache/stats","/api/app/cache"):
                 return self.send_json(_cache_stats())
-            if path == "/api/app/account":
-                cfg = get_config()
-                if not current_cookie(cfg):
-                    return self.send_json({"success": False, "valid": False, "need_login": True,
-                                           "message": "尚未设置 Cookie，请到设置里粘贴抖音网页版登录 Cookie",
-                                           "user_name": None, "user_id": None, "expires_at": None})
-                me = fetch_self(current_cookie(cfg))
-                cfg = upsert_account(cfg, current_cookie(cfg), me)
-                save_json(CONFIG_FILE, cfg)
-                return self.send_json({"success": True, "valid": True, "need_login": False,
-                                       "message": "登录有效", "user_name": me.get("nickname"),
-                                       "user_id": me.get("unique_id"), "sec_uid": me["sec_uid"],
-                                       "expires_at": None, "account": me})
+            if path in ("/api/app/account", "/api/app/accounts/status"):
+                # CK 过期检测统一入口（带缓存，force=1 手动强制重查）；
+                # 旧 /api/app/account 兼容字段一并返回，左下角/账号管理/自检同源。
+                force = (query.get("force") or ["0"])[0] in ("1", "true")
+                result = account_status(force=force)
+                result["expires_at"] = None
+                result["account"] = {
+                    "nickname": result.get("nickname", ""),
+                    "sec_uid": result.get("sec_uid", ""),
+                    "unique_id": result.get("unique_id", ""),
+                    "avatar_thumb": result.get("avatar_thumb", ""),
+                } if result.get("sec_uid") else None
+                return self.send_json(result)
             if path in ("/api/app/recommended", "/api/app/liked", "/api/app/collected"):
                 kind = {"recommended": "feed", "liked": "liked", "collected": "collected"}[path.rsplit("/", 1)[1]]
                 cfg = get_config()
@@ -3027,11 +3280,15 @@ class Handler(BaseHTTPRequestHandler):
                     return self.fail(ValueError(
                         "v1.2.0 功能模块不可用：" + _f120_error))
             if path == "/api/app/search-verify-done":
-                # 用户在验证窗口/浏览器完成人机验证：解除搜索冷却，
-                # 前端随后自动重试原搜索（v1.3.4）
-                clear_search_verify_cooldown()
-                return self.send_json({"success": True,
-                                       "message": "已解除搜索验证冷却"})
+                # 验证完成：合并验证窗口收获的 Cookie（身份票据刷新）
+                # + 清搜索缓存/冷却，前端随后自动重试原搜索。
+                # 此前只解除冷却、后端仍用旧 Cookie，验证窗内能搜、
+                # 关窗重试仍被 verify_check 拦（Gao 实测）。
+                changed = merge_verify_cookies(
+                    str(body.get("cookie") or ""))
+                return self.send_json({
+                    "success": True, "merged_cookies": changed,
+                    "message": "验证状态已同步，正在重试搜索"})
             if path in ("/api/app/cache/clear","/api/app/cache/clean"):
                 return self.send_json(_cache_clear())
             if path == "/api/app/config":
@@ -3080,6 +3337,7 @@ class Handler(BaseHTTPRequestHandler):
                 me = fetch_self(new_cookie)
                 cfg = upsert_account(cfg, new_cookie, me)
                 save_json(CONFIG_FILE, cfg)
+                _clear_account_status_cache()
                 return self.send_json({"success": True, "message": "账号添加成功并已切换",
                                        "nickname": me.get("nickname") or "",
                                        "sec_uid": me.get("sec_uid") or "",
@@ -3091,6 +3349,7 @@ class Handler(BaseHTTPRequestHandler):
                 cfg["current_sec_uid"] = sec
                 _sync_legacy(cfg)
                 save_json(CONFIG_FILE, cfg)
+                _clear_account_status_cache()
                 acc = current_account(cfg)
                 return self.send_json({"success": True, "message": "已切换账号",
                                        "nickname": (acc or {}).get("nickname", ""),
@@ -3105,6 +3364,7 @@ class Handler(BaseHTTPRequestHandler):
                 else:
                     cfg.update({"cookie": "", "sec_uid": "", "nickname": ""})
                 save_json(CONFIG_FILE, cfg)
+                _clear_account_status_cache()
                 return self.send_json({"success": True, "message": "已删除账号"})
             if path == "/api/app/accounts/refresh":
                 sec = str(body.get("sec_uid") or current_sec_uid(cfg))
@@ -3118,6 +3378,7 @@ class Handler(BaseHTTPRequestHandler):
                             "is_valid": True})
                 _sync_legacy(cfg)
                 save_json(CONFIG_FILE, cfg)
+                _clear_account_status_cache()
                 return self.send_json({"success": True, "message": "资料已刷新",
                                        "account": public_accounts(cfg)[0] if public_accounts(cfg) else None,
                                        "accounts": public_accounts(cfg),
@@ -3129,6 +3390,7 @@ class Handler(BaseHTTPRequestHandler):
                     acc["is_valid"] = False
                 cfg["cookie"] = ""
                 save_json(CONFIG_FILE, cfg)
+                _clear_account_status_cache()
                 return self.send_json({"success": True, "message": "已清除当前账号 Cookie"})
             if path == "/api/app/login/qr/start":
                 return self.send_json({"success": True, **qr_login_start()})

@@ -52,6 +52,20 @@ export const useAppStore = create<AppState>((set) => ({
       currentSecUid: loggedIn ? secUid || "" : "",
     })),
 
+  accountStatus: "unknown",
+  accountStatusMessage: "",
+  setAccountState: ({ status, message, nickname, secUid }) =>
+    set((s) => ({
+      accountStatus: status,
+      accountStatusMessage: message || "",
+      // valid 才算已登录；expired 保留昵称/ID 供左下角红点提示；
+      // unknown（网络/风控无法确认）不翻转既有登录态，避免误报过期。
+      cookieLoggedIn: status === "valid" ? true
+        : status === "unknown" || status === "checking" ? s.cookieLoggedIn : false,
+      cookieNickname: status === "logged_out" ? "" : nickname ?? s.cookieNickname,
+      currentSecUid: status === "logged_out" ? "" : secUid ?? s.currentSecUid,
+    })),
+
   friendUnreadCount: 0,
   setFriendUnreadCount: (count: number) => set({ friendUnreadCount: Math.max(0, count) }),
 

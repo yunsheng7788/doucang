@@ -545,6 +545,7 @@ function MessagesPanel({ onUnreadTotal }: { onUnreadTotal?: (total: number) => v
   const [convs, setConvs] = useState<Conversation[]>([]);
   const [chatFilter, setChatFilter] = useState<"all" | "single" | "group">("all");
   const [unreadTotal, setUnreadTotal] = useState(0);
+  const [unreadMutedTotal, setUnreadMutedTotal] = useState(0);
   const [selected, setSelected] = useState<Conversation | null>(null);
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [cursor, setCursor] = useState("");
@@ -571,9 +572,10 @@ function MessagesPanel({ onUnreadTotal }: { onUnreadTotal?: (total: number) => v
   const load = useCallback(async () => {
     setLoading(true);
     try {
-      const { items, unreadTotal: total } = await getConversations();
+      const { items, unreadTotal: total, unreadMutedTotal: mutedTotal } = await getConversations();
       setConvs(items);
       setUnreadTotal(total);
+      setUnreadMutedTotal(mutedTotal);
       onUnreadTotal?.(total);
       useAppStore.getState().setDmUnreadCount(total);
       setError("");
@@ -734,7 +736,7 @@ function MessagesPanel({ onUnreadTotal }: { onUnreadTotal?: (total: number) => v
           ))}
         </div>
         <span className="text-[0.8rem] text-text-muted">
-          {convs.length > 0 ? `共 ${convs.length} 个会话（单聊 ${singleCount} · 群聊 ${groupCount}）${unreadTotal > 0 ? ` · ${unreadTotal} 条未读` : ""} · 只读查看，可保存媒体` : "只读查看，不发送消息，可保存媒体"}
+          {convs.length > 0 ? `共 ${convs.length} 个会话（单聊 ${singleCount} · 群聊 ${groupCount}）${unreadTotal > 0 ? ` · 未屏蔽未读 ${unreadTotal}` : ""}${unreadMutedTotal > 0 ? ` · 已屏蔽未读 ${unreadMutedTotal}（不计角标）` : ""} · 只读查看，可保存媒体` : "只读查看，不发送消息，可保存媒体"}
         </span>
         <Button variant="outline" size="sm" onClick={() => void load()} disabled={loading}>
           <RefreshCw className={loading ? "h-3.5 w-3.5 animate-spin" : "h-3.5 w-3.5"} /> 刷新会话
@@ -776,9 +778,11 @@ function MessagesPanel({ onUnreadTotal }: { onUnreadTotal?: (total: number) => v
                       </span>
                     )}
                     {c.unread_count > 0 && (c.is_muted ? (
-                      // 免打扰会话：灰色小点，不显示红数字（v1.3.4）
-                      <span className="h-2 w-2 shrink-0 rounded-full bg-text-muted/50"
-                        title={`${c.unread_count} 条未读（免打扰）`} />
+                      // 已屏蔽未读：灰色数字与未屏蔽红数字区分，不计角标
+                      <span className="flex h-4 min-w-4 shrink-0 items-center justify-center rounded-full bg-text-muted/25 px-1 text-[0.62rem] font-bold leading-none text-text-muted"
+                        title={`${c.unread_count} 条未读（已屏蔽，不计角标）`}>
+                        {c.unread_count > 99 ? "99+" : c.unread_count}
+                      </span>
                     ) : (
                       <span className="flex h-4 min-w-4 shrink-0 items-center justify-center rounded-full bg-red-500 px-1 text-[0.62rem] font-bold leading-none text-white">
                         {c.unread_count > 99 ? "99+" : c.unread_count}

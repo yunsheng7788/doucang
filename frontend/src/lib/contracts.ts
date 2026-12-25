@@ -9,6 +9,9 @@ export interface AccountInfo {
   avatar_thumb?: string;
   cookie?: string;
   is_valid?: boolean;
+  ck_state?: string;
+  ck_checked_at?: number;
+  unique_id?: string;
 }
 
 export interface AppConfig {

@@ -9,9 +9,12 @@ import { useAlertStore, useAppStore, useLoaderStore, useLogStore, useUpdateStore
 import { useSocket } from "@/lib/socket";
 import { useKeyboard } from "@/hooks/use-keyboard";
 import { useGlobalFriendsIm } from "@/hooks/use-global-friends-im";
-import { checkUpdate, downloadUpdate, getAccounts, getConfig, getFriendChatState, getRecommended, initClient, listenEvent, openExternalUrl, restartApp, verifyCookie } from "@/lib/tauri";
+import { checkUpdate, downloadUpdate, getAccounts, getConfig, getFriendChatState, getRecommended, initClient, listenEvent, openExternalUrl, restartApp } from "@/lib/tauri";
+import { refreshAccountState } from "@/lib/account-status";
 import {
   COOKIE_LOGIN_STATUS_EVENT,
+  emitAccountsChanged,
+  emitOpenAccountSettings,
   onCookieInvalid,
   onCookieLoginStatus,
   type CookieInvalidDetail,
@@ -79,7 +82,6 @@ function markFreeNoticePromptSeen() {
 }
 
 export default function App() {
-  const setCookieLoggedIn = useAppStore((s) => s.setCookieLoggedIn);
   const setFriendUnreadCount = useAppStore((s) => s.setFriendUnreadCount);
   const feedAutomationRunning = useAppStore((s) => s.feedAutomationRunning);
   const showAlert = useAlertStore((s) => s.showAlert);
@@ -363,9 +365,9 @@ export default function App() {
         }
       }
       if (detail.event === "success" && detail.cookie_set) {
-        if (detail.sec_uid) {
-          setCookieLoggedIn(true, detail.nickname || undefined, detail.sec_uid);
-        }
+        void refreshAccountState(true)
+          .then((st) => emitAccountsChanged({ action: "login", sec_uid: st.sec_uid }))
+          .catch(() => {});
       }
     };
 
@@ -380,7 +382,6 @@ export default function App() {
     });
 
     const showConfirmedCookieInvalid = (message: string) => {
-      setCookieLoggedIn(false);
       const now = Date.now();
       if (now - lastCookieInvalidLogAt.current <= 12_000) return;
       lastCookieInvalidLogAt.current = now;
@@ -392,6 +393,7 @@ export default function App() {
         description: message,
         actionLabel: "前往设置",
         onAction: () => {
+          emitOpenAccountSettings();
           useAppStore.getState().setView("settings");
         }
       });
@@ -404,13 +406,12 @@ export default function App() {
         cookieInvalidRetryRef.current = null;
         void (async () => {
           try {
-            const status = await verifyCookie();
+            const status = await refreshAccountState(true);
             if (disposed) return;
-            if (status.valid) {
-              setCookieLoggedIn(true, status.user_name || undefined, status.sec_uid || status.user_id || undefined);
+            if (status.state === "valid") {
               return;
             }
-            if (status.need_verify && !status.need_login) {
+            if (status.state === "unknown") {
               useLogStore.getState().addLog(status.message || message, "warning");
               return;
             }
@@ -442,7 +443,7 @@ export default function App() {
         window.clearTimeout(cookieInvalidRetryRef.current);
       }
     };
-  }, [setCookieLoggedIn, showAlert]);
+  }, [showAlert]);
 
   useEffect(() => {
     let disposed = false;
@@ -536,7 +537,7 @@ export default function App() {
           try {
             showLoader("正在校验登录状态...");
             const status = await withBootstrapTimeout(
-              verifyCookie(),
+              refreshAccountState(),
               "Cookie 校验",
               BOOTSTRAP_COOKIE_TIMEOUT_MS
             );
@@ -545,15 +546,13 @@ export default function App() {
               return;
             }
 
-            if (status.valid) {
-              setCookieLoggedIn(true, status.user_name || undefined, status.sec_uid || status.user_id || undefined);
+            if (status.state === "valid") {
               prefetchTimer = window.setTimeout(() => {
                 void useRecommendedStore.getState().loadFeed();
               }, 1200);
-            } else if (status.need_verify && !status.need_login) {
+            } else if (status.state === "unknown") {
               useLogStore.getState().addLog(status.message || "Cookie 需要完成验证", "warning");
             } else {
-              setCookieLoggedIn(false);
               useLogStore.getState().addLog(status.message || "Cookie 可能已失效", "warning");
             }
           } catch (error) {
@@ -564,7 +563,7 @@ export default function App() {
             }
           }
         } else {
-          setCookieLoggedIn(false);
+          void refreshAccountState().catch(() => {});
         }
       } catch (error) {
         if (!disposed) {
@@ -591,7 +590,7 @@ export default function App() {
         freeNoticeTimerRef.current = null;
       }
     };
-  }, [setCookieLoggedIn, showAlert, showLoader, hideLoader, startBackgroundUpdate, queueFreeNoticePrompt]);
+  }, [showAlert, showLoader, hideLoader, startBackgroundUpdate, queueFreeNoticePrompt]);
 
   useEffect(() => {
     let disposed = false;

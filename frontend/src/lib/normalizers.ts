@@ -666,7 +666,9 @@ export function normalizeVideo(video: unknown): VideoInfo | null {
     image_urls: imageUrls.length > 0 ? imageUrls : null,
     images: imageUrls.length > 0 ? imageUrls : null,
     live_photo_urls: livePhotoUrls.length > 0 ? livePhotoUrls : null,
-    live_photos: livePhotoUrls.length > 0 ? livePhotoUrls : null,
+    live_photos: Array.isArray(source.live_photos)
+      ? (source.live_photos as unknown[]).map((item) => extractUrl(item))
+      : livePhotoUrls.length > 0 ? livePhotoUrls : null,
     has_live_photo: Boolean(source.has_live_photo || livePhotoUrls.length > 0),
     is_liked: Boolean(source.is_liked),
     is_collected: boolish(source.is_collected ?? source.collect_stat ?? source.collect_status),

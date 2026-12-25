@@ -17,6 +17,7 @@ interface UsePlayerBgmProps {
   loadState: string;
   mediaSwitchingRef: React.MutableRefObject<boolean>;
   desiredPlayingRef: React.MutableRefObject<boolean>;
+  playing: boolean;
   bgmRef: React.RefObject<HTMLAudioElement | null>;
 }
 
@@ -34,6 +35,7 @@ export function usePlayerBgm({
   loadState,
   mediaSwitchingRef,
   desiredPlayingRef,
+  playing,
   bgmRef,
 }: UsePlayerBgmProps) {
   const [bgmPlaying, setBgmPlaying] = useState(false);
@@ -136,7 +138,7 @@ export function usePlayerBgm({
       open &&
         currentMedia &&
         shouldUseBgmForCurrentMedia &&
-        desiredPlayingRef.current &&
+        (playing || desiredPlayingRef.current) &&
         loadState !== "error"
     );
 
@@ -157,7 +159,7 @@ export function usePlayerBgm({
     }
 
     pauseBgm();
-  }, [currentMedia, loadState, musicUrl, open, pauseBgm, playBgm, shouldUseBgmForCurrentMedia, desiredPlayingRef, mediaSwitchingRef]);
+  }, [currentMedia, loadState, musicUrl, open, pauseBgm, playBgm, playing, shouldUseBgmForCurrentMedia, desiredPlayingRef, mediaSwitchingRef]);
 
   useEffect(() => {
     const audio = bgmRef.current;
