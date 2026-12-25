@@ -12,12 +12,25 @@ import time
 import urllib.request
 from http.server import ThreadingHTTPServer
 
-try:
-    import webview
-    _WEBVIEW_ERROR = None
-except Exception as _exc:  # 缺 pywebview 依赖（如 win-arm64 环境）不裸崩
-    webview = None
-    _WEBVIEW_ERROR = _exc
+# pywebview 延迟导入：--selftest/--help 时不碰它。Windows 上导入
+# webview 会牵连 winforms/pythonnet，在无头构建机上可能阻塞；
+# 冒烟检查只需确认模块存在（find_spec，不执行导入）。
+webview = None
+_WEBVIEW_ERROR = None
+
+
+def _load_webview():
+    global webview, _WEBVIEW_ERROR
+    if webview is not None:
+        return webview
+    try:
+        import webview as _wv
+        webview = _wv
+        _WEBVIEW_ERROR = None
+    except Exception as exc:  # 缺 pywebview 依赖（如 win-arm64）不裸崩
+        webview = None
+        _WEBVIEW_ERROR = exc
+    return webview
 
 import server
 import updater_v133
@@ -46,7 +59,11 @@ def frontend_ready():
 def _fatal_message(title, message):
     """启动失败的人话提示：Windows 弹消息框，其它平台打到 stderr。
     打包版无控制台，只 print 用户什么都看不到。"""
-    print(f"{title}\n{message}", file=sys.stderr)
+    try:
+        if sys.stderr is not None:
+            print(f"{title}\n{message}", file=sys.stderr)
+    except Exception:
+        pass
     if os.name == "nt":
         try:
             import ctypes
@@ -68,34 +85,59 @@ def _dist_missing_message():
             "或直接到 GitHub Releases 下载打包好的 DouCang.exe。")
 
 
+def _safe_print(text):
+    """打包版 --noconsole 时 sys.stdout 为 None，print 会抛异常，
+    PyInstaller 随即弹错误框等点击——无头构建机上永不退出
+    （v1.4.0 Actions 冒烟卡死根因）。这里吞掉一切输出异常。"""
+    try:
+        if sys.stdout is not None:
+            print(text, flush=True)
+    except Exception:
+        pass
+
+
+def _webview_present():
+    """只查 pywebview 是否打包进来了，不真正导入（导入会牵连
+    winforms/pythonnet，无头环境可能阻塞）。"""
+    mod = sys.modules.get("webview")
+    if mod is not None:
+        return hasattr(mod, "create_window") and hasattr(mod, "start")
+    try:
+        import importlib.util
+        return importlib.util.find_spec("webview") is not None
+    except Exception:
+        return False
+
+
 def run_selftest():
-    """无头冒烟检查（构建流水线用）：不打开窗口，逐项打印结果，
+    """无头冒烟检查（构建流水线用）：不打开窗口、不导入 webview，
     全部通过返回 0。打包版无控制台时以退出码为准。"""
     checks = []
 
     def record(name, ok, detail=""):
         checks.append(bool(ok))
-        print(f"{'PASS' if ok else 'FAIL'} {name}"
-              + (f" | {detail}" if detail else ""))
+        _safe_print(f"{'PASS' if ok else 'FAIL'} {name}"
+                    + (f" | {detail}" if detail else ""))
 
-    record("python", True, sys.version.split()[0])
-    record("webview 导入", webview is not None,
-           "" if webview is not None else repr(_WEBVIEW_ERROR))
-    if webview is not None:
-        record("webview create_window/start 存在",
-               hasattr(webview, "create_window")
-               and hasattr(webview, "start"))
-    record("server 导入", hasattr(server, "Handler"))
-    record("updater 导入",
-           hasattr(updater_v133, "download_update")
-           and hasattr(updater_v133, "apply_update"))
-    record("前端 dist/index.html", frontend_ready(), frontend_dist_dir())
-    record("更新镜像源已配置",
-           len(updater_v133.MIRROR_PREFIXES) >= 2,
-           ", ".join(label for label, _ in updater_v133.MIRROR_PREFIXES))
+    try:
+        record("python", True, sys.version.split()[0])
+        record("webview 模块存在（未导入）", _webview_present())
+        record("server 导入", hasattr(server, "Handler"))
+        record("updater 导入",
+               hasattr(updater_v133, "download_update")
+               and hasattr(updater_v133, "apply_update"))
+        record("前端 dist/index.html", frontend_ready(),
+               frontend_dist_dir())
+        record("更新镜像源已配置",
+               len(updater_v133.MIRROR_PREFIXES) >= 2,
+               ", ".join(label for label, _ in
+                         updater_v133.MIRROR_PREFIXES))
+    except Exception as exc:  # 冒烟绝不能抛异常弹框卡死流水线
+        _safe_print(f"FAIL selftest 异常 | {exc!r}")
+        return 1
     ok = all(checks)
-    print(f"selftest: {sum(checks)}/{len(checks)} "
-          + ("OK" if ok else "FAILED"))
+    _safe_print(f"selftest: {sum(checks)}/{len(checks)} "
+                + ("OK" if ok else "FAILED"))
     return 0 if ok else 1
 
 
@@ -474,14 +516,20 @@ class Api:
 def main(argv=None):
     argv = list(sys.argv[1:] if argv is None else argv)
     if "--help" in argv or "-h" in argv:
-        print("抖藏 DouCang 桌面版\n"
+        _safe_print("抖藏 DouCang 桌面版\n"
               "  （无参数）  启动桌面窗口\n"
               "  --selftest  无头冒烟检查（导入/界面文件/更新源），"
               "不打开窗口，全部通过退出码为 0\n"
               "  --help      显示本说明")
         return 0
     if "--selftest" in argv:
-        return run_selftest()
+        code = run_selftest()
+        if getattr(sys, "frozen", False):
+            # 打包版强制秒退：不等任何后台线程/CLR 清理，
+            # 避免无头构建机上进程不退出卡死流水线
+            os._exit(code)
+        return code
+    _load_webview()
     if webview is None:
         _fatal_message(
             "抖藏 DouCang 启动失败",
