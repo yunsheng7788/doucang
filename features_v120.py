@@ -1588,6 +1588,12 @@ def _search_single(keyword, channel, offset, cookie, referer_type="general"):
                + f"?aid={_uuid.uuid4()}&type={referer_type}")
     path, params, headers, _count = _search_params(
         keyword, channel, offset, cookie)
+    # v1.4.4 桌面优先同源（后端必被 verify/2483 时不再先撞墙）；
+    # 同源失败原因记在 srv.webview_diag_text，报错时透传
+    if getattr(srv, "webview_available", lambda: False)():
+        wv = _webview_fallback(path, params, cookie, keyword)
+        if wv is not None:
+            return wv
     gate = getattr(srv, "search_gate", None)
     try:
         if gate:
@@ -1740,7 +1746,8 @@ def search_videos(query):
         raise exc(f"搜索被抖音人机验证拦下（verify_check：{joined}）。"
                   "点「打开验证窗口」完成一次验证后会自动重试",
                   keyword, "video")
-    raise ValueError(f"未搜到相关视频（{joined}）。"
+    diag = srv.webview_diag_text() if hasattr(srv, "webview_diag_text") else ""
+    raise ValueError(f"未搜到相关视频（{joined}；{diag}）。"
                      "关键词没问题的话多半是接口参数/解析失效，"
                      "复制自检报告发给维护者")
 
@@ -1806,8 +1813,23 @@ def search_music(query):
     return {"success": True, "items": items, "count": len(items)}
 
 
+_FEED_BUDGET_SECONDS = 8.0   # 首屏扫描预算，超时先出已扫到的
+_FEED_FIRST_BATCH = 48       # 好友优先的第一批作者数
+_feed_refreshing = set()
+_feed_refresh_lock = threading.Lock()
+
+
 def _all_user_secs(kind, cap=500):
-    """拉全关注/粉丝 sec_uid 集合（上限 cap），返回 (items, secs)。"""
+    """拉全关注/粉丝 sec_uid（上限 cap），10 分钟缓存。
+    v1.4.4：557 关注按 20/页串行翻 28 页是动态慢的主因之一。"""
+    try:
+        sec = _self_sec_uid(_require_login("关注动态"))
+    except Exception:
+        sec = ""
+    cache_key = srv._ck("user-secs", kind, sec, cap)
+    hit = srv._cache_get(cache_key)
+    if hit is not None:
+        return hit
     items, fcursor = [], "0"
     while len(items) < cap:
         page = _user_list(kind, {"cursor": [fcursor]})
@@ -1815,15 +1837,15 @@ def _all_user_secs(kind, cap=500):
         if not page["has_more"] or not page["items"]:
             break
         fcursor = str(page["cursor_str"])
-    return items[:cap], {u["sec_uid"] for u in items if u.get("sec_uid")}
+    result = (items[:cap], {u["sec_uid"] for u in items if u.get("sec_uid")})
+    return srv._cache_put(cache_key, result, 600)
 
 
 def following_feed(query):
-    """关注动态流聚合。v1.4.3 修复好友新动态不进流：此前只聚合
-    关注列表前 50 位，排在后面的好友（互关）永远扫不到。现拉全
-    关注（上限 500）+ 粉丝求互关好友，好友优先扫描（上限 200 位
-    作者、每人最新 5 条按时间取），scope=friends 只看好友。
-    合并按发布时间倒序，缓存 2 分钟，refresh=1 绕过缓存。"""
+    """关注动态流（v1.4.4 提速重做，Gao 实测 36.7 秒）：
+    关注/粉丝名单 10 分钟缓存且并行拉；好友优先分批扫描，首屏
+    预算 8 秒超时先出已扫结果、剩余后台补全进缓存；有缓存直接
+    先出（refresh 也先出旧缓存+后台刷新），不再白屏等全量。"""
     cookie = _require_login("关注动态")
     sec = _self_sec_uid(cookie)
     scope = ((query.get("scope") or ["all"])[0] or "all").strip()
@@ -1835,55 +1857,121 @@ def following_feed(query):
     except (TypeError, ValueError):
         offset = 0
     cache_key = srv._ck("following-feed", sec, scope)
-    merged = None if refresh else srv._cache_get(cache_key)
-    meta = {}
-    if merged is None:
-        followings, following_secs = _all_user_secs("following")
-        if not following_secs:
-            raise ValueError("关注列表为空，先关注几位作者再看动态")
+    cached = srv._cache_get(cache_key)
+    if cached is not None:
+        merged, meta = cached
+        if refresh:
+            _feed_background_refresh(cache_key, cookie, scope)
+            meta = {**meta, "refreshing": True}
+        return _feed_page(merged, meta, offset)
+
+    with ThreadPoolExecutor(max_workers=2) as ex:
+        f_following = ex.submit(_all_user_secs, "following")
+        f_follower = ex.submit(_all_user_secs, "follower")
+        followings, following_secs = f_following.result()
         try:
-            _followers, follower_secs = _all_user_secs("follower")
+            _followers, follower_secs = f_follower.result()
         except Exception:
             follower_secs = set()
-        friend_secs = following_secs & follower_secs
-        # follow_status=2 也是互关信号（粉丝列表拉不全时兜底）
-        for u in followings:
-            if u.get("follow_status") == 2 and u.get("sec_uid"):
-                friend_secs.add(u["sec_uid"])
-        ordered = sorted(
-            followings,
-            key=lambda u: 0 if u.get("sec_uid") in friend_secs else 1)
-        if scope == "friends":
-            ordered = [u for u in ordered
-                       if u.get("sec_uid") in friend_secs]
-            if not ordered:
-                raise ValueError("暂无互关好友，或粉丝列表没拉全，稍后刷新再试")
-        secs = [u["sec_uid"] for u in ordered if u.get("sec_uid")][:200]
-        meta = {"following_total": len(following_secs),
-                "friend_count": len(friend_secs),
-                "authors_scanned": len(secs), "scope": scope}
-        merged, seen = [], set()
+    if not following_secs:
+        raise ValueError("关注列表为空，先关注几位作者再看动态")
+    friend_secs = following_secs & follower_secs
+    for u in followings:
+        if u.get("follow_status") == 2 and u.get("sec_uid"):
+            friend_secs.add(u["sec_uid"])
+    ordered = sorted(followings,
+                     key=lambda u: 0 if u.get("sec_uid") in friend_secs else 1)
+    if scope == "friends":
+        ordered = [u for u in ordered if u.get("sec_uid") in friend_secs]
+        if not ordered:
+            raise ValueError("暂无互关好友，或粉丝列表没拉全，稍后刷新再试")
+    secs = [u["sec_uid"] for u in ordered if u.get("sec_uid")][:200]
+    meta = {"following_total": len(following_secs),
+            "friend_count": len(friend_secs), "scope": scope}
+    first = secs[:_FEED_FIRST_BATCH]
+    merged = _scan_authors(first, cookie, friend_secs,
+                           budget=_FEED_BUDGET_SECONDS)
+    meta["authors_scanned"] = len(first)
+    meta["partial"] = len(secs) > len(first)
+    srv._cache_put(cache_key, (merged, meta), 600)
+    if len(secs) > len(first):
+        _feed_background_scan(cache_key, secs, cookie, friend_secs, meta)
+    return _feed_page(merged, meta, offset)
 
-        def _latest(s):
-            try:
-                items = srv.fetch_user_videos(s, cookie, "0", 10)["items"]
-            except Exception:
-                return []
-            # 置顶旧作会挤占名额：按发布时间取最新 3 条
-            items = sorted(items, key=lambda v: v.get("create_time") or 0,
-                           reverse=True)[:5]
-            for v in items:
-                v["is_friend"] = s in friend_secs
-            return items
-        with ThreadPoolExecutor(max_workers=8) as ex:
-            for videos in ex.map(_latest, secs):
-                for v in videos:
-                    if str(v["aweme_id"]) not in seen:
-                        seen.add(str(v["aweme_id"]))
-                        merged.append(v)
-        merged.sort(key=lambda v: v.get("create_time") or 0, reverse=True)
-        srv._cache_put(cache_key, merged, 120)
-    merged = srv.filter_valid_items(merged)
+
+def _scan_authors(secs, cookie, friend_secs, budget=None):
+    """并发扫作者最新作品；budget 内未完成的放弃等待（后台补）。"""
+    import time as _time
+    merged, seen = [], set()
+
+    def _latest(s):
+        try:
+            items = srv.fetch_user_videos(s, cookie, "0", 10)["items"]
+        except Exception:
+            return []
+        items = sorted(items, key=lambda v: v.get("create_time") or 0,
+                       reverse=True)[:5]
+        for v in items:
+            v["is_friend"] = s in friend_secs
+        return items
+
+    ex = ThreadPoolExecutor(max_workers=12)
+    futures = [ex.submit(_latest, s) for s in secs]
+    deadline = _time.monotonic() + budget if budget else None
+    for fut in futures:
+        try:
+            timeout = None
+            if deadline:
+                timeout = max(0.1, deadline - _time.monotonic())
+            videos = fut.result(timeout=timeout)
+        except Exception:
+            continue
+        for v in videos:
+            if str(v["aweme_id"]) not in seen:
+                seen.add(str(v["aweme_id"]))
+                merged.append(v)
+    ex.shutdown(wait=False, cancel_futures=True)
+    merged.sort(key=lambda v: v.get("create_time") or 0, reverse=True)
+    return merged
+
+
+def _feed_background_scan(cache_key, secs, cookie, friend_secs, meta):
+    def run():
+        try:
+            merged = _scan_authors(secs, cookie, friend_secs)
+            full_meta = {**meta, "authors_scanned": len(secs),
+                         "partial": False}
+            srv._cache_put(cache_key, (merged, full_meta), 600)
+        except Exception:
+            pass
+    threading.Thread(target=run, daemon=True).start()
+
+
+def _feed_background_refresh(cache_key, cookie, scope):
+    with _feed_refresh_lock:
+        if cache_key in _feed_refreshing:
+            return
+        _feed_refreshing.add(cache_key)
+
+    def run():
+        try:
+            # 名单缓存也失效重拉，作品缓存 60 秒自然过期
+            for kind in ("following", "follower"):
+                srv._cache_put(srv._ck("user-secs", kind,
+                                       _self_sec_uid(cookie), 500),
+                               None, 0)
+            srv._cache_put(cache_key, None, 0)
+            following_feed({"scope": [scope], "cursor": ["0"]})
+        except Exception:
+            pass
+        finally:
+            with _feed_refresh_lock:
+                _feed_refreshing.discard(cache_key)
+    threading.Thread(target=run, daemon=True).start()
+
+
+def _feed_page(merged, meta, offset):
+    merged = srv.filter_valid_items(list(merged))
     page_items = merged[offset:offset + 20]
     videos = []
     for v in page_items:

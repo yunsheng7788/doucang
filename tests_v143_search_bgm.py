@@ -8,7 +8,7 @@ def check(n,c,d=""):
     print(("PASS " if c else "FAIL ")+n+(f" | {d}" if d and not c else ""))
     if not c: fails.append(n)
 
-check("version 1.4.3", server.APP_VERSION=="1.4.3")
+check("version 1.4.4", server.APP_VERSION=="1.4.4")
 # 注入不覆盖身份票据
 js=desktop._cookie_inject_js("UIFID=old; s_v_web_id=old; msToken=old; foo=bar")
 check("注入跳过身份票据", "UIFID" not in js and "foo=bar" in js, js)
@@ -81,7 +81,7 @@ check("好友筛选只看好友", feed2["videos"] and all(v["is_friend"] for v i
 check("自检未读口径未屏蔽+屏蔽单列", "未屏蔽未读" in open("selfcheck_v132.py").read() and "屏蔽未读" in open("selfcheck_v132.py").read())
 import dm_v130 as _dm
 _core=_dm.pb_parse(_dm.pb_field_bytes(51,_dm.pb_field_varint(3,2)))
-check("免打扰枚举值>=1 识别", _dm._is_muted(_core)[0])
+check("免打扰枚举值2不误判(v1.4.4回滚)", not _dm._is_muted(_core)[0])
 _core2=_dm.pb_parse(_dm.pb_field_bytes(50,_dm.pb_field_bytes(1,b'{"mute_status":1}')))
-check("免打扰 mute_status 识别", _dm._is_muted(_core2)[0])
+check("mute_status枚举不误判(v1.4.4回滚)", not _dm._is_muted(_core2)[0])
 print(f"\n{len(fails)} fails"); sys.exit(1 if fails else 0)

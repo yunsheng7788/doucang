@@ -1175,7 +1175,7 @@ class SearchVerifyRequired(ValueError):
 
     def __init__(self, message, keyword="", search_type="general"):
         try:
-            message = f"{message}（{verify_diag_text()}）"
+            message = f"{message}（{verify_diag_text()}；{webview_diag_text()}）"
         except Exception:
             pass
         super().__init__(message)
@@ -1235,6 +1235,15 @@ def verify_diag_text():
 # 验证窗内能搜、后端裸请求不能搜的差别，光合并 Cookie 票据补不齐）。
 _webview_search_fn = None
 _webview_search_lock = threading.Lock()
+_last_webview_diag = "同源通道尚未调用"  # v1.4.4：断在哪步必须可见
+
+
+def webview_available():
+    return _webview_search_fn is not None
+
+
+def webview_diag_text():
+    return f"同源通道[{_last_webview_diag}]"
 
 
 def register_webview_search(fn):
@@ -1243,16 +1252,37 @@ def register_webview_search(fn):
 
 
 def webview_search(path, params, keyword=""):
-    """经 WebView 同源 fetch 搜索，返回响应 dict；不可用/失败返回 None。"""
+    """经 WebView 同源 fetch 搜索。成功返回响应 dict；失败返回 None
+    并把断点写入 _last_webview_diag（未注册/忙/异常/2483未登录/
+    verify_check/空结果），错误提示必须带上，不再静默吞。"""
+    global _last_webview_diag
     fn = _webview_search_fn
     if fn is None:
+        _last_webview_diag = "未注册（非桌面版或桌面通道未启动）"
         return None
-    if not _webview_search_lock.acquire(blocking=False):
+    if not _webview_search_lock.acquire(timeout=30):
+        _last_webview_diag = "忙（上一次同源搜索未结束）"
         return None
     try:
         data = fn(path, dict(params), keyword)
-        return data if isinstance(data, dict) else None
-    except Exception:
+        if not isinstance(data, dict):
+            _last_webview_diag = f"返回非对象 {type(data).__name__}"
+            return None
+        diag = str(data.pop("__dc_diag", "") or "")
+        if set(data) <= {"__dc_diag"} or not data:
+            _last_webview_diag = diag or "无响应数据"
+            return None
+        detail = _search_nil_detail(data)
+        if data.get("status_code") not in (0, None):
+            _last_webview_diag = f"接口拒绝 {detail}（{diag}）"
+            return None
+        if _search_is_antispam(detail):
+            _last_webview_diag = f"同源也被拦 {detail}（{diag}）"
+            return None
+        _last_webview_diag = f"成功 {detail}（{diag}）"
+        return data
+    except Exception as e:
+        _last_webview_diag = f"异常 {type(e).__name__}: {e}"
         return None
     finally:
         _webview_search_lock.release()
@@ -1509,8 +1539,20 @@ def fetch_search_user(keyword, cookie):
     referer = ("https://www.douyin.com/search/" +
                urllib.parse.quote(keyword) + "?type=user")
     errors = []
-    # 主接口 discover/search 用户频道（对照 DouYin_Spider search_user）
     params, headers = _search_user_params(keyword, cookie)
+    # v1.4.4 桌面优先同源：后端裸请求在 Gao 机器上必被 verify_check，
+    # 先走已注入登录态的 WebView 同源 fetch，失败再后端兜底+诊断
+    if webview_available():
+        wv = webview_search("/aweme/v1/web/discover/search/",
+                            {**_base_params(cookie), **params}, keyword)
+        if wv is not None:
+            wusers = _extract_search_users(wv)
+            if wusers:
+                clear_search_verify_cooldown()
+                wusers.sort(key=_search_user_sort_key(keyword))
+                return _cache_put(cache_key, wusers, 120)
+            errors.append(f"同源返回0位用户（{_search_nil_detail(wv)}）")
+    # 主接口 discover/search 用户频道（对照 DouYin_Spider search_user）
     try:
         search_gate(keyword, "user")
         data = api_get("/aweme/v1/web/discover/search/", params, cookie,
@@ -1710,21 +1752,22 @@ def fetch_user_detail(sec_uid, cookie):
 # 也摊开；444/429/403 时退避后换备用参数组合重试，最多 3 次尝试，
 # 全部失败才抛错（概览层已隔离 works_error，不拖垮其他数据）。
 # 间隔/退避做成模块变量，测试可置 0。
-_PROFILE_MIN_INTERVAL = 0.35
+_PROFILE_MIN_INTERVAL = 0.12  # v1.4.4: 0.35 串行化 200 作者=70秒
 _PROFILE_RETRY_DELAYS = (1.2, 2.5)
 _profile_gate_lock = threading.Lock()
 _profile_last_at = [0.0]
 
 
 def _profile_gate():
-    """aweme/post 全局降频：两次请求至少间隔 _PROFILE_MIN_INTERVAL。"""
+    """aweme/post 全局降频：预约出发槽位后锁外等待，不把并发
+    聚合串行化（v1.4.4：旧实现锁内 sleep，200 作者至少 70 秒）。"""
     with _profile_gate_lock:
         now = time.monotonic()
-        wait = _profile_last_at[0] + _PROFILE_MIN_INTERVAL - now
-        if wait > 0:
-            time.sleep(wait)
-            now = time.monotonic()
-        _profile_last_at[0] = now
+        slot = max(now, _profile_last_at[0] + _PROFILE_MIN_INTERVAL)
+        _profile_last_at[0] = slot
+    wait = slot - time.monotonic()
+    if wait > 0:
+        time.sleep(wait)
 
 
 def _user_works_param_variants(sec_uid, cursor, count, own_sec_uid=""):
@@ -2357,7 +2400,7 @@ def remove_failed(aweme_id):
 
 
 # ---------- better-douyin 界面契约（contracts.ts 形状） ----------
-APP_VERSION = "1.4.3"
+APP_VERSION = "1.4.4"
 
 def _is_desktop_backend():
     return os.environ.get("DOUCANG_DESKTOP") == "1" or bool(getattr(sys, "frozen", False))

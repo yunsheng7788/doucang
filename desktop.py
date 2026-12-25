@@ -210,7 +210,7 @@ _INJECT_SKIP_KEYS = {
 }
 
 
-def _cookie_inject_js(cookie_str):
+def _cookie_inject_js(cookie_str, include_session=False):
     """把 Cookie 串组装成 document.cookie 注入脚本（纯函数可测）。
     v1.4.3：身份票据键不注入——旧值会覆盖 WebView 里刚刷新的
     UIFID/s_v_web_id/msToken，正是验证后仍被拦的嫌疑之一；
@@ -221,7 +221,9 @@ def _cookie_inject_js(cookie_str):
         if "=" in part:
             name, value = part.split("=", 1)
             name = name.strip()
-            if name and name not in _INJECT_SKIP_KEYS and \
+            skip = _INJECT_SKIP_KEYS - ({"sessionid", "sessionid_ss"}
+                                        if include_session else set())
+            if name and name not in skip and \
                     all(c.isalnum() or c in "_-" for c in name):
                 pairs.append(f"{name}={value.strip()}")
     if not pairs:
@@ -240,6 +242,8 @@ class Api:
         self._login_cancelled = False
         self._verify_window = None
         self._verify_cancelled = False
+        self._search_window = None
+        self._search_window_ready = False
         self._update_progress = {
             "percent": 0, "downloaded": 0, "total": 0, "speed_bps": 0,
             "status": "idle", "message": "", "source_label": "",
@@ -504,28 +508,73 @@ class Api:
         return {"success": True,
                 "message": f"验证窗口已关闭，正在自动重试搜索（{diag}）"}
 
-    def search_via_webview(self, path, params, keyword=""):
-        """WebView 同源 fetch 搜索（v1.4.3）：隐藏窗口打开抖音搜索页，
-        在页面上下文 fetch 搜索接口——页面 secsdk 自动补 a_bogus/
-        msToken/x-secsdk-web-signature/webid 动态签名，与验证窗内
-        能搜的请求形态一致；后端裸请求补不齐这些，合并 Cookie
-        票据也无济于事。顺带收获 Cookie 回写后端。失败返回 None。"""
-        if webview is None:
-            return None
+    def _ensure_search_window(self, keyword=""):
+        """复用隐藏搜索窗口：首次打开抖音搜索页、注入已保存登录
+        Cookie（含 sessionid，v1.4.4 修复：此前同源窗口不注入、
+        且注入名单连 sessionid 都跳过，窗口匿名 fetch 必然
+        status_code=2483 请先登录，结果还被当空结果吞掉）。"""
+        if self._search_window is not None and self._search_window_ready:
+            return self._search_window, ""
         import urllib.parse as _up
         kw = _up.quote(str(keyword or "抖音"))
         win = webview.create_window(
             "抖藏搜索通道", f"https://www.douyin.com/search/{kw}?type=general",
             width=1100, height=780, hidden=True)
+        self._search_window = win
+        loaded = threading.Event()
         try:
-            # 等页面与 secsdk 就绪（loaded 事件 + 缓冲）
-            loaded = threading.Event()
+            win.events.loaded += lambda: loaded.set()
+        except Exception:
+            pass
+        if not loaded.wait(15):
+            # loaded 事件可能在挂载前已触发：用 evaluate_js 探活
             try:
-                win.events.loaded += lambda: loaded.set()
+                if win.evaluate_js("document.readyState") not in (
+                        "interactive", "complete"):
+                    return None, "搜索窗口页面加载超时"
+            except Exception as e:
+                return None, f"搜索窗口无响应：{type(e).__name__}"
+        # 注入登录态后刷新，让页面以登录态重跑 secsdk
+        try:
+            cfg = server.get_config()
+            cookie = server.current_cookie(cfg)
+        except Exception:
+            cookie = ""
+        js = _cookie_inject_js(cookie, include_session=True)
+        injected = bool(js)
+        if js:
+            try:
+                win.evaluate_js(js)
+                win.evaluate_js("location.reload(); 'reloading'")
+                time.sleep(3.0)
             except Exception:
                 pass
-            loaded.wait(12)
-            time.sleep(2.5)
+        else:
+            time.sleep(2.0)
+        # 探活登录态：页面里能读到 sessionid 或有头像即已登录
+        try:
+            state = win.evaluate_js(
+                "JSON.stringify({href: location.href,"
+                " hasSession: document.cookie.includes('sessionid='),"
+                " title: document.title})")
+        except Exception as e:
+            return None, f"搜索窗口探活失败：{type(e).__name__}"
+        self._search_window_ready = True
+        return win, f"注入={'有' if injected else '无Cookie'} 页面={state}"
+
+    def search_via_webview(self, path, params, keyword=""):
+        """WebView 同源 fetch 搜索（v1.4.4 重做）：复用已注入登录态
+        的隐藏窗口，在抖音页面上下文 fetch，secsdk 自动签名。
+        失败返回 {'__dc_diag': 原因}，不再静默 None 无从诊断。"""
+        if webview is None:
+            return {"__dc_diag": "pywebview 不可用"}
+        import urllib.parse as _up
+        try:
+            win, diag = self._ensure_search_window(keyword)
+            if win is None:
+                self._search_window = None
+                self._search_window_ready = False
+                return {"__dc_diag": diag}
             query = _up.urlencode(params or {})
             js = (
                 "window.__dc_search = null;"
@@ -537,9 +586,9 @@ class Api:
                 "JSON.stringify({__dc_error: String(e)}); });"
                 "'started'" % json.dumps(f"{path}?{query}"))
             win.evaluate_js(js)
-            deadline = time.time() + 25
+            deadline = time.time() + 20
             while time.time() < deadline:
-                time.sleep(0.5)
+                time.sleep(0.4)
                 try:
                     raw = win.evaluate_js("window.__dc_search")
                 except Exception:
@@ -548,8 +597,12 @@ class Api:
                     try:
                         data = json.loads(raw)
                     except Exception:
-                        return None
-                    # 收获刷新后的身份票据回写后端（键名诊断在 server）
+                        return {"__dc_diag": f"同源fetch返回非JSON（{diag}）"}
+                    if isinstance(data, dict) and "__dc_error" in data:
+                        return {"__dc_diag":
+                                f"同源fetch异常 {data['__dc_error']}（{diag}）"}
+                    if isinstance(data, dict):
+                        data["__dc_diag"] = diag
                     try:
                         jar = {}
                         for c in win.get_cookies() or []:
@@ -560,16 +613,13 @@ class Api:
                                 "; ".join(f"{k}={v}" for k, v in jar.items() if v))
                     except Exception:
                         pass
-                    return data if isinstance(data, dict) and \
-                        "__dc_error" not in data else None
-            return None
-        except Exception:
-            return None
-        finally:
-            try:
-                win.destroy()
-            except Exception:
-                pass
+                    return data
+            self._search_window_ready = False
+            return {"__dc_diag": f"同源fetch超时20秒（{diag}）"}
+        except Exception as e:
+            self._search_window = None
+            self._search_window_ready = False
+            return {"__dc_diag": f"同源通道异常 {type(e).__name__}: {e}"}
 
     def cancel_search_verify(self):
         self._verify_cancelled = True
@@ -678,10 +728,24 @@ def main(argv=None):
     icon_root = getattr(sys, "_MEIPASS", None) or os.path.dirname(
         os.path.abspath(__file__))
     icon = os.path.join(icon_root, "assets", "icon.ico")
+    # v1.4.4：持久化 WebView profile（默认 private_mode 每次启动
+    # 登录态清零，搜索/验证窗口变匿名必然 2483）；存 data/ 下
+    storage = os.path.join(os.path.dirname(os.path.abspath(__file__))
+                           if not getattr(sys, "frozen", False)
+                           else os.path.dirname(os.path.abspath(sys.executable)),
+                           "data", "webview-profile")
     try:
-        webview.start(icon=icon if os.path.exists(icon) else None)
+        os.makedirs(storage, exist_ok=True)
+    except Exception:
+        storage = None
+    try:
+        webview.start(icon=icon if os.path.exists(icon) else None,
+                      private_mode=False, storage_path=storage)
     except TypeError:
-        webview.start()
+        try:
+            webview.start(private_mode=False, storage_path=storage)
+        except TypeError:
+            webview.start()
     httpd.shutdown()
     return 0
 

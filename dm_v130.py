@@ -839,19 +839,19 @@ def _chat_type(conv_type_raw, conv_id, participant_count):
 # （几乎每个会话都下发），含 "is_mute" 子串就被判免打扰+灰点，
 # 未读也被排除出角标。v1.4.0 只认显式真值（1/true/"1"），
 # 裸文本「免打扰」字样（群名/文案里也可能有）不再作证据。
+# v1.4.4 回滚过宽识别：Gao 实测 45/45 全判免打扰。*_type/*_status/
+# notify_type/push_type 等是枚举字段，默认值就常为 1，绝不能当免打扰；
+# 只认布尔语义键名的显式真值（恰好 1/true），拿不准不判。
 _MUTE_JSON_TRUE = re.compile(
-    r'"(?:is_mute|mute|is_muted|mute_type|no_disturb|is_no_disturb|'
-    r'disturb|disturb_type|is_shield|shield|shield_type|is_block|'
-    r'block_type|msg_notify_type|notify_type|is_silent|silent|'
-    r'dnd|do_not_disturb|mute_status|disturb_status|notification_type|'
-    r'receive_msg_type|msg_receive_type|push_type|is_mute_msg)"\s*:\s*(?:[1-9][0-9]*|true|"1"|"true")'
+    r'"(?:is_mute|is_muted|no_disturb|is_no_disturb|do_not_disturb|'
+    r'is_shield|is_block|is_mute_msg)"\s*:\s*(?:1|true|"1"|"true")'
     r'(?![0-9])',
     re.IGNORECASE)
 # ext JSON 有时整串被转义嵌套（\"is_mute\":1），两种形态都认
 _MUTE_JSON_TRUE_ESCAPED = re.compile(
-    r'\\"(?:is_mute|mute_type|no_disturb|disturb_type|shield_type|'
-    r'is_block|msg_notify_type|notify_type|is_silent|dnd)\\"'
-    r'\s*:\s*(?:[1-9][0-9]*|true)',
+    r'\\"(?:is_mute|is_muted|no_disturb|is_no_disturb|do_not_disturb|'
+    r'is_shield|is_block|is_mute_msg)\\"'
+    r'\s*:\s*(?:1|true)(?![0-9])',
     re.IGNORECASE)
 
 
@@ -867,13 +867,14 @@ def _is_muted(core, entry=None):
     metadata(50) ext JSON 兜底只认显式真值，见 _MUTE_JSON_TRUE。
     source 透传供本机核对。"""
     setting = pb_msg(core, 51)
-    # v1.4.3：布尔位可能下发枚举值（>=1 即免打扰/屏蔽），此前只认
-    # 恰好 1，屏蔽群漏检导致未读进角标（Gao 实测角标 346）。
-    if 1 <= pb_int(setting, 3, 0) <= 3:
+    # v1.4.4：只认恰好 1。v1.4.3 放宽到 1..3 后 Gao 实测 45/45
+    # 全判免打扰——该位实际是枚举，>1 不是布尔真值。
+    if pb_int(setting, 3, 0) == 1:
         return True, "setting.is_mute(3)"
-    if 1 <= pb_int(setting, 4, 0) <= 3:
+    if pb_int(setting, 4, 0) == 1:
         return True, "setting.is_block(4)"
-    # 递归扫 core/metadata/entry 全部字符串里的 ext JSON 显式真值
+    # 只扫 metadata(50) 里的 ext JSON 显式真值；扫整个 core/entry
+    # 会把最近消息正文里的 JSON 样文本也误判（v1.4.3 过宽之一）
     seen_nodes = set()
     def walk(node, depth=0):
         if depth > 6 or id(node) in seen_nodes:
@@ -888,7 +889,7 @@ def _is_muted(core, entry=None):
         return isinstance(node, str) and bool(
             _MUTE_JSON_TRUE.search(node)
             or _MUTE_JSON_TRUE_ESCAPED.search(node))
-    if walk(pb_msg(core, 50)) or walk(core) or walk(entry):
+    if walk(pb_msg(core, 50)):
         return True, "metadata.mute"
     return False, ""
 
