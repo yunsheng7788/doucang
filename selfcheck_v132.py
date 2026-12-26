@@ -289,7 +289,7 @@ def _build_checks():
     ]
 
 
-_ITEM_TIMEOUTS = {"search_user": 20, "search_video": 20,
+_ITEM_TIMEOUTS = {"search_user": 35, "search_video": 35,
                   "following_feed": 12}  # v1.4.6 单项上限，搜索类标注
 _DEFAULT_TIMEOUT = 15
 
@@ -320,12 +320,13 @@ def run_checks(on_item=None):
     def run_guarded(i,k,n,f):
         if k in ("search_user","search_video"):
             with _search_lock:
+                starts.pop(i, None)  # v1.4.8 排队时间不计入单项超时
                 return run_one(i,k,n,f)
         return run_one(i,k,n,f)
     ex = ThreadPoolExecutor(max_workers=6)
     futs = {ex.submit(run_guarded, i, k, n, f): i
             for i, (k, n, f) in enumerate(checks)}
-    deadline = time.time() + 30  # 总时长硬上限
+    deadline = time.time() + 75  # 总时长硬上限（双搜索串行需留足）
     pending = set(futs)
     while pending and time.time() < deadline:
         done, pending = wait(pending, timeout=0.5)
@@ -356,8 +357,8 @@ def run_checks(on_item=None):
         i = futs[fut]
         key, name, _f = checks[i]
         results[i] = {"key": key, "name": name, "ok": False, "detail": "",
-                      "error": "自检总时长超时（30 秒上限）",
-                      "advice": "稍后重试", "elapsed_ms": 30000}
+                      "error": "自检总时长超时（75 秒上限）",
+                      "advice": "稍后重试", "elapsed_ms": 75000}
         if on_item:
             on_item(results[i])
     ex.shutdown(wait=False, cancel_futures=True)

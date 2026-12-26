@@ -7,7 +7,7 @@ fails=[]
 def check(n,c,d=""):
     print(("PASS " if c else "FAIL ")+n+(f" | {d}" if d and not c else ""))
     if not c: fails.append(n)
-check("version 1.4.7", server.APP_VERSION=="1.4.7")
+check("version 1.4.8", server.APP_VERSION=="1.4.8")
 # 注入含 sessionid
 js=desktop._cookie_inject_js("sessionid=S; UIFID=u; foo=bar", include_session=True)
 check("同源注入含sessionid不含UIFID", "sessionid=S" in js and "UIFID" not in js, js)

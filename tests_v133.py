@@ -203,7 +203,7 @@ try:
           and env.get("DOUCANG_UPDATE_OLD") == plan["old_path"]
           and env.get("DOUCANG_UPDATE_PID") == "4242")
     check("helper: 脚本含等待进程/备份/回滚/启动",
-          "Wait-Process" in script and "Move-Item" in script
+          "Get-Process" in script and "Move-Item" in script
           and "Start-Process" in script)
     flags = up._no_window_flags()
     check("helper/spawn: 标志含 CREATE_NO_WINDOW|DETACHED|NEW_GROUP",
@@ -247,13 +247,14 @@ try:
     with open(plan["old_path"], "wb") as f:  # 补一份 .old 残留凑齐三类
         f.write(fake_exe(b"STALE"))
     removed = up.cleanup_leftovers(exe_path)
-    check("cleanup: .old/.new/时间戳残留全清",
+    check("cleanup: .old/时间戳残留全清，.new保留重试",
           not os.path.exists(plan["old_path"])
-          and not os.path.exists(plan["tmp_path"])
+          and os.path.exists(plan["tmp_path"])
           and not [n for n in os.listdir(install_dir)
                    if n.startswith("DouCang.old.")]
-          and len(removed) >= 3)
+          and len(removed) >= 2)
     check("cleanup: exe 本身不动", read(exe_path) == current)
+    os.remove(plan["tmp_path"])
     check("cleanup: 无残留时静默返回空",
           up.cleanup_leftovers(exe_path) == [])
 
@@ -283,7 +284,7 @@ try:
     saved_urlopen = desktop.urllib.request.urlopen
     saved_apply = desktop.updater_v133.apply_update
     saved_pre = desktop.updater_v133.preflight_new_exe
-    desktop.updater_v133.preflight_new_exe = lambda tmp: (True, "stub")
+    desktop.updater_v133.preflight_new_exe = lambda tmp, **kw: (True, "stub")
     saved_thread = desktop.threading.Thread
     try:
         sys.executable = exe_path

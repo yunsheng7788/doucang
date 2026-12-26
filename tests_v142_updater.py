@@ -6,7 +6,7 @@ root=pathlib.Path(__file__).parent
 tauri=(root/"frontend/src/lib/tauri.ts").read_text()
 checks=[]
 def ck(name,ok): checks.append(ok); print(("PASS " if ok else "FAIL ")+name)
-ck("version 1.4.7", server.APP_VERSION=="1.4.7" and 'APP_VERSION = "1.4.7"' in (root/"frontend/src/lib/app-config.ts").read_text())
+ck("version 1.4.8", server.APP_VERSION=="1.4.8" and 'APP_VERSION = "1.4.8"' in (root/"frontend/src/lib/app-config.ts").read_text())
 ck("backend update route", "/api/app/update/check" in (root/"server.py").read_text())
 ck("waitForPyApi 6s poll+ready", "waitForPyApi" in tauri and "pywebviewready" in tauri and "6000" in tauri)
 ck("desktop no silent browser fallback", "桌面版绝不静默跳浏览器" in tauri)

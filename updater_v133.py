@@ -482,33 +482,51 @@ def build_powershell_helper(exe_path, tmp_path, old_path=None, pid=None):
     env["DOUCANG_UPDATE_OLD"] = old_path
     env["DOUCANG_UPDATE_PID"] = str(int(pid) if pid else os.getpid())
     script = (
-        "$ErrorActionPreference='Stop';"
+        "$ErrorActionPreference='Continue';"
         "$exe=$env:DOUCANG_UPDATE_EXE;"
         "$tmp=$env:DOUCANG_UPDATE_TMP;"
         "$old=$env:DOUCANG_UPDATE_OLD;"
         "$waitPid=[int]$env:DOUCANG_UPDATE_PID;"
-        "try{Wait-Process -Id $waitPid -Timeout 120 "
-        "-ErrorAction SilentlyContinue}catch{};"
-        "Start-Sleep -Milliseconds 300;"
+        "$err='';"
+        # v1.4.8: PyInstaller onefile 有引导进程+子进程两个 DouCang.exe，
+        # 只等子进程 PID 时引导进程还锁着 exe，替换失败且无提示。
+        # 等所有路径为 exe/tmp 的进程退净（最多 90 秒）。
+        "$deadline=(Get-Date).AddSeconds(90);"
+        "while((Get-Date) -lt $deadline){"
+        "$alive=@(Get-Process -ErrorAction SilentlyContinue | "
+        "Where-Object { $_.Id -ne $PID -and "
+        "($_.Path -eq $exe -or $_.Path -eq $tmp) });"
+        "if($alive.Count -eq 0){break};"
+        "Start-Sleep -Milliseconds 500};"
+        "Start-Sleep -Milliseconds 500;"
         "$deadline=(Get-Date).AddSeconds(60);$done=$false;"
         "while(-not $done -and (Get-Date) -lt $deadline){"
         "try{"
+        "if(-not (Test-Path -LiteralPath $tmp)){"
+        "throw 'new exe missing'};"
         "if(Test-Path -LiteralPath $old){"
         "Remove-Item -LiteralPath $old -Force -ErrorAction SilentlyContinue};"
         "if(Test-Path -LiteralPath $exe){"
         "Move-Item -LiteralPath $exe -Destination $old -Force};"
         "Move-Item -LiteralPath $tmp -Destination $exe -Force;"
+        "if(-not (Test-Path -LiteralPath $exe)){throw 'replace failed'};"
         "$done=$true"
         "}catch{"
+        "$err=$_.Exception.Message;"
         "if(-not (Test-Path -LiteralPath $exe) -and "
         "(Test-Path -LiteralPath $old)){"
         "try{Move-Item -LiteralPath $old -Destination $exe -Force}catch{}};"
         "Start-Sleep -Milliseconds 500"
         "}};"
-        "try{@{done=$done;exe=$exe;time=(Get-Date).ToString('s')}|ConvertTo-Json|Out-File -Encoding utf8 -FilePath (Join-Path (Split-Path -Parent $exe) 'data\\update-result.json')}catch{};"
-        "if(Test-Path -LiteralPath $exe){"
+        "try{$dir=Split-Path -Parent $exe;"
+        "New-Item -ItemType Directory -Force -Path (Join-Path $dir 'data')|Out-Null;"
+        "@{done=$done;exe=$exe;error=$err;time=(Get-Date).ToString('s')}|"
+        "ConvertTo-Json|Out-File -Encoding utf8 -FilePath "
+        "(Join-Path $dir 'data\\update-result.json')}catch{};"
+        # 无论成败都拉起 exe 路径上的程序（新版或回滚旧版），绝不闪退无反应
+        "try{if(Test-Path -LiteralPath $exe){"
         "Start-Process -FilePath $exe "
-        "-WorkingDirectory (Split-Path -Parent $exe)}"
+        "-WorkingDirectory (Split-Path -Parent $exe)}}catch{}"
     )
     argv = [
         "powershell.exe",
@@ -569,15 +587,37 @@ def _rollback_to_old(exe_path, old_path, tmp_path, rename_fn, replace_fn):
         return os.path.exists(exe_path)
 
 
-def preflight_new_exe(tmp_path, runner=None, timeout=40):
+def preflight_new_exe(tmp_path, runner=None, timeout=30, target_version=""):
     """v1.4.6 替换前先无头自检新 exe：起不来的新版绝不替换旧版，
     避免闪退后回滚/反复弹更新。返回 (ok, detail)。"""
-    run = runner or (lambda argv: subprocess.run(
-        argv, timeout=timeout, stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT, text=True, errors="ignore", env=_clean_child_env(),
-        creationflags=_no_window_flags() if os.name == "nt" else 0))
+    def _run(argv):
+        if runner is not None:
+            return runner(argv)
+        proc = subprocess.Popen(
+            argv, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            text=True, errors="ignore", env=_clean_child_env(),
+            creationflags=_no_window_flags() if os.name == "nt" else 0)
+        try:
+            out, _ = proc.communicate(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            # v1.4.8: 超时杀整个进程树，防预检进程锁住 .new 导致替换失败
+            try:
+                if os.name == "nt":
+                    subprocess.run(["taskkill", "/PID", str(proc.pid),
+                                    "/T", "/F"], capture_output=True,
+                                   timeout=10)
+                else:
+                    proc.kill()
+            except Exception:
+                pass
+            try:
+                proc.communicate(timeout=5)
+            except Exception:
+                pass
+            raise TimeoutError(f"超过 {timeout} 秒未退出")
+        return subprocess.CompletedProcess(argv, proc.returncode, out)
     try:
-        r = run([os.path.abspath(str(tmp_path)), "--selftest"])
+        r = _run([os.path.abspath(str(tmp_path)), "--selftest"])
         code = getattr(r, "returncode", 1)
     except Exception as e:
         return False, f"新版启动自检未能运行：{e}"
@@ -585,6 +625,9 @@ def preflight_new_exe(tmp_path, runner=None, timeout=40):
         return False, f"新版启动自检未通过（退出码 {code}），已保留当前版本"
     out = getattr(r, "stdout", "") or ""
     m = re.search(r"version=([0-9]+\.[0-9]+\.[0-9]+)", out)
+    if target_version and m and m.group(1) != str(target_version).lstrip("v"):
+        return False, (f"下载到的版本是 {m.group(1)}，与目标 "
+                       f"{target_version} 不一致，已保留当前版本")
     return True, ("新版启动自检通过，版本 " + m.group(1)) if m else "新版启动自检通过"
 
 
@@ -716,7 +759,9 @@ def cleanup_leftovers(exe_path, now=None):
     """
     plan = plan_paths(exe_path)
     exe_dir = plan["exe_dir"]
-    candidates = [plan["old_path"], plan["tmp_path"],
+    # v1.4.8: .new 不再启动即删——更新失败后保留供重试免重下，
+    # 超过 7 天才清（见下方 part 同规则处理）
+    candidates = [plan["old_path"],
                   os.path.join(exe_dir, "DouCang.new"),
                   os.path.join(exe_dir, "doucang-updater.bat")]
     try:
@@ -734,6 +779,15 @@ def cleanup_leftovers(exe_path, now=None):
             if os.path.isfile(path):
                 os.remove(path)
                 removed.append(path)
+        except OSError:
+            pass
+    for stale in (plan["tmp_path"], part_path_for(plan["tmp_path"])):
+        try:
+            if os.path.isfile(stale) and \
+                    (time.time() if now is None else now) \
+                    - os.path.getmtime(stale) > PART_MAX_AGE:
+                os.remove(stale)
+                removed.append(stale)
         except OSError:
             pass
     part_path = part_path_for(plan["tmp_path"])

@@ -123,8 +123,8 @@ def run_selftest():
         record("python", True, sys.version.split()[0])
         record("webview 模块存在（未导入）", _webview_present())
         record("server 导入", hasattr(server, "Handler"))
-        record("version", bool("version="+str(getattr(server, "APP_VERSION", ""))),
-               getattr(server, "APP_VERSION", ""))
+        record("version", bool(getattr(server, "APP_VERSION", "")),
+               "version=" + str(getattr(server, "APP_VERSION", "")))
         record("updater 导入",
                hasattr(updater_v133, "download_update")
                and hasattr(updater_v133, "apply_update"))
@@ -361,7 +361,7 @@ class Api:
                     "message": f"更新下载失败：{e}。可改用浏览器手动下载替换"}
         self._set_update_progress(status="applying",
                                   message="校验通过，正在自检新版本…")
-        ok, detail = updater_v133.preflight_new_exe(tmp_path)
+        ok, detail = updater_v133.preflight_new_exe(tmp_path, target_version=target_version)
         if not ok:
             self._set_update_progress(percent=0, speed_bps=0,
                                       status="error", message=detail)
@@ -374,8 +374,9 @@ class Api:
         self._set_update_progress(status="applying",
                                   message="自检通过，正在重启到新版本…")
         try:
-            result = updater_v133.apply_update(exe_path, tmp_path,
-                                               defer_launch=True)
+            # v1.4.8: 优先进程内替换（可观测、失败回滚报错），
+            # helper 仅作改名被锁时 fallback；新版单实例锁会等旧版退出
+            result = updater_v133.apply_update(exe_path, tmp_path)
         except Exception as e:
             self._set_update_progress(percent=0, speed_bps=0,
                                       status="error", message=str(e))
@@ -765,6 +766,21 @@ def main(argv=None):
             else:
                 return 0
         except Exception: pass
+    # v1.4.8: 上次更新 helper 失败要有提示，不再闪退无反应
+    if getattr(sys, "frozen", False):
+        try:
+            _rp = os.path.join(os.path.dirname(os.path.abspath(sys.executable)),
+                               "data", "update-result.json")
+            with open(_rp, encoding="utf-8-sig") as _f:
+                _res = json.load(_f)
+            os.remove(_rp)
+            if not _res.get("done"):
+                _fatal_message("抖藏更新未完成",
+                    "上次内置更新替换失败，已继续使用当前版本。\n"
+                    f"原因：{_res.get('error') or '未知'}\n"
+                    "可再次点更新重试，或到 GitHub Releases 手动下载替换。")
+        except Exception:
+            pass
     os.environ["DOUCANG_DESKTOP"] = "1"
     _load_webview()
     if webview is None:
@@ -826,7 +842,7 @@ def main(argv=None):
     _win = webview.create_window("抖藏 DouCang", f"http://127.0.0.1:{PORT}",
                           width=1180, height=800, min_size=(900, 600),
                           js_api=api)
-    # v1.4.7 系统托盘+关闭最小化到托盘（config tray_minimize 可关，默认开）
+    # v1.4.8 系统托盘；关窗默认直接退出清干净，托盘最小化为设置可选（默认关）
     _quit = {"flag": False}
     def _tray_quit(icon=None, item=None):
         _quit["flag"] = True
@@ -836,8 +852,8 @@ def main(argv=None):
         try: _win.destroy()
         except Exception: pass
     def _on_closing():
-        try: _min = server.get_config().get("tray_minimize", True)
-        except Exception: _min = True
+        try: _min = server.get_config().get("tray_minimize", False)
+        except Exception: _min = False
         if _min and not _quit["flag"]:
             try: _win.hide()
             except Exception: pass

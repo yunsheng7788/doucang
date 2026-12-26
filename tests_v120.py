@@ -41,7 +41,7 @@ def main():
             try:
                 s, d = req("GET", "/api/health"); break
             except Exception: time.sleep(0.3)
-        check("健康检查 version=1.4.7", d.get("version") == "1.4.7", str(d)[:80])
+        check("健康检查 version=1.4.8", d.get("version") == "1.4.8", str(d)[:80])
         # 订阅
         s, d = req("POST", "/api/app/subscriptions/add", {"sec_uid": "MS4wTEST", "nickname": "测试作者", "avatar": ""})
         check("订阅添加", d.get("success") and any(x["sec_uid"] == "MS4wTEST" for x in d["items"]))

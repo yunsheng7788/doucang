@@ -303,10 +303,10 @@ try:
     with open(part_path, "wb") as f:
         f.write(PAYLOAD[:1000])
     removed = up.cleanup_leftovers(exe_path)
-    check("清理: .old/.new/时间戳备份/bat 全删",
-          len(removed) == 5
+    check("清理: .old/时间戳备份/bat 全删，.new保留重试",
+          len(removed) == 4
           and not os.path.exists(os.path.join(work, "DouCang.old.exe"))
-          and not os.path.exists(tmp_path))
+          and os.path.exists(tmp_path))
     check("清理: 新鲜 .part 保留供续传",
           os.path.isfile(part_path))
     check("清理: exe 与 data 配置不动",
@@ -316,6 +316,7 @@ try:
     removed = up.cleanup_leftovers(exe_path, now=stale_now)
     check("清理: 过期 .part 被删",
           part_path in removed and not os.path.exists(part_path))
+    if os.path.exists(tmp_path): os.remove(tmp_path)
     check("清理: 无残留时返回空",
           up.cleanup_leftovers(exe_path) == [])
 
@@ -380,7 +381,7 @@ try:
     saved_urlopen = desktop.urllib.request.urlopen
     saved_apply = desktop.updater_v133.apply_update
     saved_pre = desktop.updater_v133.preflight_new_exe
-    desktop.updater_v133.preflight_new_exe = lambda tmp: (True, "stub")
+    desktop.updater_v133.preflight_new_exe = lambda tmp, **kw: (True, "stub")
     saved_thread = desktop.threading.Thread
     try:
         sys.executable = exe_path

@@ -168,6 +168,23 @@ export function AutoCheckUpdateRow() {
   );
 }
 
+// ── 关闭最小化到托盘（v1.4.8 默认关：关窗直接退出清干净）──
+export function TrayMinimizeRow() {
+  const [enabled, setEnabled] = useState(false);
+  const change = (value: boolean) => {
+    setEnabled(value);
+    void saveConfig({ tray_minimize: value } as never).catch(() => {});
+  };
+  return (
+    <ToggleRow
+      label="关闭时最小化到托盘"
+      hint={enabled ? "已开启：点关闭只隐藏到右下角托盘，托盘右键退出" : "已关闭：点关闭直接退出，进程清干净"}
+      checked={enabled}
+      onChange={change}
+    />
+  );
+}
+
 // ── 缓存清理 ──
 // 前端本地列表缓存 key（不含登录态与设置，清理安全）
 const LOCAL_CACHE_KEYS = [

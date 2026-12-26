@@ -2474,7 +2474,7 @@ def remove_failed(aweme_id):
 
 
 # ---------- better-douyin 界面契约（contracts.ts 形状） ----------
-APP_VERSION = "1.4.7"
+APP_VERSION = "1.4.8"
 
 def _is_desktop_backend():
     return os.environ.get("DOUCANG_DESKTOP") == "1" or bool(getattr(sys, "frozen", False))
@@ -2790,7 +2790,7 @@ def save_app_config(body):
     if dl:
         cfg["download_dir"] = str(dl).strip()
     for k in ("filename_template", "max_concurrent", "download_quality", "proxy", "theme",
-              "save_cover", "save_caption", "clipboard_watch"):
+              "save_cover", "save_caption", "clipboard_watch", "tray_minimize", "auto_check_update"):
         if k in body:
             cfg[k] = body[k]
     if body.get("current_sec_uid"):

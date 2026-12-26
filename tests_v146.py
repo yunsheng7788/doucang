@@ -23,14 +23,14 @@ with tempfile.TemporaryDirectory() as d:
     r=up.apply_update(exe,tmp,defer_launch=True,helper_launcher=lambda a,cwd=None,env=None:launched.append(a))
     ck('defer mode',r['mode']=='powershell' and launched)
     ck('defer exe untouched',open(exe,'rb').read()==b'old')
-    up.record_update_attempt(d,'1.4.7','preflight_failed','boom')
+    up.record_update_attempt(d,'1.4.8','preflight_failed','boom')
     a=up.read_update_attempt(d)
-    ck('attempt recorded',a.get('version')=='1.4.7' and a.get('status')=='preflight_failed')
+    ck('attempt recorded',a.get('version')=='1.4.8' and a.get('status')=='preflight_failed')
 # version sync
 import server
-ck('server version',server.APP_VERSION=='1.4.7')
+ck('server version',server.APP_VERSION=='1.4.8')
 cfg=open('frontend/src/lib/app-config.ts').read()
-ck('frontend version','"1.4.7"' in cfg)
+ck('frontend version','"1.4.8"' in cfg)
 
 # selfcheck parallel: 17 slow items finish far below serial sum
 import time, selfcheck_v132 as sc
