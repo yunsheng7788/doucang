@@ -314,8 +314,16 @@ def run_checks(on_item=None):
             return {"key": key, "name": name, "ok": False, "detail": "",
                     "error": err, "advice": advice_for(err)}
 
+    # v1.4.7 搜索用户/视频共用同一同源窗口，必须串行防互相抢占超时
+    import threading
+    _search_lock = threading.Lock()
+    def run_guarded(i,k,n,f):
+        if k in ("search_user","search_video"):
+            with _search_lock:
+                return run_one(i,k,n,f)
+        return run_one(i,k,n,f)
     ex = ThreadPoolExecutor(max_workers=6)
-    futs = {ex.submit(run_one, i, k, n, f): i
+    futs = {ex.submit(run_guarded, i, k, n, f): i
             for i, (k, n, f) in enumerate(checks)}
     deadline = time.time() + 30  # 总时长硬上限
     pending = set(futs)

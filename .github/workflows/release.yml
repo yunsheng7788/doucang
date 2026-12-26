@@ -23,7 +23,7 @@ jobs:
           if ($tag -like "v*") { python check_version.py $tag } else { python check_version.py }
           if ($LASTEXITCODE -ne 0) { throw "版本号不一致，禁止打包" }
       - name: 安装打包工具
-        run: pip install pyinstaller pywebview cryptography
+        run: pip install pyinstaller pywebview cryptography pystray pillow
       - name: 安装可选依赖 pilk（私信 SILK 语音解码，失败不阻断构建）
         continue-on-error: true
         run: pip install pilk

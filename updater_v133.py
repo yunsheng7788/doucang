@@ -573,8 +573,8 @@ def preflight_new_exe(tmp_path, runner=None, timeout=40):
     """v1.4.6 替换前先无头自检新 exe：起不来的新版绝不替换旧版，
     避免闪退后回滚/反复弹更新。返回 (ok, detail)。"""
     run = runner or (lambda argv: subprocess.run(
-        argv, timeout=timeout, stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL, env=_clean_child_env(),
+        argv, timeout=timeout, stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT, text=True, errors="ignore", env=_clean_child_env(),
         creationflags=_no_window_flags() if os.name == "nt" else 0))
     try:
         r = run([os.path.abspath(str(tmp_path)), "--selftest"])
@@ -583,7 +583,9 @@ def preflight_new_exe(tmp_path, runner=None, timeout=40):
         return False, f"新版启动自检未能运行：{e}"
     if code != 0:
         return False, f"新版启动自检未通过（退出码 {code}），已保留当前版本"
-    return True, "新版启动自检通过"
+    out = getattr(r, "stdout", "") or ""
+    m = re.search(r"version=([0-9]+\.[0-9]+\.[0-9]+)", out)
+    return True, ("新版启动自检通过，版本 " + m.group(1)) if m else "新版启动自检通过"
 
 
 def record_update_attempt(exe_dir, version, status, detail=""):
@@ -785,4 +787,16 @@ def cleanup_stale_mei_dirs(temp_dir=None, max_age=24 * 3600, now=None,
             removed.append(path)
         except OSError:
             pass
+    return removed
+
+
+def cleanup_leftovers_retry(exe_path, attempts=12, delay=5, sleep=time.sleep):
+    """v1.4.7 后台重试清理 old 残留：旧进程退出后文件解锁再删。"""
+    removed=[]
+    for i in range(attempts):
+        removed += cleanup_leftovers(exe_path)
+        plan=plan_paths(exe_path)
+        left=[n for n in os.listdir(plan["exe_dir"]) if n.startswith("DouCang.old") and n.endswith(".exe")] if os.path.isdir(plan["exe_dir"]) else []
+        if not left: break
+        if i+1<attempts: sleep(delay)
     return removed

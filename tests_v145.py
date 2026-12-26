@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# v1.4.6 搜索同源等页面就绪+重试一次+同次不重复调 / 关注动态总预算
+# v1.4.7 搜索同源等页面就绪+重试一次+同次不重复调 / 关注动态总预算
 import os, sys, time, json
 os.chdir(os.path.dirname(os.path.abspath(__file__)))
 import server, desktop, features_v120 as f120
@@ -7,7 +7,7 @@ fails=[]
 def check(n,c,d=""):
     print(("PASS " if c else "FAIL ")+n+(f" | {d}" if d and not c else ""))
     if not c: fails.append(n)
-check("version 1.4.6", server.APP_VERSION=="1.4.6")
+check("version 1.4.7", server.APP_VERSION=="1.4.7")
 src=open("desktop.py").read()
 check("等页面就绪再fetch", "_wait_page_ready" in src and 'state.get("title")' in src)
 check("原生sessionid判定", "_native_cookie_names" in src)

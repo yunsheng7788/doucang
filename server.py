@@ -574,6 +574,16 @@ def _aweme_bgm_candidates(aweme, is_image_post=False):
     前端按候选链逐个重试。"""
     music = aweme.get("music") or {}
     out = []
+    # v1.4.7 music.play_url.uri 是音乐资源 id，拼官方 play 接口作首选
+    # （CDN 直链签名易过期 403，play 接口每次 302 到新鲜地址）
+    for _k in ("play_url","play_addr","audio_url"):
+        _node=music.get(_k)
+        if isinstance(_node,dict) and _node.get("uri"):
+            _u="https://www.douyin.com/aweme/v1/play/music/?music_id="+str(music.get("id") or music.get("mid") or _node["uri"])
+            if _u not in out: out.append(_u)
+    if music.get("id") or music.get("mid"):
+        _u="https://www.douyin.com/aweme/v1/play/music/?music_id="+str(music.get("id") or music.get("mid"))
+        if _u not in out: out.append(_u)
     for key in ("play_url", "play_url_lowbr", "play_addr", "audio_url",
                 "audio_addr", "url", "download_url"):
         for u in _url_list_all(music.get(key)):
@@ -783,7 +793,7 @@ def summarize(aweme):
         "bgm_url": _aweme_bgm_url(aweme, is_image_post),
         "bgm_candidates": _aweme_bgm_candidates(aweme, is_image_post),
         "is_liked": bool((aweme.get("status") or {}).get("is_liked")) if isinstance(aweme.get("status"), dict) else False,
-        "author": author.get("remark_name") or author.get("nickname") or "",  # v1.4.6 备注优先
+        "author": author.get("remark_name") or author.get("nickname") or "",  # v1.4.7 备注优先
         "remark_name": author.get("remark_name") or "",
         "original_nickname": author.get("nickname") or "",
         "display_name": author.get("remark_name")
@@ -918,7 +928,7 @@ def fetch_list(kind, cookie, sec_uid, cursor="0", count=20):
     """kind: liked 点赞 / collected 收藏 / feed 推荐"""
     count = max(1, min(int(count or 20), 50))
     if kind == "feed":
-        # v1.4.6 缓存先出+后台预取下一批：骨架屏久的主因是每进
+        # v1.4.7 缓存先出+后台预取下一批：骨架屏久的主因是每进
         # 推荐都现拉 3 批+补拉。有缓存秒回，后台刷新供下次。
         _fk = _ck("feed-page", count)
         _hit = _cache_get(_fk)
@@ -1793,7 +1803,7 @@ def fetch_user_detail(sec_uid, cookie):
 # 全部失败才抛错（概览层已隔离 works_error，不拖垮其他数据）。
 # 间隔/退避做成模块变量，测试可置 0。
 _PROFILE_MIN_INTERVAL = 0.12  # v1.4.4: 0.35 串行化 200 作者=70秒
-_PROFILE_RETRY_DELAYS = (1.5, 4.0)  # v1.4.6 444退避拉长
+_PROFILE_RETRY_DELAYS = (1.5, 4.0)  # v1.4.7 444退避拉长
 _user_videos_stale = {}
 _user_videos_refreshing = set()  # (sec,cursor,count)->上次成功结果，444兜底
 _profile_gate_lock = threading.Lock()
@@ -1844,7 +1854,7 @@ def fetch_user_videos(sec_uid, cookie, cursor="0", count=20, _force=False):
     hit = _cache_get(cache_key)
     if hit is not None and not _force:
         return hit
-    # v1.4.6 stale-while-revalidate：有上次成功数据先秒回首屏，
+    # v1.4.7 stale-while-revalidate：有上次成功数据先秒回首屏，
     # 后台刷新补新（主页概览/他人主页骨架屏久、444 整块报错根因）
     stale = _user_videos_stale.get(cache_key)
     if stale is not None and not _force:
@@ -1893,7 +1903,7 @@ def fetch_user_videos(sec_uid, cookie, cursor="0", count=20, _force=False):
                   "retry_count": attempt}
         _user_videos_stale[cache_key] = result
         return _cache_put(cache_key, result, 300)
-    # v1.4.6：444 等风控重试全失败时用上次成功数据兜底并标注 stale，
+    # v1.4.7：444 等风控重试全失败时用上次成功数据兜底并标注 stale，
     # 不再整块报错排行空白；从未成功过才抛错
     stale = _user_videos_stale.get(cache_key)
     if stale is not None and _is_profile_retryable(last_error):
@@ -2464,7 +2474,7 @@ def remove_failed(aweme_id):
 
 
 # ---------- better-douyin 界面契约（contracts.ts 形状） ----------
-APP_VERSION = "1.4.6"
+APP_VERSION = "1.4.7"
 
 def _is_desktop_backend():
     return os.environ.get("DOUCANG_DESKTOP") == "1" or bool(getattr(sys, "frozen", False))
@@ -2505,7 +2515,7 @@ def check_latest_release(opener=None):
                 attempt=_up.read_update_attempt(_base)
             except Exception:
                 attempt={}
-            # v1.4.6 防闪退循环：同一版本已自检失败过，不再反复弹更新，
+            # v1.4.7 防闪退循环：同一版本已自检失败过，不再反复弹更新，
             # 改为提示失败原因+手动下载（设置页手动检查仍可见信息）
             failed_same=bool(has and attempt.get("version")==latest
                              and attempt.get("status")=="preflight_failed")
@@ -2708,7 +2718,7 @@ def item_from_video_info(v):
         cands = []
     return {"aweme_id": str(v.get("aweme_id") or ""),
             "title": v.get("desc") or "（无标题作品）",
-            "author": author.get("remark_name") or author.get("nickname") or "",  # v1.4.6 备注优先 "sec_uid": author.get("sec_uid") or "",
+            "author": author.get("remark_name") or author.get("nickname") or "",  # v1.4.7 备注优先 "sec_uid": author.get("sec_uid") or "",
             "cover": v.get("cover_url") or video.get("cover"),
             "duration": video.get("duration") or 0, "candidates": cands,
             "best": cands[0] if cands else None, "images": images,
@@ -3153,7 +3163,7 @@ class Handler(BaseHTTPRequestHandler):
             headers["Cookie"] = cookie
         if is_range:
             headers["Range"] = self.headers["Range"]
-        # v1.4.6 音乐 CDN 常拒带 Cookie/Referer 的请求：403 时换
+        # v1.4.7 音乐 CDN 常拒带 Cookie/Referer 的请求：403 时换
         # 无 Cookie、无 Referer 变体重试，候选链之外再多一层兜底
         variants = [headers,
                     {k: v for k, v in headers.items() if k != "Cookie"},
@@ -3375,7 +3385,7 @@ class Handler(BaseHTTPRequestHandler):
                                        "cursor_str": result["cursor"],
                                        "total_count": len(videos)})
             if path == "/api/app/bgm-refresh":
-                # v1.4.6 BGM 候选全过期时刷新详情重取新地址
+                # v1.4.7 BGM 候选全过期时刷新详情重取新地址
                 aweme_id = (query.get("aweme_id") or [""])[0]
                 item = fetch_detail(aweme_id, current_cookie(get_config()))
                 return self.send_json({"success": True,

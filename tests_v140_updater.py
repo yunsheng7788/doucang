@@ -358,7 +358,7 @@ try:
     webview_stub.start = lambda *a, **k: None
     server_stub = types.ModuleType("server")
     server_stub.Handler = object
-    server_stub.APP_VERSION = "1.4.6"
+    server_stub.APP_VERSION = "1.4.7"
     sys.modules["webview"] = webview_stub
     sys.modules["server"] = server_stub
     sys.modules.pop("desktop", None)

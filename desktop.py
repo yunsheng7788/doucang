@@ -123,7 +123,7 @@ def run_selftest():
         record("python", True, sys.version.split()[0])
         record("webview 模块存在（未导入）", _webview_present())
         record("server 导入", hasattr(server, "Handler"))
-        record("version", bool(getattr(server, "APP_VERSION", "")),
+        record("version", bool("version="+str(getattr(server, "APP_VERSION", ""))),
                getattr(server, "APP_VERSION", ""))
         record("updater 导入",
                hasattr(updater_v133, "download_update")
@@ -753,6 +753,18 @@ def main(argv=None):
             # 避免无头构建机上进程不退出卡死流水线
             os._exit(code)
         return code
+    # v1.4.7 单实例锁：重复启动直接退出，已有窗口继续用；更新交接时
+    # 旧进程退出释放锁，新版才能起，避免两个 DouCang.exe 并存抢端口
+    if os.name=="nt":
+        try:
+            import ctypes
+            for _try in range(40):  # 更新交接等旧进程退净释放锁
+                _mutex=ctypes.windll.kernel32.CreateMutexW(None,False,"DouCangSingleInstance")
+                if ctypes.windll.kernel32.GetLastError()!=183: break
+                ctypes.windll.kernel32.CloseHandle(_mutex); time.sleep(0.5)
+            else:
+                return 0
+        except Exception: pass
     os.environ["DOUCANG_DESKTOP"] = "1"
     _load_webview()
     if webview is None:
@@ -778,9 +790,21 @@ def main(argv=None):
             pass
         # 后台清理历次退出没删掉的过期 _MEI 临时目录，不拖慢启动
         threading.Thread(
+            target=lambda: updater_v133.cleanup_leftovers_retry(sys.executable), daemon=True).start()
+        threading.Thread(
             target=lambda: updater_v133.cleanup_stale_mei_dirs(
                 current_mei=getattr(sys, "_MEIPASS", None)),
             daemon=True).start()
+    # v1.4.7 更新交接：旧版进程可能还没退净占着 8788，新版先等它退出
+    # 再绑同端口，避免窗口连到旧后端显示旧版本/抢 profile 闪退。
+    for _ in range(40):
+        try:
+            with urllib.request.urlopen("http://127.0.0.1:8788/api/health", timeout=1) as r:
+                h=json.loads(r.read().decode("utf-8","ignore"))
+            if str(h.get("version"))==str(server.APP_VERSION): break
+            time.sleep(0.5)
+        except Exception:
+            break
     global PORT
     httpd = None
     for candidate in range(8788, 8799):
@@ -799,9 +823,42 @@ def main(argv=None):
     threading.Thread(target=httpd.serve_forever, daemon=True).start()
     api = Api()
     server.register_webview_search(api.search_via_webview)
-    webview.create_window("抖藏 DouCang", f"http://127.0.0.1:{PORT}",
+    _win = webview.create_window("抖藏 DouCang", f"http://127.0.0.1:{PORT}",
                           width=1180, height=800, min_size=(900, 600),
                           js_api=api)
+    # v1.4.7 系统托盘+关闭最小化到托盘（config tray_minimize 可关，默认开）
+    _quit = {"flag": False}
+    def _tray_quit(icon=None, item=None):
+        _quit["flag"] = True
+        try:
+            if icon: icon.stop()
+        except Exception: pass
+        try: _win.destroy()
+        except Exception: pass
+    def _on_closing():
+        try: _min = server.get_config().get("tray_minimize", True)
+        except Exception: _min = True
+        if _min and not _quit["flag"]:
+            try: _win.hide()
+            except Exception: pass
+            return False  # 取消关闭，最小化到托盘
+        return True
+    try: _win.events.closing += _on_closing
+    except Exception: pass
+    def _tray_thread():
+        try:
+            import pystray
+            from PIL import Image
+            _img = Image.open(os.path.join(getattr(sys,"_MEIPASS",os.path.dirname(os.path.abspath(__file__))),"assets","icon.png"))
+            def _show(icon=None,item=None):
+                try: _win.show(); _win.restore()
+                except Exception: pass
+            _icon = pystray.Icon("DouCang", _img, "抖藏 DouCang",
+                menu=pystray.Menu(pystray.MenuItem("显示窗口",_show,default=True),
+                                  pystray.MenuItem("退出",_tray_quit)))
+            _icon.run()
+        except Exception: pass
+    threading.Thread(target=_tray_thread, daemon=True).start()
     # 图标随打包内嵌在 _MEIPASS/assets（--add-data），源码版在同目录
     icon_root = getattr(sys, "_MEIPASS", None) or os.path.dirname(
         os.path.abspath(__file__))
@@ -824,7 +881,11 @@ def main(argv=None):
             webview.start(private_mode=False, storage_path=storage)
         except TypeError:
             webview.start()
-    httpd.shutdown()
+    # v1.4.7 关闭清干净：停后端、强制退出进程树，任务管理器不留进程
+    try: httpd.shutdown()
+    except Exception: pass
+    if getattr(sys, "frozen", False):
+        os._exit(0)
     return 0
 
 

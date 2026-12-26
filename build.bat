@@ -17,7 +17,7 @@ goto install
 echo [1/4] 界面已构建好，跳过前端构建，不需要 Node.js。
 :install
 echo [2/4] 安装打包工具（只需第一次）...
-%PY% -m pip install --upgrade pyinstaller pywebview cryptography || goto fail
+%PY% -m pip install --upgrade pyinstaller pywebview cryptography pystray pillow || goto fail
 %PY% -m pip install pilk || echo pilk 安装失败，跳过（私信 SILK 语音将保存原始文件）
 echo [3/4] 打包桌面版 exe...
 rem 旧版社群/收款图片已无任何引用，打包前从 dist 剥离，不进 exe
