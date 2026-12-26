@@ -323,6 +323,13 @@ def run_checks(on_item=None):
                 starts.pop(i, None)  # v1.4.8 排队时间不计入单项超时
                 return run_one(i,k,n,f)
         return run_one(i,k,n,f)
+    # v1.4.10 先预热同源搜索窗（不计入单项超时），搜索只剩 fetch
+    prewarm = getattr(srv, "prewarm_webview_search", None)
+    if callable(prewarm):
+        try:
+            prewarm()
+        except Exception:
+            pass
     ex = ThreadPoolExecutor(max_workers=6)
     futs = {ex.submit(run_guarded, i, k, n, f): i
             for i, (k, n, f) in enumerate(checks)}
@@ -346,7 +353,11 @@ def run_checks(on_item=None):
             if i in starts and time.time() - starts[i] > limit:
                 item = {"key": key, "name": name, "ok": False, "detail": "",
                         "error": f"自检单项超时（>{limit} 秒上限，已标注，"
-                                 "接口可能被风控或网络慢）",
+                                 "接口可能被风控或网络慢）"
+                                 + (f"；{srv.webview_diag_text()}"
+                                    if key in ("search_user", "search_video")
+                                    and callable(getattr(srv, "webview_diag_text", None))
+                                    else ""),
                         "advice": "稍后单独重试该功能；持续超时把报告发维护者",
                         "elapsed_ms": int((time.time() - starts[i]) * 1000)}
                 results[i] = item

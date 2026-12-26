@@ -1,4 +1,4 @@
-# v1.4.9 紧急修复回归：v1.4.8 desktop selftest 输出改为
+# v1.4.10 紧急修复回归：v1.4.8 desktop selftest 输出改为
 # `PASS version | version=1.4.8`（供 updater preflight 解析 version=），
 # 但 release.yml 冒烟仍用旧正则 `version \| $ver`，匹配不上 throw，
 # Actions 构建冒烟失败、无 Release。本测试锁死三处一致：
@@ -12,11 +12,11 @@ def check(name, cond):
     print(("PASS " if cond else "FAIL ") + name)
 
 import desktop, server
-check("version 1.4.9", server.APP_VERSION == "1.4.9")
+check("version 1.4.10", server.APP_VERSION == "1.4.10")
 cfg = open(os.path.join(root, "frontend/src/lib/app-config.ts"), encoding="utf-8").read()
-check("frontend version 1.4.9", 'APP_VERSION = "1.4.9"' in cfg)
+check("frontend version 1.4.10", 'APP_VERSION = "1.4.10"' in cfg)
 nsi = open(os.path.join(root, "installer.nsi"), encoding="utf-8").read()
-check("installer version 1.4.9", '!define APP_VERSION "1.4.9"' in nsi)
+check("installer version 1.4.10", '!define APP_VERSION "1.4.10"' in nsi)
 
 # 1) selftest 实际输出格式（Linux 无 webview 时 rc=1 属正常，只看 version 行）
 buf = io.StringIO()
@@ -37,8 +37,8 @@ pattern = "version=" + re.escape(ver) + r"(?![0-9.])"  # 等价于 workflow 的 
 check("模拟冒烟正则匹配 selftest 输出", re.search(pattern, out) is not None)
 check("模拟冒烟正则不误配其它版本",
       re.search(pattern, "PASS version | version=1.4.8") is None
-      and re.search(pattern, "PASS version | version=11.4.9") is None
-      and re.search(pattern, "PASS version | version=1.4.90") is None
+      and re.search(pattern, "PASS version | version=11.4.10") is None
+      and re.search(pattern, "PASS version | version=1.4.100") is None
       and re.search(pattern, "PASS version | version=1x4x9") is None)
 # 根因留档：旧正则对新输出必然匹配不上
 check("旧正则对当前输出匹配不上（根因）",

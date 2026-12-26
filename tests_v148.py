@@ -10,8 +10,8 @@ check("helper等全部进程路径", "Get-Process" in script and "$_.Path -eq $e
 check("helper写error", "error=$err" in script)
 check("helper总拉起", "Start-Process" in script)
 check("helper脚本纯ASCII", all(ord(c)<128 for c in script))
-class R: returncode=0; stdout="PASS version | version=1.4.9"
-check("预检版本一致", u.preflight_new_exe("x.exe", runner=lambda a: R(), target_version="v1.4.9")[0])
+class R: returncode=0; stdout="PASS version | version=1.4.10"
+check("预检版本一致", u.preflight_new_exe("x.exe", runner=lambda a: R(), target_version="v1.4.10")[0])
 check("预检版本不一致拦截", not u.preflight_new_exe("x.exe", runner=lambda a: R(), target_version="1.5.0")[0])
 def hang(a): raise TimeoutError("超过 30 秒未退出")
 check("预检超时报错", not u.preflight_new_exe("x.exe", runner=hang)[0])

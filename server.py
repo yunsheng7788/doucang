@@ -1291,9 +1291,34 @@ def webview_diag_text():
     return f"同源通道[{_last_webview_diag}]"
 
 
-def register_webview_search(fn):
-    global _webview_search_fn
+_webview_prewarm_fn = None
+
+
+def register_webview_search(fn, prewarm=None):
+    global _webview_search_fn, _webview_prewarm_fn
     _webview_search_fn = fn
+    _webview_prewarm_fn = prewarm
+
+
+def prewarm_webview_search():
+    """v1.4.10 自检/启动预热同源窗口：冷建窗+注入刷新最长 50 秒，
+    曾拖爆自检搜索 35 秒上限；预热后搜索只剩 fetch 本身。"""
+    global _last_webview_diag
+    fn = _webview_prewarm_fn
+    if fn is None:
+        _last_webview_diag = "预热不可用（非桌面版）"
+        return _last_webview_diag
+    if not _webview_search_lock.acquire(timeout=5):
+        return "预热跳过（同源通道忙，窗口应已热）"
+    try:
+        diag = str(fn() or "")
+        _last_webview_diag = f"预热 {diag}"
+        return _last_webview_diag
+    except Exception as e:
+        _last_webview_diag = f"预热异常 {type(e).__name__}: {e}"
+        return _last_webview_diag
+    finally:
+        _webview_search_lock.release()
 
 
 def webview_search(path, params, keyword=""):
@@ -1847,7 +1872,7 @@ def _is_profile_retryable(exc):
                                   "too many", "Too Many"))
 
 
-def fetch_user_videos(sec_uid, cookie, cursor="0", count=20, _force=False):
+def fetch_user_videos(sec_uid, cookie, cursor="0", count=20, _force=False, prefer_webview=False):
     if not sec_uid:
         raise ValueError("缺少 sec_uid")
     cache_key = _ck("user-videos", sec_uid, cursor, count)
@@ -1876,6 +1901,28 @@ def fetch_user_videos(sec_uid, cookie, cursor="0", count=20, _force=False):
         own_sec_uid = ""
     variants = _user_works_param_variants(sec_uid, cursor, count,
                                           own_sec_uid)
+    def _via_webview():
+        """v1.4.10 同源 fetch 绕 444：页面 secsdk 签名+已登录窗口，
+        后端裸请求被风控时主页作品仍可出。"""
+        if not webview_available():
+            return None
+        data = webview_search("/aweme/v1/web/aweme/post/",
+                              {**_base_params(cookie), **variants[0]})
+        if not data or data.get("status_code") not in (0, None):
+            return None
+        items = summarize_list(data.get("aweme_list"))
+        if not items and cursor not in ("0", 0):
+            return None
+        result = {"items": items,
+                  "cursor": str(data.get("max_cursor") or "0"),
+                  "has_more": bool(data.get("has_more")),
+                  "retry_count": 0, "via_webview": True}
+        _user_videos_stale[cache_key] = result
+        return _cache_put(cache_key, result, 300)
+    if prefer_webview:
+        hit_wv = _via_webview()
+        if hit_wv is not None:
+            return hit_wv
     last_error = None
     for attempt, params in enumerate(variants):
         if attempt:
@@ -1905,6 +1952,10 @@ def fetch_user_videos(sec_uid, cookie, cursor="0", count=20, _force=False):
         return _cache_put(cache_key, result, 300)
     # v1.4.7：444 等风控重试全失败时用上次成功数据兜底并标注 stale，
     # 不再整块报错排行空白；从未成功过才抛错
+    if _is_profile_retryable(last_error):
+        hit_wv = _via_webview()
+        if hit_wv is not None:
+            return hit_wv
     stale = _user_videos_stale.get(cache_key)
     if stale is not None and _is_profile_retryable(last_error):
         return {**stale, "stale": True,
@@ -2474,7 +2525,7 @@ def remove_failed(aweme_id):
 
 
 # ---------- better-douyin 界面契约（contracts.ts 形状） ----------
-APP_VERSION = "1.4.9"
+APP_VERSION = "1.4.10"
 
 def _is_desktop_backend():
     return os.environ.get("DOUCANG_DESKTOP") == "1" or bool(getattr(sys, "frozen", False))
@@ -3377,7 +3428,8 @@ class Handler(BaseHTTPRequestHandler):
                 result = fetch_user_videos((query.get("sec_uid") or [""])[0],
                                            current_cookie(cfg) or anonymous_cookie(),
                                            (query.get("cursor") or ["0"])[0],
-                                           int((query.get("count") or ["20"])[0]))
+                                           int((query.get("count") or ["20"])[0]),
+                                           prefer_webview=True)
                 videos = [video_info(x) for x in result["items"]]
                 return self.send_json({"success": True, "videos": videos,
                                        "has_more": result["has_more"],
@@ -3387,10 +3439,25 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/app/bgm-refresh":
                 # v1.4.7 BGM 候选全过期时刷新详情重取新地址
                 aweme_id = (query.get("aweme_id") or [""])[0]
-                item = fetch_detail(aweme_id, current_cookie(get_config()))
+                _ck_cookie = current_cookie(get_config())
+                cands = []
+                # v1.4.10 同源取详情 music：后端详情/CDN 地址被风控过期时，
+                # 已登录窗口 fetch 拿新鲜 music 候选放最前
+                if webview_available():
+                    _wv = webview_search(
+                        "/aweme/v1/web/aweme/detail/",
+                        {**_base_params(_ck_cookie), "aweme_id": aweme_id})
+                    _detail = (_wv or {}).get("aweme_detail") or {}
+                    if _detail:
+                        cands = _aweme_bgm_candidates(
+                            _detail, bool(_detail.get("images")))
+                item = fetch_detail(aweme_id, _ck_cookie)
+                for _u in item.get("bgm_candidates") or []:
+                    if _u not in cands:
+                        cands.append(_u)
                 return self.send_json({"success": True,
-                    "bgm_url": item.get("bgm_url") or "",
-                    "bgm_candidates": item.get("bgm_candidates") or []})
+                    "bgm_url": cands[0] if cands else (item.get("bgm_url") or ""),
+                    "bgm_candidates": cands})
             if path == "/api/app/comments":
                 cfg = get_config()
                 result = fetch_comments((query.get("aweme_id") or [""])[0],

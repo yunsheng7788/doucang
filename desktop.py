@@ -586,9 +586,9 @@ class Api:
                 f"https://www.douyin.com/search/{kw}?type=general",
                 width=1100, height=780, hidden=True)
             self._search_window = win
-            ok, state = self._wait_page_ready(win, timeout=25)
+            ok, state = self._wait_page_ready(win, timeout=15)
             if not ok:
-                return None, (f"搜索窗口页面加载未就绪25秒 "
+                return None, (f"搜索窗口页面加载未就绪15秒 "
                               f"页面={json.dumps(state, ensure_ascii=False)}")
         names = self._native_cookie_names(win)
         injected = False
@@ -609,10 +609,10 @@ class Api:
                 win.evaluate_js("location.reload(); 'reloading'")
             except Exception:
                 pass
-            ok, state = self._wait_page_ready(win, timeout=25)
+            ok, state = self._wait_page_ready(win, timeout=15)
             if not ok:
                 self._search_window_ready = False
-                return None, (f"注入后刷新页面未就绪25秒 注入="
+                return None, (f"注入后刷新页面未就绪15秒 注入="
                               f"{'有' if injected else '无Cookie'} "
                               f"页面={json.dumps(state, ensure_ascii=False)}")
             names = self._native_cookie_names(win)
@@ -699,6 +699,13 @@ class Api:
                 self._search_window_ready = False
         return {"__dc_diag": "；重试后仍失败：".join(errors)
                 if len(errors) > 1 else (errors[0] if errors else "同源失败")}
+
+    def prewarm_search_window(self):
+        """v1.4.10 预热：建/复用已登录同源窗口并等就绪，不发搜索。"""
+        if webview is None:
+            return "pywebview 不可用"
+        win, diag = self._ensure_search_window("抖音")
+        return diag if win is not None else f"预热失败 {diag}"
 
     def cancel_search_verify(self):
         self._verify_cancelled = True
@@ -838,7 +845,8 @@ def main(argv=None):
         return 2
     threading.Thread(target=httpd.serve_forever, daemon=True).start()
     api = Api()
-    server.register_webview_search(api.search_via_webview)
+    server.register_webview_search(api.search_via_webview, prewarm=api.prewarm_search_window)
+    threading.Thread(target=lambda: (time.sleep(3), server.prewarm_webview_search()), daemon=True).start()  # v1.4.10 启动预热同源搜索窗
     _win = webview.create_window("抖藏 DouCang", f"http://127.0.0.1:{PORT}",
                           width=1180, height=800, min_size=(900, 600),
                           js_api=api)

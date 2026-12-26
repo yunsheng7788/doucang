@@ -42,8 +42,11 @@ function CkRow({ cookie }: { cookie?: string }) {
   const [show, setShow] = useState(false);
   const [copied, setCopied] = useState(false);
   if (!cookie) return null;
-  const masked = cookie.replace(/(sessionid(?:_ss)?=)[^;]+/g, "$1********")
-    .replace(/(UIFID(?:_TEMP)?=)[^;]+/g, "$1********");
+  // v1.4.10 掩码盖住全部键值（旧版只盖 sessionid/UIFID，其余明文可见）
+  const masked = cookie.split(";").map((part) => {
+    const i = part.indexOf("=");
+    return i > 0 ? `${part.slice(0, i + 1)}********` : part.trim();
+  }).join("; ");
   return (
     <span className="mt-0.5 flex items-center gap-1 text-[0.62rem] text-text-muted font-mono">
       <span className="truncate max-w-[260px]" title={show ? cookie : masked}>

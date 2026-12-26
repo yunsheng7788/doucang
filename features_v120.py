@@ -1057,7 +1057,10 @@ def profile_overview():
     works, cursor, works_error, works_stale = [], "0", "", False
     for _ in range(3):
         try:
-            page = srv.fetch_user_videos(user["sec_uid"], cookie, cursor, 20)
+            try:
+                page = srv.fetch_user_videos(user["sec_uid"], cookie, cursor, 20, prefer_webview=True)  # v1.4.10 同源绕444
+            except TypeError:
+                page = srv.fetch_user_videos(user["sec_uid"], cookie, cursor, 20)
         except Exception as e:
             works_error = str(e)
             break
