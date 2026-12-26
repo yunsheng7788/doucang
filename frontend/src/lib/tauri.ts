@@ -703,7 +703,7 @@ export async function downloadUpdate(onProgress?: (info: UpdateProgressInfo) => 
       }, 400);
     }
     try {
-      const res = await pyApi.download_and_apply_update(info.download_url, expectedSize, expectedSha256);
+      const res = await pyApi.download_and_apply_update(info.download_url, expectedSize, expectedSha256, info.version || "");
       if (res?.success) {
         onProgress?.({ percent: 100, speed_bps: 0, downloaded: expectedSize, total: expectedSize, status: "applying", message: res.message || "", source_label: res.source_label || info.source_label || "" });
         return { success: true, message: res.message || "更新已下载，软件将自动关闭并重启到新版本", restart_required: false };

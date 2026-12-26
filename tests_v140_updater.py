@@ -358,6 +358,7 @@ try:
     webview_stub.start = lambda *a, **k: None
     server_stub = types.ModuleType("server")
     server_stub.Handler = object
+    server_stub.APP_VERSION = "1.4.6"
     sys.modules["webview"] = webview_stub
     sys.modules["server"] = server_stub
     sys.modules.pop("desktop", None)
@@ -370,12 +371,16 @@ try:
           "Releases" in desktop._dist_missing_message()
           and "DouCang.exe" in desktop._dist_missing_message())
     check("desktop: --help 返回 0", desktop.main(["--help"]) == 0)
+    _wv=desktop._webview_present; desktop._webview_present=lambda: True
     check("desktop: --selftest 通过返回 0",
           desktop.main(["--selftest"]) == 0)
+    desktop._webview_present=_wv
 
     saved_exe, saved_frozen = sys.executable, getattr(sys, "frozen", None)
     saved_urlopen = desktop.urllib.request.urlopen
     saved_apply = desktop.updater_v133.apply_update
+    saved_pre = desktop.updater_v133.preflight_new_exe
+    desktop.updater_v133.preflight_new_exe = lambda tmp: (True, "stub")
     saved_thread = desktop.threading.Thread
     try:
         sys.executable = exe_path
@@ -384,7 +389,7 @@ try:
             lambda req, timeout=0: FakeResp(
                 PAYLOAD, headers={"Content-Length": str(len(PAYLOAD))}))
         desktop.updater_v133.apply_update = (
-            lambda e, t: {"success": True, "mode": "inplace"})
+            lambda e, t, **kw: {"success": True, "mode": "inplace"})
 
         class FakeThread:
             def __init__(self, target=None, daemon=None):
@@ -410,6 +415,7 @@ try:
             sys.frozen = saved_frozen
         desktop.urllib.request.urlopen = saved_urlopen
         desktop.updater_v133.apply_update = saved_apply
+        desktop.updater_v133.preflight_new_exe = saved_pre
         desktop.threading.Thread = saved_thread
 finally:
     shutil.rmtree(tmp_root, ignore_errors=True)

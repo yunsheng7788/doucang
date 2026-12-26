@@ -16,6 +16,12 @@ jobs:
           # 固定 x64：产物为 x64 单 exe，win-arm64 靠系统兼容层运行；
           # 不让构建环境探测/混入 arm64 依赖（曾致 arm64 启动报错）
           architecture: "x64"
+      - name: 版本门禁（标签/server/前端/dist/installer 不一致则失败）
+        shell: pwsh
+        run: |
+          $tag = "${{ github.ref_name }}"
+          if ($tag -like "v*") { python check_version.py $tag } else { python check_version.py }
+          if ($LASTEXITCODE -ne 0) { throw "版本号不一致，禁止打包" }
       - name: 安装打包工具
         run: pip install pyinstaller pywebview cryptography
       - name: 安装可选依赖 pilk（私信 SILK 语音解码，失败不阻断构建）
@@ -54,6 +60,8 @@ jobs:
           $p = Start-Process -FilePath "dist-exe/DouCang.exe" -ArgumentList "--selftest" -Wait -PassThru -NoNewWindow -RedirectStandardOutput selftest-out.txt -RedirectStandardError selftest-err.txt
           Get-Content selftest-out.txt, selftest-err.txt -ErrorAction SilentlyContinue | Write-Host
           Write-Host "selftest exit code: $($p.ExitCode)"
+          $ver = (Select-String -Path server.py -Pattern 'APP_VERSION = "([0-9.]+)"').Matches[0].Groups[1].Value
+          if (-not (Select-String -Path selftest-out.txt -Pattern "version \| $ver" -Quiet)) { throw "产物自检版本号与 server 不一致" }
           if ($p.ExitCode -ne 0) { throw "冒烟检查失败（退出码 $($p.ExitCode)），exe 可能缺 pywebview 等依赖" }
       - name: 打包安装包 DouCang-Setup.exe（NSIS，根目录 exe+uninstall 并排，配置进 data）
         shell: pwsh

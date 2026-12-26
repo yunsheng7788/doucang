@@ -1069,6 +1069,14 @@ def profile_overview():
         if not page["has_more"] or not page["items"]:
             break
         cursor = page["cursor"]
+    # v1.4.6 作品数统一公开口径：self 的 aweme_count 含私密(72)，
+    # 顶部 profile/other 是公开数(21)，概览改用公开数，失败才回退
+    public_count = 0
+    try:
+        detail = srv.fetch_user_detail(user["sec_uid"], cookie)
+        public_count = int((detail.get("user") or detail).get("aweme_count") or 0)
+    except Exception:
+        pass
     works.sort(key=lambda v: (v.get("statistics") or {}).get("digg_count") or 0,
                reverse=True)
     top = [{"aweme_id": str(v["aweme_id"]),
@@ -1092,11 +1100,11 @@ def profile_overview():
             "like_count": user.get("total_favorited") or 0,
             "following_count": user.get("following_count") or 0,
             "follower_count": user.get("follower_count") or 0,
-            "work_count": user.get("aweme_count") or 0,
+            "work_count": public_count or user.get("aweme_count") or 0,
             "stats": {"total_favorited": user.get("total_favorited") or 0,
                       "following_count": user.get("following_count") or 0,
                       "follower_count": user.get("follower_count") or 0,
-                      "aweme_count": user.get("aweme_count") or 0,
+                      "aweme_count": public_count or user.get("aweme_count") or 0,
                       "favoriting_count": user.get("favoriting_count") or 0},
             "top_works": top, "top_videos": top, "ranking": top,
             "works_error": works_error, "works_stale": works_stale}
@@ -1823,7 +1831,7 @@ def search_music(query):
 
 
 _FEED_BUDGET_SECONDS = 8.0   # 首屏扫描预算，超时先出已扫到的
-_FEED_FIRST_BATCH = 32       # 好友优先的第一批作者数
+_FEED_FIRST_BATCH = 16       # 好友优先的第一批作者数
 _feed_refreshing = set()
 _feed_refresh_lock = threading.Lock()
 
@@ -1884,15 +1892,21 @@ def following_feed(query):
     import time as _time
     _t0 = _time.monotonic()
     _deadline = _t0 + _FEED_BUDGET_SECONDS
-    _list_deadline = _t0 + 3.0  # 名单最多占 3 秒，剩余给扫描
+    _list_deadline = _t0 + min(3.0, _FEED_BUDGET_SECONDS * 0.5)
     with ThreadPoolExecutor(max_workers=2) as ex:
         f_following = ex.submit(_all_user_secs, "following",
                                 deadline=_list_deadline)
         f_follower = ex.submit(_all_user_secs, "follower",
                                deadline=_list_deadline)
-        followings, following_secs = f_following.result()
+        # v1.4.6 硬超时：result() 无上限曾让名单翻页拖到 45 秒，
+        # 预算形同虚设。超时先用已缓存/空名单降级，不无限等。
         try:
-            _followers, follower_secs = f_follower.result()
+            followings, following_secs = f_following.result(
+                timeout=max(0.5, _list_deadline - _time.monotonic()) + 1.0)  # +1s 等部分名单返回
+        except Exception:
+            followings, following_secs = [], set()
+        try:
+            _followers, follower_secs = f_follower.result(timeout=0.5)
         except Exception:
             follower_secs = set()
     if not following_secs:

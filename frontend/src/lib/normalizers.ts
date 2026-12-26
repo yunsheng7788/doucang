@@ -418,7 +418,7 @@ export function normalizeLikedVideo(item: unknown): VideoInfo | null {
     author: {
       uid: "",
       sec_uid: candidate.author?.sec_uid || "",
-      nickname: candidate.author?.nickname || "",
+      nickname: (candidate as any).display_name || (candidate as any).remark_name || candidate.author?.nickname || "", // v1.4.6 备注优先
       avatar_thumb: candidate.author?.avatar_thumb || "",
       avatar_medium: candidate.author?.avatar_thumb || "",
       signature: "",
@@ -472,7 +472,7 @@ export function normalizeLikedVideo(item: unknown): VideoInfo | null {
     music: candidate.bgm_url
       ? {
           title: "抖音原声",
-          author: candidate.author?.nickname || "",
+          author: (candidate as any).display_name || candidate.author?.nickname || "",
           play_url: candidate.bgm_url,
           cover,
           duration: 0,
@@ -503,7 +503,7 @@ export function normalizeUser(user: unknown): UserInfo {
   return {
     uid: source.uid || "",
     sec_uid: source.sec_uid || "",
-    nickname: source.nickname || "",
+    nickname: (source.display_name as string) || (source.remark_name as string) || source.nickname || "", // 备注优先
     avatar_thumb: source.avatar_thumb || source.avatar_medium || source.avatar_larger || "",
     avatar_medium: source.avatar_medium || source.avatar_thumb || source.avatar_larger || "",
     avatar_larger: source.avatar_larger || source.avatar_medium || source.avatar_thumb || "",

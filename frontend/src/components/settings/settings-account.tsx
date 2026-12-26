@@ -1,7 +1,7 @@
 import { Button } from "@/components/ui/button";
 import { Select, SelectTrigger, SelectValue, SelectContent, SelectItem } from "@/components/ui/select";
 import { Textarea } from "@/components/ui/textarea";
-import type { SyntheticEvent } from "react";
+import { useState, type SyntheticEvent } from "react";
 import {
   CheckCircle2,
   ExternalLink,
@@ -12,6 +12,9 @@ import {
   UserRound,
   X,
   XCircle,
+  Eye,
+  EyeOff,
+  Copy,
 } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { mediaProxyUrl, refreshAccountProfile, type AccountInfo } from "@/lib/tauri";
@@ -30,6 +33,36 @@ interface AccountListSectionProps {
   onAccountsChanged?: () => Promise<void> | void;
   showAlert: (opts: AlertConfig) => void;
   actionPending?: boolean;
+}
+
+
+/** v1.4.6 CK 掩码显示：默认 sessionid=****，点眼睛看明文、可复制。
+ * 仅本地界面显示，不进自检报告/日志。 */
+function CkRow({ cookie }: { cookie?: string }) {
+  const [show, setShow] = useState(false);
+  const [copied, setCopied] = useState(false);
+  if (!cookie) return null;
+  const masked = cookie.replace(/(sessionid(?:_ss)?=)[^;]+/g, "$1********")
+    .replace(/(UIFID(?:_TEMP)?=)[^;]+/g, "$1********");
+  return (
+    <span className="mt-0.5 flex items-center gap-1 text-[0.62rem] text-text-muted font-mono">
+      <span className="truncate max-w-[260px]" title={show ? cookie : masked}>
+        CK: {show ? cookie : masked}
+      </span>
+      <button type="button" className="shrink-0 cursor-pointer hover:text-accent"
+        title={show ? "隐藏" : "查看明文"} onClick={() => setShow(!show)}>
+        {show ? <EyeOff className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5" />}
+      </button>
+      <button type="button" className="shrink-0 cursor-pointer hover:text-accent"
+        title="复制 CK" onClick={() => {
+          void navigator.clipboard?.writeText(cookie).then(() => {
+            setCopied(true); setTimeout(() => setCopied(false), 1500);
+          }).catch(() => undefined);
+        }}>
+        {copied ? <CheckCircle2 className="h-3.5 w-3.5 text-success" /> : <Copy className="h-3.5 w-3.5" />}
+      </button>
+    </span>
+  );
 }
 
 const avatarRefreshAttempts = new Set<string>();
@@ -147,6 +180,7 @@ export function AccountListSection({
                   <span className="text-[0.62rem] text-text-muted truncate block font-mono">
                     ID: {acc.sec_uid.substring(0, 15)}...
                   </span>
+                  <CkRow cookie={acc.cookie} />
                 </div>
                 <div className="flex items-center gap-1">
                   {isExpired ? (

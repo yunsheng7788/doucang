@@ -24,6 +24,7 @@ v1.4.0 新增 download_update：多源（国内镜像 + GitHub 直连）自动
 错源；进度含 source_label（当前下载源名称）供前端显示。
 """
 import hashlib
+import json
 import http.client
 import os
 import re
@@ -475,7 +476,7 @@ def build_powershell_helper(exe_path, tmp_path, old_path=None, pid=None):
     exe_path = plan["exe_path"]
     tmp_path = os.path.abspath(str(tmp_path))
     old_path = os.path.abspath(str(old_path)) if old_path else plan["old_path"]
-    env = dict(os.environ)
+    env = _clean_child_env()  # v1.4.6: helper/新版不得继承旧 _MEI 变量
     env["DOUCANG_UPDATE_EXE"] = exe_path
     env["DOUCANG_UPDATE_TMP"] = tmp_path
     env["DOUCANG_UPDATE_OLD"] = old_path
@@ -504,6 +505,7 @@ def build_powershell_helper(exe_path, tmp_path, old_path=None, pid=None):
         "try{Move-Item -LiteralPath $old -Destination $exe -Force}catch{}};"
         "Start-Sleep -Milliseconds 500"
         "}};"
+        "try{@{done=$done;exe=$exe;time=(Get-Date).ToString('s')}|ConvertTo-Json|Out-File -Encoding utf8 -FilePath (Join-Path (Split-Path -Parent $exe) 'data\\update-result.json')}catch{};"
         "if(Test-Path -LiteralPath $exe){"
         "Start-Process -FilePath $exe "
         "-WorkingDirectory (Split-Path -Parent $exe)}"
@@ -567,8 +569,45 @@ def _rollback_to_old(exe_path, old_path, tmp_path, rename_fn, replace_fn):
         return os.path.exists(exe_path)
 
 
+def preflight_new_exe(tmp_path, runner=None, timeout=40):
+    """v1.4.6 替换前先无头自检新 exe：起不来的新版绝不替换旧版，
+    避免闪退后回滚/反复弹更新。返回 (ok, detail)。"""
+    run = runner or (lambda argv: subprocess.run(
+        argv, timeout=timeout, stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL, env=_clean_child_env(),
+        creationflags=_no_window_flags() if os.name == "nt" else 0))
+    try:
+        r = run([os.path.abspath(str(tmp_path)), "--selftest"])
+        code = getattr(r, "returncode", 1)
+    except Exception as e:
+        return False, f"新版启动自检未能运行：{e}"
+    if code != 0:
+        return False, f"新版启动自检未通过（退出码 {code}），已保留当前版本"
+    return True, "新版启动自检通过"
+
+
+def record_update_attempt(exe_dir, version, status, detail=""):
+    """记录更新尝试到 data/update-attempt.json，防失败后反复弹同一版。"""
+    try:
+        d = os.path.join(exe_dir, "data"); os.makedirs(d, exist_ok=True)
+        with open(os.path.join(d, "update-attempt.json"), "w", encoding="utf-8") as f:
+            json.dump({"version": str(version), "status": status,
+                       "detail": str(detail)[:500], "time": int(time.time())}, f)
+    except OSError:
+        pass
+
+
+def read_update_attempt(exe_dir):
+    try:
+        with open(os.path.join(exe_dir, "data", "update-attempt.json"),
+                  encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:
+        return {}
+
+
 def apply_update(exe_path, tmp_path, spawn=None, helper_launcher=None,
-                 _rename=None, _replace=None):
+                 _rename=None, _replace=None, defer_launch=False):
     """进程内静默替换 exe 并拉起新版；失败自动回滚并抛错。
 
     流程：清理旧 .old → 当前 exe 改名 .old（Windows 允许改名运行中
@@ -597,6 +636,18 @@ def apply_update(exe_path, tmp_path, spawn=None, helper_launcher=None,
     if not os.path.isfile(tmp_path):
         # 还没动当前 exe 就失败：原样无损
         raise FileNotFoundError(f"更新文件不存在：{tmp_path}")
+
+    if defer_launch:
+        # v1.4.6：不在旧进程存活时拉起新版（抢 WebView profile/端口
+        # 闪退根因）。helper 等本进程完全退出后替换并启动新版。
+        argv, env = build_powershell_helper(exe_path, tmp_path, old_path)
+        launch = helper_launcher or _default_spawn
+        try:
+            launch(argv, cwd=exe_dir, env=env)
+        except Exception as helper_err:
+            raise OSError(f"备用更新程序未能启动（{helper_err}），已保持当前版本") from helper_err
+        return {"success": True, "mode": "powershell",
+                "exe_path": exe_path, "old_path": old_path}
 
     _clear_old_backup(old_path, rename_fn)
 

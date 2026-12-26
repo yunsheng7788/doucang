@@ -282,6 +282,8 @@ try:
     saved_exe, saved_frozen = sys.executable, getattr(sys, "frozen", None)
     saved_urlopen = desktop.urllib.request.urlopen
     saved_apply = desktop.updater_v133.apply_update
+    saved_pre = desktop.updater_v133.preflight_new_exe
+    desktop.updater_v133.preflight_new_exe = lambda tmp: (True, "stub")
     saved_thread = desktop.threading.Thread
     try:
         sys.executable = exe_path
@@ -311,7 +313,7 @@ try:
         desktop.urllib.request.urlopen = lambda req, timeout=0: FakeResp()
         apply_calls = []
         desktop.updater_v133.apply_update = (
-            lambda e, t: apply_calls.append((e, t))
+            lambda e, t, **kw: apply_calls.append((e, t))
             or {"success": True, "mode": "inplace"})
 
         class FakeThread:
@@ -372,6 +374,7 @@ try:
             sys.frozen = saved_frozen
         desktop.urllib.request.urlopen = saved_urlopen
         desktop.updater_v133.apply_update = saved_apply
+        desktop.updater_v133.preflight_new_exe = saved_pre
         desktop.threading.Thread = saved_thread
 finally:
     shutil.rmtree(tmp_root, ignore_errors=True)

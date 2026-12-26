@@ -255,3 +255,28 @@ code, kbd, pre {
 button:focus-visible, a:focus-visible, input:focus-visible {
   outline: 2px solid var(--color-accent-ring); outline-offset: 2px;
 }
+
+/* v1.4.6 幻彩玻璃主题：深色玻璃拟态+渐变光晕+大圆角，
+   仅 data-skin=glass 生效，其余主题不变；文字色保持高对比 */
+[data-skin="glass"] {
+  --color-background: #070812;
+  --color-background-soft: #0a0b1c;
+  --color-surface: rgba(255, 255, 255, 0.055);
+  --color-surface-solid: rgba(22, 23, 44, 0.72);
+  --color-surface-raised: rgba(255, 255, 255, 0.09);
+  --radius-md: 16px; --radius-lg: 22px; --radius-xl: 28px; --radius-2xl: 36px;
+}
+[data-skin="glass"] body {
+  background:
+    radial-gradient(900px 520px at 12% -10%, rgba(255, 61, 127, 0.28), transparent 60%),
+    radial-gradient(820px 500px at 92% 0%, rgba(0, 194, 203, 0.22), transparent 60%),
+    radial-gradient(700px 600px at 55% 115%, rgba(124, 92, 252, 0.24), transparent 62%),
+    linear-gradient(160deg, #070812, #0d0e24 55%, #070812);
+  background-attachment: fixed;
+}
+[data-skin="glass"] .bg-surface, [data-skin="glass"] .bg-surface-solid,
+[data-skin="glass"] .bg-background-soft {
+  backdrop-filter: blur(18px) saturate(150%);
+  -webkit-backdrop-filter: blur(18px) saturate(150%);
+}
+[data-skin="glass"] .border-border { border-color: rgba(255, 255, 255, 0.12); }

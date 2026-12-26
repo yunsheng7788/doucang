@@ -289,23 +289,70 @@ def _build_checks():
     ]
 
 
+_ITEM_TIMEOUTS = {"search_user": 20, "search_video": 20,
+                  "following_feed": 12}  # v1.4.6 单项上限，搜索类标注
+_DEFAULT_TIMEOUT = 15
+
+
 def run_checks(on_item=None):
-    """顺序跑全部检查，返回结果列表。on_item(item) 每项完成时回调。"""
-    results = []
-    for key, name, fn in _build_checks():
-        t0 = time.time()
+    """v1.4.6 并行跑全部检查（6 并发）+单项超时上限，总时长约
+    最慢单项而非 17 项串行相加（关注动态 45 秒曾拖满整表）。
+    超时项标注失败原因，其余项不受影响；结果顺序与清单一致。"""
+    from concurrent.futures import ThreadPoolExecutor, wait
+    checks = _build_checks()
+    results = [None] * len(checks)
+    starts = {}
+
+    def run_one(idx, key, name, fn):
+        starts[idx] = time.time()
         try:
             detail = fn()
-            item = {"key": key, "name": name, "ok": True,
+            return {"key": key, "name": name, "ok": True,
                     "detail": sanitize(detail), "error": "", "advice": ""}
-        except Exception as e:  # 单项失败不中断其余项
+        except Exception as e:
             err = sanitize(str(e)) or type(e).__name__
-            item = {"key": key, "name": name, "ok": False, "detail": "",
+            return {"key": key, "name": name, "ok": False, "detail": "",
                     "error": err, "advice": advice_for(err)}
-        item["elapsed_ms"] = int((time.time() - t0) * 1000)
-        results.append(item)
+
+    ex = ThreadPoolExecutor(max_workers=6)
+    futs = {ex.submit(run_one, i, k, n, f): i
+            for i, (k, n, f) in enumerate(checks)}
+    deadline = time.time() + 30  # 总时长硬上限
+    pending = set(futs)
+    while pending and time.time() < deadline:
+        done, pending = wait(pending, timeout=0.5)
+        for fut in done:
+            i = futs[fut]
+            item = fut.result()
+            item["elapsed_ms"] = int(
+                (time.time() - starts.get(i, time.time())) * 1000)
+            results[i] = item
+            if on_item:
+                on_item(item)
+        # 单项超时判定
+        for fut in list(pending):
+            i = futs[fut]
+            key, name, _f = checks[i]
+            limit = _ITEM_TIMEOUTS.get(key, _DEFAULT_TIMEOUT)
+            if i in starts and time.time() - starts[i] > limit:
+                item = {"key": key, "name": name, "ok": False, "detail": "",
+                        "error": f"自检单项超时（>{limit} 秒上限，已标注，"
+                                 "接口可能被风控或网络慢）",
+                        "advice": "稍后单独重试该功能；持续超时把报告发维护者",
+                        "elapsed_ms": int((time.time() - starts[i]) * 1000)}
+                results[i] = item
+                pending.discard(fut)
+                if on_item:
+                    on_item(item)
+    for fut in pending:  # 总上限到点仍未完成
+        i = futs[fut]
+        key, name, _f = checks[i]
+        results[i] = {"key": key, "name": name, "ok": False, "detail": "",
+                      "error": "自检总时长超时（30 秒上限）",
+                      "advice": "稍后重试", "elapsed_ms": 30000}
         if on_item:
-            on_item(item)
+            on_item(results[i])
+    ex.shutdown(wait=False, cancel_futures=True)
     return results
 
 

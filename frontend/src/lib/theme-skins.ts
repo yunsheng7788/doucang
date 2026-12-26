@@ -18,6 +18,7 @@ export const SKINS: SkinDef[] = [
   { id: "green", label: "薄荷绿", accent: "#00B578" },
   { id: "orange", label: "活力橙", accent: "#FF7A1A" },
   { id: "dark", label: "深邃黑", accent: "#FE2C55", forceDark: true },
+  { id: "glass", label: "幻彩玻璃", accent: "#FF3D7F", forceDark: true }, // v1.4.6 深色玻璃拟态
 ];
 
 const SKIN_KEY = "doucang_skin";

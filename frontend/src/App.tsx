@@ -15,6 +15,7 @@ import {
   COOKIE_LOGIN_STATUS_EVENT,
   emitAccountsChanged,
   emitOpenAccountSettings,
+  onAccountsChanged,
   onCookieInvalid,
   onCookieLoginStatus,
   type CookieInvalidDetail,
@@ -201,6 +202,14 @@ export default function App() {
       updateInFlightRef.current = false;
     }
   }, [showAlert, showUpdateReadyPrompt]);
+
+  // v1.4.6 账号切换/登录/退出后各页面数据刷新：视图保持挂载会
+  // 留旧账号缓存，整页重载最可靠，CK 状态随启动校验同步
+  useEffect(() => onAccountsChanged((detail) => {
+    if (detail.action === "switch" || detail.action === "logout") {
+      window.setTimeout(() => window.location.reload(), 350);
+    }
+  }), []);
 
   const queueFreeNoticePrompt = useCallback((delayMs = 1_200) => {
     if (hasSeenFreeNoticePrompt()) return;

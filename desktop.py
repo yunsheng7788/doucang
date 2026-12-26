@@ -123,6 +123,8 @@ def run_selftest():
         record("python", True, sys.version.split()[0])
         record("webview 模块存在（未导入）", _webview_present())
         record("server 导入", hasattr(server, "Handler"))
+        record("version", bool(getattr(server, "APP_VERSION", "")),
+               getattr(server, "APP_VERSION", ""))
         record("updater 导入",
                hasattr(updater_v133, "download_update")
                and hasattr(updater_v133, "apply_update"))
@@ -300,7 +302,7 @@ class Api:
             return {"success": False, "text": "", "message": str(exc)}
 
     def download_and_apply_update(self, download_url, expected_size=0,
-                                  expected_sha256=""):
+                                  expected_sha256="", target_version=""):
         """内置更新（v1.3.3 重做，无 bat、无黑窗口；v1.4.0 多源
         断点续传）：updater_v133.download_update 自动在国内镜像与
         GitHub 直连间切换、断线 Range 续传重试、SHA256 校验兜底，
@@ -358,9 +360,22 @@ class Api:
             return {"success": False,
                     "message": f"更新下载失败：{e}。可改用浏览器手动下载替换"}
         self._set_update_progress(status="applying",
-                                  message="校验通过，正在重启到新版本…")
+                                  message="校验通过，正在自检新版本…")
+        ok, detail = updater_v133.preflight_new_exe(tmp_path)
+        if not ok:
+            self._set_update_progress(percent=0, speed_bps=0,
+                                      status="error", message=detail)
+            updater_v133.record_update_attempt(
+                os.path.dirname(exe_path), target_version, "preflight_failed", detail)
+            return {"success": False,
+                    "message": f"更新已取消：{detail}。可改用浏览器手动下载替换"}
+        updater_v133.record_update_attempt(
+            os.path.dirname(exe_path), target_version, "applying", detail)
+        self._set_update_progress(status="applying",
+                                  message="自检通过，正在重启到新版本…")
         try:
-            result = updater_v133.apply_update(exe_path, tmp_path)
+            result = updater_v133.apply_update(exe_path, tmp_path,
+                                               defer_launch=True)
         except Exception as e:
             self._set_update_progress(percent=0, speed_bps=0,
                                       status="error", message=str(e))
@@ -814,4 +829,22 @@ def main(argv=None):
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    try:
+        sys.exit(main())
+    except Exception:
+        # v1.4.6 启动崩溃留痕+人话提示，不再无声闪退
+        import traceback
+        tb = traceback.format_exc()
+        try:
+            base = os.path.dirname(os.path.abspath(
+                sys.executable if getattr(sys, "frozen", False) else __file__))
+            os.makedirs(os.path.join(base, "data"), exist_ok=True)
+            with open(os.path.join(base, "data", "startup-error.log"),
+                      "a", encoding="utf-8") as fh:
+                fh.write(tb + "\n")
+        except Exception:
+            pass
+        _fatal_message("抖藏 DouCang 启动失败",
+                       "启动时出错，详情已写入 data/startup-error.log，"
+                       "把该文件发给维护者即可定位。\n\n" + tb[-800:])
+        sys.exit(2)

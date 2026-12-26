@@ -783,8 +783,9 @@ def summarize(aweme):
         "bgm_url": _aweme_bgm_url(aweme, is_image_post),
         "bgm_candidates": _aweme_bgm_candidates(aweme, is_image_post),
         "is_liked": bool((aweme.get("status") or {}).get("is_liked")) if isinstance(aweme.get("status"), dict) else False,
-        "author": author.get("nickname") or "",
+        "author": author.get("remark_name") or author.get("nickname") or "",  # v1.4.6 备注优先
         "remark_name": author.get("remark_name") or "",
+        "original_nickname": author.get("nickname") or "",
         "display_name": author.get("remark_name")
         or author.get("nickname") or "",
         "sec_uid": author.get("sec_uid") or "",
@@ -906,10 +907,36 @@ def _feed_page(fetch_batches, want, max_refill=3):
     return raw[:want]
 
 
+_feed_refreshing = set()
+
+
+def _fetch_feed_fresh(cookie, count):
+    return fetch_list("feed_fresh", cookie, "", "0", count)
+
+
 def fetch_list(kind, cookie, sec_uid, cursor="0", count=20):
     """kind: liked 点赞 / collected 收藏 / feed 推荐"""
     count = max(1, min(int(count or 20), 50))
     if kind == "feed":
+        # v1.4.6 缓存先出+后台预取下一批：骨架屏久的主因是每进
+        # 推荐都现拉 3 批+补拉。有缓存秒回，后台刷新供下次。
+        _fk = _ck("feed-page", count)
+        _hit = _cache_get(_fk)
+        if _hit is not None:
+            if _fk not in _feed_refreshing:
+                _feed_refreshing.add(_fk)
+                def _bg_feed():
+                    try:
+                        _cache_put(_fk, _fetch_feed_fresh(cookie, count), 120)
+                    except Exception:
+                        pass
+                    finally:
+                        _feed_refreshing.discard(_fk)
+                threading.Thread(target=_bg_feed, daemon=True).start()
+            return _hit
+        result = _fetch_feed_fresh(cookie, count)
+        return _cache_put(_fk, result, 120)
+    if kind == "feed_fresh":
         # tab/feed 单次只回几条：首轮并发拉 3 批去重，过滤无效条目后
         # 不足一页再逐批补拉（上限见 _feed_page），避免前端串行 loadMore
         want = count
@@ -920,10 +947,18 @@ def fetch_list(kind, cookie, sec_uid, cursor="0", count=20):
             if n == 1:
                 return _feed_once(cookie, want)
             merged = []
-            with ThreadPoolExecutor(max_workers=n) as ex:
-                for items in ex.map(lambda _: _feed_once(cookie, want),
-                                    range(n)):
-                    merged.extend(items)
+            from concurrent.futures import wait as _wait
+            ex = ThreadPoolExecutor(max_workers=n)
+            futs = [ex.submit(_feed_once, cookie, want) for _ in range(n)]
+            done, _p = _wait(futs, timeout=2.5)  # 慢批不拖首屏
+            for f in done:
+                try:
+                    merged.extend(f.result())
+                except Exception:
+                    pass
+            ex.shutdown(wait=False, cancel_futures=True)
+            if not merged:  # 全慢/全失败才等第一批结果透传错误
+                merged = futs[0].result(timeout=15)
             return merged
 
         raw = _feed_page(fetch_batches, want)
@@ -973,7 +1008,7 @@ def fetch_list(kind, cookie, sec_uid, cursor="0", count=20):
     result = {"items": summarize_list(items),
               "cursor": str(data.get("max_cursor") or data.get("cursor") or "0"),
               "has_more": bool(data.get("has_more"))}
-    return _cache_put(cache_key, result, 60)
+    return _cache_put(cache_key, result, 300)
 
 def fetch_self(cookie):
     data = api_get("/aweme/v1/web/user/profile/self/", {}, cookie)
@@ -1758,8 +1793,9 @@ def fetch_user_detail(sec_uid, cookie):
 # 全部失败才抛错（概览层已隔离 works_error，不拖垮其他数据）。
 # 间隔/退避做成模块变量，测试可置 0。
 _PROFILE_MIN_INTERVAL = 0.12  # v1.4.4: 0.35 串行化 200 作者=70秒
-_PROFILE_RETRY_DELAYS = (1.5, 4.0)  # v1.4.5 444退避拉长
-_user_videos_stale = {}  # (sec,cursor,count)->上次成功结果，444兜底
+_PROFILE_RETRY_DELAYS = (1.5, 4.0)  # v1.4.6 444退避拉长
+_user_videos_stale = {}
+_user_videos_refreshing = set()  # (sec,cursor,count)->上次成功结果，444兜底
 _profile_gate_lock = threading.Lock()
 _profile_last_at = [0.0]
 
@@ -1801,13 +1837,29 @@ def _is_profile_retryable(exc):
                                   "too many", "Too Many"))
 
 
-def fetch_user_videos(sec_uid, cookie, cursor="0", count=20):
+def fetch_user_videos(sec_uid, cookie, cursor="0", count=20, _force=False):
     if not sec_uid:
         raise ValueError("缺少 sec_uid")
     cache_key = _ck("user-videos", sec_uid, cursor, count)
     hit = _cache_get(cache_key)
-    if hit is not None:
+    if hit is not None and not _force:
         return hit
+    # v1.4.6 stale-while-revalidate：有上次成功数据先秒回首屏，
+    # 后台刷新补新（主页概览/他人主页骨架屏久、444 整块报错根因）
+    stale = _user_videos_stale.get(cache_key)
+    if stale is not None and not _force:
+        if cache_key not in _user_videos_refreshing:
+            _user_videos_refreshing.add(cache_key)
+            def _bg():
+                try:
+                    fetch_user_videos(sec_uid, cookie, cursor, count,
+                                      _force=True)
+                except Exception:
+                    pass
+                finally:
+                    _user_videos_refreshing.discard(cache_key)
+            threading.Thread(target=_bg, daemon=True).start()
+        return {**stale, "stale": True}
     try:
         own_sec_uid = current_sec_uid(get_config())
     except Exception:
@@ -1840,8 +1892,8 @@ def fetch_user_videos(sec_uid, cookie, cursor="0", count=20):
                   "has_more": bool(data.get("has_more")),
                   "retry_count": attempt}
         _user_videos_stale[cache_key] = result
-        return _cache_put(cache_key, result, 60)
-    # v1.4.5：444 等风控重试全失败时用上次成功数据兜底并标注 stale，
+        return _cache_put(cache_key, result, 300)
+    # v1.4.6：444 等风控重试全失败时用上次成功数据兜底并标注 stale，
     # 不再整块报错排行空白；从未成功过才抛错
     stale = _user_videos_stale.get(cache_key)
     if stale is not None and _is_profile_retryable(last_error):
@@ -2412,7 +2464,7 @@ def remove_failed(aweme_id):
 
 
 # ---------- better-douyin 界面契约（contracts.ts 形状） ----------
-APP_VERSION = "1.4.5"
+APP_VERSION = "1.4.6"
 
 def _is_desktop_backend():
     return os.environ.get("DOUCANG_DESKTOP") == "1" or bool(getattr(sys, "frozen", False))
@@ -2446,9 +2498,22 @@ def check_latest_release(opener=None):
             asset=next((a for a in assets if a.get("name")=="DouCang.exe"),None) or                   next((a for a in assets if str(a.get("name","")).lower().endswith(".exe")
                         and "setup" not in str(a.get("name","")).lower()),None)
             has=_cmp_version(latest,APP_VERSION)>0
-            return {"success":True,"has_update":has,"version":latest,
+            attempt={}
+            try:
+                import updater_v133 as _up
+                _base=os.path.dirname(os.path.abspath(sys.executable)) if getattr(sys,"frozen",False) else os.path.dirname(os.path.abspath(__file__))
+                attempt=_up.read_update_attempt(_base)
+            except Exception:
+                attempt={}
+            # v1.4.6 防闪退循环：同一版本已自检失败过，不再反复弹更新，
+            # 改为提示失败原因+手动下载（设置页手动检查仍可见信息）
+            failed_same=bool(has and attempt.get("version")==latest
+                             and attempt.get("status")=="preflight_failed")
+            return {"success":True,"has_update":has and not failed_same,"version":latest,
+                "update_failed_same_version":failed_same,
+                "update_failure_detail":attempt.get("detail","") if failed_same else "",
                 "current_version":APP_VERSION,"notes":str(rel.get("body") or ""),
-                "message":(f"发现新版本 v{latest}" if has else "已是最新版本"),
+                "message":(f"v{latest} 上次更新未成功：{attempt.get('detail','')}，可手动下载替换" if failed_same else (f"发现新版本 v{latest}" if has else "已是最新版本")),
                 "html_url":rel.get("html_url") or "https://github.com/yunsheng7788/doucang/releases/latest",
                 "download_url":(asset or {}).get("browser_download_url") or "",
                 "asset_name":(asset or {}).get("name") or "",
@@ -2643,7 +2708,7 @@ def item_from_video_info(v):
         cands = []
     return {"aweme_id": str(v.get("aweme_id") or ""),
             "title": v.get("desc") or "（无标题作品）",
-            "author": author.get("nickname") or "", "sec_uid": author.get("sec_uid") or "",
+            "author": author.get("remark_name") or author.get("nickname") or "",  # v1.4.6 备注优先 "sec_uid": author.get("sec_uid") or "",
             "cover": v.get("cover_url") or video.get("cover"),
             "duration": video.get("duration") or 0, "candidates": cands,
             "best": cands[0] if cands else None, "images": images,
@@ -3088,9 +3153,24 @@ class Handler(BaseHTTPRequestHandler):
             headers["Cookie"] = cookie
         if is_range:
             headers["Range"] = self.headers["Range"]
-        req = urllib.request.Request(url, headers=headers)
+        # v1.4.6 音乐 CDN 常拒带 Cookie/Referer 的请求：403 时换
+        # 无 Cookie、无 Referer 变体重试，候选链之外再多一层兜底
+        variants = [headers,
+                    {k: v for k, v in headers.items() if k != "Cookie"},
+                    {"User-Agent": UA, "Accept-Encoding": "identity",
+                     **({"Range": headers["Range"]} if "Range" in headers else {})}]
+        last_http_err = None
+        for _vi, _hdrs in enumerate(variants):
+            req = urllib.request.Request(url, headers=_hdrs)
+            try:
+                r = urllib.request.urlopen(req, timeout=30)
+                break
+            except urllib.error.HTTPError as e:
+                last_http_err = e
+                if e.code not in (403, 404) or _vi == len(variants) - 1:
+                    raise
         try:
-            with urllib.request.urlopen(req, timeout=30) as r:
+            with r:
                 ctype = r.headers.get("Content-Type") or "application/octet-stream"
                 length = r.headers.get("Content-Length")
                 # 小图片整包读入并缓存（封面/头像），视频仍流式转发不转码
@@ -3294,6 +3374,13 @@ class Handler(BaseHTTPRequestHandler):
                                        "cursor": int(result["cursor"]) if result["cursor"].isdigit() else 0,
                                        "cursor_str": result["cursor"],
                                        "total_count": len(videos)})
+            if path == "/api/app/bgm-refresh":
+                # v1.4.6 BGM 候选全过期时刷新详情重取新地址
+                aweme_id = (query.get("aweme_id") or [""])[0]
+                item = fetch_detail(aweme_id, current_cookie(get_config()))
+                return self.send_json({"success": True,
+                    "bgm_url": item.get("bgm_url") or "",
+                    "bgm_candidates": item.get("bgm_candidates") or []})
             if path == "/api/app/comments":
                 cfg = get_config()
                 result = fetch_comments((query.get("aweme_id") or [""])[0],

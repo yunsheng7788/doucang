@@ -48,17 +48,21 @@ export function usePlayerBgm({
   const bgmPlayPendingRef = useRef(false);
   const bgmPlayRequestSeqRef = useRef(0);
   const bgmManuallyPausedRef = useRef(false);
+  const bgmRefreshedRef = useRef(false);
+  const refreshedCandidatesRef = useRef<string[]>([]);
 
   useEffect(() => {
     bgmManuallyPausedRef.current = false;
     bgmCandidateIndexRef.current = 0;
+    bgmRefreshedRef.current = false;
+    refreshedCandidatesRef.current = [];
     setBgmError("");
   }, [currentVideo?.aweme_id, musicUrl]);
 
   const ensureBgmSource = useCallback(() => {
     const audio = bgmRef.current;
     if (!audio || !bgmProxyUrl) return null;
-    const candidates = bgmProxyCandidates.length > 0 ? bgmProxyCandidates : [bgmProxyUrl];
+    const candidates = refreshedCandidatesRef.current.length > 0 ? refreshedCandidatesRef.current : (bgmProxyCandidates.length > 0 ? bgmProxyCandidates : [bgmProxyUrl]);
     const target = candidates[Math.min(bgmCandidateIndexRef.current, candidates.length - 1)];
     if (bgmSourceKeyRef.current !== target) {
       bgmPlayRequestSeqRef.current += 1;
@@ -74,6 +78,24 @@ export function usePlayerBgm({
     applyPlaybackRateToNode(audio, playbackRateRef.current);
     return audio;
   }, [bgmProxyUrl, bgmProxyCandidates, effectiveVolume, muted, playbackRateRef, volume]);
+
+
+  const refreshBgmOnce = useCallback(async (): Promise<boolean> => {
+    // v1.4.6 候选全过期：刷新详情重取新 BGM 地址再试一轮
+    if (bgmRefreshedRef.current || !currentVideo?.aweme_id) return false;
+    bgmRefreshedRef.current = true;
+    try {
+      const resp = await fetch(`/api/app/bgm-refresh?aweme_id=${encodeURIComponent(currentVideo.aweme_id)}`);
+      const data = await resp.json();
+      const urls: string[] = (data?.bgm_candidates?.length ? data.bgm_candidates : [data?.bgm_url]).filter(Boolean);
+      if (!urls.length) return false;
+      const { mediaProxyUrl } = await import("@/lib/tauri");
+      refreshedCandidatesRef.current = urls.map((u) => mediaProxyUrl(u, "audio"));
+      bgmCandidateIndexRef.current = 0;
+      bgmSourceKeyRef.current = "";
+      return true;
+    } catch { return false; }
+  }, [currentVideo?.aweme_id]);
 
   const playBgm = useCallback(() => {
     if (bgmManuallyPausedRef.current) {
@@ -111,13 +133,16 @@ export function usePlayerBgm({
         return;
       }
       // 当前地址播不了（CDN 403/格式）：换候选链下一个
-      const candidates = bgmProxyCandidates.length > 0 ? bgmProxyCandidates : [bgmProxyUrl];
+      const candidates = refreshedCandidatesRef.current.length > 0 ? refreshedCandidatesRef.current : (bgmProxyCandidates.length > 0 ? bgmProxyCandidates : [bgmProxyUrl]);
       if (bgmCandidateIndexRef.current + 1 < candidates.length) {
         bgmCandidateIndexRef.current += 1;
         bgmSourceKeyRef.current = "";
         playBgmRef.current();
       } else {
-        setBgmError("BGM 地址全部播不了（CDN 拒绝或已过期），刷新详情后重试");
+        void refreshBgmOnce().then((ok) => {
+          if (ok) playBgmRef.current();
+          else setBgmError("BGM 地址全部播不了（CDN 拒绝或已过期），刷新详情后重试");
+        });
       }
     });
   }, [ensureBgmSource]);
@@ -193,13 +218,16 @@ export function usePlayerBgm({
 
     const handlePlay = () => { setBgmPlaying(true); setBgmError(""); };
     const handleError = () => {
-      const candidates = bgmProxyCandidates.length > 0 ? bgmProxyCandidates : [bgmProxyUrl];
+      const candidates = refreshedCandidatesRef.current.length > 0 ? refreshedCandidatesRef.current : (bgmProxyCandidates.length > 0 ? bgmProxyCandidates : [bgmProxyUrl]);
       if (bgmCandidateIndexRef.current + 1 < candidates.length) {
         bgmCandidateIndexRef.current += 1;
         bgmSourceKeyRef.current = "";
         if (bgmDesiredPlayingRef.current) playBgmRef.current();
       } else if (bgmProxyUrl) {
-        setBgmError("BGM 地址全部播不了（CDN 拒绝或已过期），刷新详情后重试");
+        void refreshBgmOnce().then((ok) => {
+          if (ok && bgmDesiredPlayingRef.current) playBgmRef.current();
+          else if (!ok) setBgmError("BGM 地址全部播不了（CDN 拒绝或已过期），刷新详情后重试");
+        });
       }
     };
     const handlePause = () => setBgmPlaying(false);
