@@ -28,9 +28,9 @@ with tempfile.TemporaryDirectory() as d:
     ck('attempt recorded',a.get('version')=='1.4.8' and a.get('status')=='preflight_failed')
 # version sync
 import server
-ck('server version',server.APP_VERSION=='1.4.8')
+ck('server version',server.APP_VERSION=='1.4.9')
 cfg=open('frontend/src/lib/app-config.ts').read()
-ck('frontend version','"1.4.8"' in cfg)
+ck('frontend version','"1.4.9"' in cfg)
 
 # selfcheck parallel: 17 slow items finish far below serial sum
 import time, selfcheck_v132 as sc

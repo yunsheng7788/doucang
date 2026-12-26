@@ -61,7 +61,8 @@ jobs:
           Get-Content selftest-out.txt, selftest-err.txt -ErrorAction SilentlyContinue | Write-Host
           Write-Host "selftest exit code: $($p.ExitCode)"
           $ver = (Select-String -Path server.py -Pattern 'APP_VERSION = "([0-9.]+)"').Matches[0].Groups[1].Value
-          if (-not (Select-String -Path selftest-out.txt -Pattern "version \| $ver" -Quiet)) { throw "产物自检版本号与 server 不一致" }
+          $verPattern = "version=" + [regex]::Escape($ver) + "(?![0-9.])"
+          if (-not (Select-String -Path selftest-out.txt -Pattern $verPattern -Quiet)) { throw "产物自检版本号与 server 不一致" }
           if ($p.ExitCode -ne 0) { throw "冒烟检查失败（退出码 $($p.ExitCode)），exe 可能缺 pywebview 等依赖" }
       - name: 打包安装包 DouCang-Setup.exe（NSIS，根目录 exe+uninstall 并排，配置进 data）
         shell: pwsh

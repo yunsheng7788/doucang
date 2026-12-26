@@ -3,7 +3,7 @@ data/
 config.json
 library.json
 failed_downloads.json
-downloads/
+/downloads/
 cookie.txt
 *.log
 # 构建产物

@@ -2474,7 +2474,7 @@ def remove_failed(aweme_id):
 
 
 # ---------- better-douyin 界面契约（contracts.ts 形状） ----------
-APP_VERSION = "1.4.8"
+APP_VERSION = "1.4.9"
 
 def _is_desktop_backend():
     return os.environ.get("DOUCANG_DESKTOP") == "1" or bool(getattr(sys, "frozen", False))
