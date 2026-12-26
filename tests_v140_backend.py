@@ -276,13 +276,13 @@ srv.api_get = lambda path, params, cookie, **kw: {
     "status_code": 0, "aweme_list": ALL, "max_cursor": 0, "has_more": 0}
 srv.api_request = lambda path, params, cookie, **kw: {
     "status_code": 0, "aweme_list": ALL, "cursor": 0, "has_more": 0}
-srv._resp_cache.clear()
+srv._resp_cache.clear(); getattr(srv,'_user_videos_stale',{}).clear()
 for kind in ("liked", "collected"):
     r = srv.fetch_list(kind, COOKIE, "SEC_ME", "0", 20)
     kinds = [i["media_kind"] for i in r["items"]]
     check(f"{kind} 列表 media_kind 统一",
           kinds == ["video", "images", "live_photo", "note"], str(kinds))
-srv._resp_cache.clear()
+srv._resp_cache.clear(); getattr(srv,'_user_videos_stale',{}).clear()
 r = srv.fetch_user_videos("SEC_A", COOKIE, "0", 20)
 check("主页作品 media_kind 统一",
       [i["media_kind"] for i in r["items"]] ==
@@ -334,7 +334,7 @@ fv._user_list = lambda kind, query: {
 fv.srv.fetch_user_videos = srv.fetch_user_videos
 srv.api_get = lambda path, params, cookie, **kw: {
     "status_code": 0, "aweme_list": ALL, "max_cursor": 0, "has_more": 0}
-srv._resp_cache.clear()
+srv._resp_cache.clear(); getattr(srv,'_user_videos_stale',{}).clear()
 try:
     r = fv.following_feed({})
     kinds = [i["media_kind"] for i in r["items"]]
@@ -346,7 +346,7 @@ except Exception as e:
 fv._user_list = orig_user_list
 
 # ============================================================ 4. 主页 444
-srv._resp_cache.clear()
+srv._resp_cache.clear(); getattr(srv,'_user_videos_stale',{}).clear()
 calls = []
 
 
@@ -369,7 +369,7 @@ check("备用参数组合逐次变化（去时间线/最小集）",
       and calls[1].get("count") == "10"
       and "whale_cut_token" not in calls[2]
       and calls[2].get("sec_user_id") == "SEC_A")
-srv._resp_cache.clear()
+srv._resp_cache.clear(); getattr(srv,'_user_videos_stale',{}).clear()
 calls.clear()
 srv.api_get = lambda path, params, cookie, **kw: (
     calls.append(1), (_ for _ in ()).throw(
@@ -380,7 +380,7 @@ try:
 except ValueError as e:
     check("非风控错误不重试", len(calls) == 1
           and "主页作品列表" in str(e), str(e))
-srv._resp_cache.clear()
+srv._resp_cache.clear(); getattr(srv,'_user_videos_stale',{}).clear()
 calls.clear()
 
 
@@ -436,7 +436,7 @@ check("自检格式分布 detail",
 
 srv.api_get, srv.api_request = orig_api_get, orig_api_request
 srv.get_config, srv.current_sec_uid = orig_get_config, orig_current
-srv._resp_cache.clear()
+srv._resp_cache.clear(); getattr(srv,'_user_videos_stale',{}).clear()
 
 # ============================================================ 5. dist 缺失
 html = srv._frontend_missing_html()

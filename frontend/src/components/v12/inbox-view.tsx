@@ -777,14 +777,16 @@ function MessagesPanel({ onUnreadTotal }: { onUnreadTotal?: (total: number) => v
                         <BellOff className="h-3.5 w-3.5" />
                       </span>
                     )}
-                    {c.unread_count > 0 && (c.is_muted ? (
-                      // 已屏蔽未读：灰色数字与未屏蔽红数字区分，不计角标
+                    {c.unread_count > 0 && (c.is_muted || c.is_group ? (
+                      // v1.4.5 样式互换：群聊未读灰色低调（免打扰灰逻辑不变）；
+                      // 个人单聊未读才红色醒目
                       <span className="flex h-4 min-w-4 shrink-0 items-center justify-center rounded-full bg-text-muted/25 px-1 text-[0.62rem] font-bold leading-none text-text-muted"
-                        title={`${c.unread_count} 条未读（已屏蔽，不计角标）`}>
+                        title={c.is_muted ? `${c.unread_count} 条未读（已屏蔽，不计角标）` : `${c.unread_count} 条群聊未读`}>
                         {c.unread_count > 99 ? "99+" : c.unread_count}
                       </span>
                     ) : (
-                      <span className="flex h-4 min-w-4 shrink-0 items-center justify-center rounded-full bg-red-500 px-1 text-[0.62rem] font-bold leading-none text-white">
+                      <span className="flex h-5 min-w-5 shrink-0 items-center justify-center rounded-full bg-red-500 px-1.5 text-[0.68rem] font-bold leading-none text-white shadow-[0_0_0_2px_rgba(239,68,68,0.25)]"
+                        title={`${c.unread_count} 条个人消息未读`}>
                         {c.unread_count > 99 ? "99+" : c.unread_count}
                       </span>
                     ))}

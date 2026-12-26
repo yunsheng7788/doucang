@@ -283,7 +283,7 @@ function OverviewPanel({ user }: { user: UserInfo }) {
     { label: "获赞", value: pick("total_favorited", "favorited_count", "digg_count") || user.total_favorited || 0 },
     { label: "关注", value: pick("following_count") || user.following_count || 0 },
     { label: "粉丝", value: pick("follower_count") || user.follower_count || 0 },
-    { label: "作品", value: pick("aweme_count", "work_count") || user.aweme_count || 0 },
+    { label: "作品", value: user.aweme_count || pick("aweme_count", "work_count") || 0 }, // 与主页顶部同一口径（profile/other公开作品数），不用self的含私密总数
     { label: "喜欢", value: pick("favoriting_count", "liked_count") || user.favoriting_count || 0 },
   ];
   // 后端没给排行时，用已加载作品按点赞排序兜底

@@ -508,118 +508,181 @@ class Api:
         return {"success": True,
                 "message": f"验证窗口已关闭，正在自动重试搜索（{diag}）"}
 
-    def _ensure_search_window(self, keyword=""):
-        """复用隐藏搜索窗口：首次打开抖音搜索页、注入已保存登录
-        Cookie（含 sessionid，v1.4.4 修复：此前同源窗口不注入、
-        且注入名单连 sessionid 都跳过，窗口匿名 fetch 必然
-        status_code=2483 请先登录，结果还被当空结果吞掉）。"""
-        if self._search_window is not None and self._search_window_ready:
-            return self._search_window, ""
-        import urllib.parse as _up
-        kw = _up.quote(str(keyword or "抖音"))
-        win = webview.create_window(
-            "抖藏搜索通道", f"https://www.douyin.com/search/{kw}?type=general",
-            width=1100, height=780, hidden=True)
-        self._search_window = win
-        loaded = threading.Event()
+    def _native_cookie_names(self, win):
+        """原生 get_cookies 能看到 HttpOnly 的 sessionid；
+        document.cookie 看不到（v1.4.4 诊断 hasSession=false
+        是假阴性，不能据此判断未登录）。只返回键名不回传值。"""
+        names = set()
         try:
-            win.events.loaded += lambda: loaded.set()
+            for c in win.get_cookies() or []:
+                for name in c.keys():
+                    names.add(name)
         except Exception:
             pass
-        if not loaded.wait(15):
-            # loaded 事件可能在挂载前已触发：用 evaluate_js 探活
-            try:
-                if win.evaluate_js("document.readyState") not in (
-                        "interactive", "complete"):
-                    return None, "搜索窗口页面加载超时"
-            except Exception as e:
-                return None, f"搜索窗口无响应：{type(e).__name__}"
-        # 注入登录态后刷新，让页面以登录态重跑 secsdk
+        return names
+
+    def _page_state(self, win):
         try:
-            cfg = server.get_config()
-            cookie = server.current_cookie(cfg)
+            raw = win.evaluate_js(
+                "JSON.stringify({href: location.href,"
+                " ready: document.readyState, title: document.title,"
+                " bodyLen: document.body ? document.body.innerText.length : 0})")
+            return json.loads(raw) if isinstance(raw, str) else {}
         except Exception:
-            cookie = ""
-        js = _cookie_inject_js(cookie, include_session=True)
-        injected = bool(js)
-        if js:
+            return {}
+
+    def _wait_page_ready(self, win, timeout=25):
+        """等页面真加载完再 fetch（v1.4.5：v1.4.4 注入后固定睡
+        3 秒就 fetch，Gao 实测 title 为空=页面还没加载完，
+        secsdk 未就绪，fetch 挂满 20 秒超时）。
+        readyState=complete 且 title 非空才算就绪；超时返回最后状态。"""
+        deadline = time.time() + timeout
+        state = {}
+        while time.time() < deadline:
+            state = self._page_state(win)
+            if state.get("ready") == "complete" and state.get("title"):
+                # secsdk 在 load 后异步初始化，再留 1.5 秒
+                time.sleep(1.5)
+                return True, self._page_state(win) or state
+            time.sleep(0.5)
+        return False, state
+
+    def _ensure_search_window(self, keyword="", force_reload=False):
+        """复用隐藏搜索窗口（v1.4.5 重做就绪判定）：
+        profile 已有 sessionid（原生 Cookie 判定）就不注入不刷新，
+        直接等页面就绪；没有才 JS 注入后刷新并等加载完成。"""
+        if self._search_window is not None and self._search_window_ready \
+                and not force_reload:
+            win = self._search_window
+            ok, state = self._wait_page_ready(win, timeout=10)
+            if ok:
+                names = self._native_cookie_names(win)
+                return win, (f"复用窗口 原生sessionid="
+                             f"{'有' if 'sessionid' in names else '无'} "
+                             f"页面={json.dumps(state, ensure_ascii=False)}")
+            force_reload = True
+        import urllib.parse as _up
+        kw = _up.quote(str(keyword or "抖音"))
+        win = self._search_window
+        if win is None:
+            win = webview.create_window(
+                "抖藏搜索通道",
+                f"https://www.douyin.com/search/{kw}?type=general",
+                width=1100, height=780, hidden=True)
+            self._search_window = win
+            ok, state = self._wait_page_ready(win, timeout=25)
+            if not ok:
+                return None, (f"搜索窗口页面加载未就绪25秒 "
+                              f"页面={json.dumps(state, ensure_ascii=False)}")
+        names = self._native_cookie_names(win)
+        injected = False
+        if "sessionid" not in names or force_reload:
             try:
-                win.evaluate_js(js)
+                cfg = server.get_config()
+                cookie = server.current_cookie(cfg)
+            except Exception:
+                cookie = ""
+            js = _cookie_inject_js(cookie, include_session=True)
+            if js:
+                try:
+                    win.evaluate_js(js)
+                    injected = True
+                except Exception:
+                    pass
+            try:
                 win.evaluate_js("location.reload(); 'reloading'")
-                time.sleep(3.0)
             except Exception:
                 pass
+            ok, state = self._wait_page_ready(win, timeout=25)
+            if not ok:
+                self._search_window_ready = False
+                return None, (f"注入后刷新页面未就绪25秒 注入="
+                              f"{'有' if injected else '无Cookie'} "
+                              f"页面={json.dumps(state, ensure_ascii=False)}")
+            names = self._native_cookie_names(win)
         else:
-            time.sleep(2.0)
-        # 探活登录态：页面里能读到 sessionid 或有头像即已登录
-        try:
-            state = win.evaluate_js(
-                "JSON.stringify({href: location.href,"
-                " hasSession: document.cookie.includes('sessionid='),"
-                " title: document.title})")
-        except Exception as e:
-            return None, f"搜索窗口探活失败：{type(e).__name__}"
+            ok, state = self._wait_page_ready(win, timeout=15)
+            if not ok:
+                self._search_window_ready = False
+                return None, (f"搜索窗口页面未就绪 "
+                              f"页面={json.dumps(state, ensure_ascii=False)}")
         self._search_window_ready = True
-        return win, f"注入={'有' if injected else '无Cookie'} 页面={state}"
+        return win, (f"注入={'有' if injected else '免注入(profile已有)'} "
+                     f"原生sessionid={'有' if 'sessionid' in names else '无'} "
+                     f"页面={json.dumps(state, ensure_ascii=False)}")
+
+    def _webview_fetch_once(self, win, path, params, timeout=15):
+        """单次同源 fetch：JS 侧 AbortController 限时，挂死也能
+        返回错误而不是等满轮询。返回 (data|None, 错误说明)。"""
+        import urllib.parse as _up
+        query = _up.urlencode(params or {})
+        js = (
+            "window.__dc_search = null;"
+            "(() => { const ctl = new AbortController();"
+            f" setTimeout(() => ctl.abort(), {int(timeout * 1000)});"
+            " fetch(%s, {credentials: 'include', signal: ctl.signal,"
+            " headers: {'Accept': 'application/json'}})"
+            ".then(r => r.text())"
+            ".then(t => { window.__dc_search = t; })"
+            ".catch(e => { window.__dc_search = "
+            "JSON.stringify({__dc_error: String(e)}); }); })();"
+            "'started'" % json.dumps(f"{path}?{query}"))
+        win.evaluate_js(js)
+        deadline = time.time() + timeout + 5
+        while time.time() < deadline:
+            time.sleep(0.4)
+            try:
+                raw = win.evaluate_js("window.__dc_search")
+            except Exception:
+                continue
+            if raw:
+                try:
+                    data = json.loads(raw)
+                except Exception:
+                    return None, "同源fetch返回非JSON"
+                if isinstance(data, dict) and "__dc_error" in data:
+                    return None, f"同源fetch异常 {data['__dc_error']}"
+                return data, ""
+        return None, f"同源fetch超时{timeout}秒"
 
     def search_via_webview(self, path, params, keyword=""):
-        """WebView 同源 fetch 搜索（v1.4.4 重做）：复用已注入登录态
-        的隐藏窗口，在抖音页面上下文 fetch，secsdk 自动签名。
-        失败返回 {'__dc_diag': 原因}，不再静默 None 无从诊断。"""
+        """WebView 同源 fetch 搜索（v1.4.5）：等页面就绪后 fetch，
+        失败强制刷新窗口重试一次；诊断保留原生 sessionid 有无+
+        页面状态。失败返回 {'__dc_diag': 原因}。"""
         if webview is None:
             return {"__dc_diag": "pywebview 不可用"}
-        import urllib.parse as _up
-        try:
-            win, diag = self._ensure_search_window(keyword)
-            if win is None:
+        errors = []
+        for attempt in range(2):
+            try:
+                win, diag = self._ensure_search_window(
+                    keyword, force_reload=bool(attempt))
+                if win is None:
+                    errors.append(diag)
+                    continue
+                data, err = self._webview_fetch_once(win, path, params)
+                if data is None:
+                    errors.append(f"{err}（{diag}）")
+                    self._search_window_ready = False
+                    continue
+                if isinstance(data, dict):
+                    data["__dc_diag"] = diag
+                try:
+                    jar = {}
+                    for c in win.get_cookies() or []:
+                        for name, morsel in c.items():
+                            jar[name] = morsel.value
+                    if jar:
+                        server.merge_verify_cookies(
+                            "; ".join(f"{k}={v}" for k, v in jar.items() if v))
+                except Exception:
+                    pass
+                return data
+            except Exception as e:
+                errors.append(f"同源通道异常 {type(e).__name__}: {e}")
                 self._search_window = None
                 self._search_window_ready = False
-                return {"__dc_diag": diag}
-            query = _up.urlencode(params or {})
-            js = (
-                "window.__dc_search = null;"
-                "fetch(%s, {credentials: 'include', headers: "
-                "{'Accept': 'application/json'}})"
-                ".then(r => r.text())"
-                ".then(t => { window.__dc_search = t; })"
-                ".catch(e => { window.__dc_search = "
-                "JSON.stringify({__dc_error: String(e)}); });"
-                "'started'" % json.dumps(f"{path}?{query}"))
-            win.evaluate_js(js)
-            deadline = time.time() + 20
-            while time.time() < deadline:
-                time.sleep(0.4)
-                try:
-                    raw = win.evaluate_js("window.__dc_search")
-                except Exception:
-                    continue
-                if raw:
-                    try:
-                        data = json.loads(raw)
-                    except Exception:
-                        return {"__dc_diag": f"同源fetch返回非JSON（{diag}）"}
-                    if isinstance(data, dict) and "__dc_error" in data:
-                        return {"__dc_diag":
-                                f"同源fetch异常 {data['__dc_error']}（{diag}）"}
-                    if isinstance(data, dict):
-                        data["__dc_diag"] = diag
-                    try:
-                        jar = {}
-                        for c in win.get_cookies() or []:
-                            for name, morsel in c.items():
-                                jar[name] = morsel.value
-                        if jar:
-                            server.merge_verify_cookies(
-                                "; ".join(f"{k}={v}" for k, v in jar.items() if v))
-                    except Exception:
-                        pass
-                    return data
-            self._search_window_ready = False
-            return {"__dc_diag": f"同源fetch超时20秒（{diag}）"}
-        except Exception as e:
-            self._search_window = None
-            self._search_window_ready = False
-            return {"__dc_diag": f"同源通道异常 {type(e).__name__}: {e}"}
+        return {"__dc_diag": "；重试后仍失败：".join(errors)
+                if len(errors) > 1 else (errors[0] if errors else "同源失败")}
 
     def cancel_search_verify(self):
         self._verify_cancelled = True

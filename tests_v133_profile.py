@@ -97,7 +97,7 @@ def fake_api_get_ok(path, params, cookie, **kw):
 
 
 srv.api_get = fake_api_get_ok
-srv._resp_cache.clear()
+srv._resp_cache.clear(); getattr(srv,'_user_videos_stale',{}).clear()
 r = srv.fetch_user_videos("SEC_SELF", "sessionid=x", "0", 18)
 path, params, kw = calls[-1]
 check("作品接口走 aweme/post 且返回作品/游标/has_more",
@@ -108,7 +108,7 @@ check("作品接口 Referer=主页、带 XHR 头、from_user_page=0",
       and kw.get("extra_headers", {}).get("sec-fetch-site") == "same-origin"
       and params["from_user_page"] == "0")
 
-srv._resp_cache.clear()
+srv._resp_cache.clear(); getattr(srv,'_user_videos_stale',{}).clear()
 srv.fetch_user_detail("SEC_SELF", "sessionid=x")
 path, params, kw = calls[-1]
 check("资料接口参数补齐（source/personal_center_strategy/land_to）+主页 Referer",
@@ -119,7 +119,7 @@ check("资料接口参数补齐（source/personal_center_strategy/land_to）+主
       and params["land_to"] == "1"
       and kw.get("referer") == "https://www.douyin.com/user/SEC_SELF")
 
-srv._resp_cache.clear()
+srv._resp_cache.clear(); getattr(srv,'_user_videos_stale',{}).clear()
 srv.fetch_list("liked", "sessionid=x", "SEC_SELF", "0", 18)
 path, params, kw = calls[-1]
 check("喜欢 tab 参数+Referer showTab=like",
@@ -136,7 +136,7 @@ def fake_api_request_ok(path, params, cookie, **kw):
 
 
 srv.api_request = fake_api_request_ok
-srv._resp_cache.clear()
+srv._resp_cache.clear(); getattr(srv,'_user_videos_stale',{}).clear()
 srv.fetch_list("collected", "sessionid=x", "SEC_SELF", "0", 18)
 path, params, kw = calls[-1]
 check("收藏 tab POST listcollection+Referer favorite_collection+XHR 头",
@@ -162,7 +162,7 @@ for name, fn, want in (
         ("收藏列表",
          lambda: srv.fetch_list("collected", "c", "SEC_SELF", "0", 18),
          ("主页收藏列表", "/aweme/v1/web/aweme/listcollection/", "444"))):
-    srv._resp_cache.clear()
+    srv._resp_cache.clear(); getattr(srv,'_user_videos_stale',{}).clear()
     try:
         fn()
         check(f"{name} 444 错误透传具体子接口名", False, "未抛错")
@@ -172,7 +172,7 @@ for name, fn, want in (
 
 srv.api_get, srv.api_request = orig_api_get, orig_api_request
 srv.get_config, srv.current_sec_uid = orig_get_config, orig_current_sec
-srv._resp_cache.clear()
+srv._resp_cache.clear(); getattr(srv,'_user_videos_stale',{}).clear()
 
 # ============================================================ 概览降级
 def make_overview_srv(works_exc=None, self_exc=None):

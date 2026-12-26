@@ -1260,7 +1260,7 @@ def webview_search(path, params, keyword=""):
     if fn is None:
         _last_webview_diag = "未注册（非桌面版或桌面通道未启动）"
         return None
-    if not _webview_search_lock.acquire(timeout=30):
+    if not _webview_search_lock.acquire(timeout=60):
         _last_webview_diag = "忙（上一次同源搜索未结束）"
         return None
     try:
@@ -1542,9 +1542,12 @@ def fetch_search_user(keyword, cookie):
     params, headers = _search_user_params(keyword, cookie)
     # v1.4.4 桌面优先同源：后端裸请求在 Gao 机器上必被 verify_check，
     # 先走已注入登录态的 WebView 同源 fetch，失败再后端兜底+诊断
+    _wv_tried = False
     if webview_available():
-        wv = webview_search("/aweme/v1/web/discover/search/",
-                            {**_base_params(cookie), **params}, keyword)
+        _wv_tried = True
+        wv = webview_search(
+            "/aweme/v1/web/discover/search/",
+            {**_base_params(cookie), **params}, keyword)
         if wv is not None:
             wusers = _extract_search_users(wv)
             if wusers:
@@ -1569,8 +1572,9 @@ def fetch_search_user(keyword, cookie):
             # v1.4.3：先走 WebView 同源 fetch（页面 secsdk 动态签名，
             # 验证窗内能搜就是这条链），成功直接出结果，不再让用户
             # 反复验证；失败才抛 need_verify 开验证窗口。
-            wv = webview_search("/aweme/v1/web/discover/search/",
-                                {**_base_params(cookie), **params}, keyword)
+            wv = None if _wv_tried else webview_search(
+                "/aweme/v1/web/discover/search/",
+                {**_base_params(cookie), **params}, keyword)
             if wv is not None:
                 wusers = _extract_search_users(wv)
                 if wusers:
@@ -1586,8 +1590,9 @@ def fetch_search_user(keyword, cookie):
         errors.append(f"用户搜索接口返回 0 位用户（{detail}）")
     except SearchVerifyRequired:
         # 冷却期被 gate 拦下时也试 WebView 同源通道
-        wv = webview_search("/aweme/v1/web/discover/search/",
-                            {**_base_params(cookie), **params}, keyword)
+        wv = None if _wv_tried else webview_search(
+            "/aweme/v1/web/discover/search/",
+            {**_base_params(cookie), **params}, keyword)
         if wv is not None:
             wusers = _extract_search_users(wv)
             if wusers:
@@ -1753,7 +1758,8 @@ def fetch_user_detail(sec_uid, cookie):
 # 全部失败才抛错（概览层已隔离 works_error，不拖垮其他数据）。
 # 间隔/退避做成模块变量，测试可置 0。
 _PROFILE_MIN_INTERVAL = 0.12  # v1.4.4: 0.35 串行化 200 作者=70秒
-_PROFILE_RETRY_DELAYS = (1.2, 2.5)
+_PROFILE_RETRY_DELAYS = (1.5, 4.0)  # v1.4.5 444退避拉长
+_user_videos_stale = {}  # (sec,cursor,count)->上次成功结果，444兜底
 _profile_gate_lock = threading.Lock()
 _profile_last_at = [0.0]
 
@@ -1827,14 +1833,20 @@ def fetch_user_videos(sec_uid, cookie, cursor="0", count=20):
             # 只对风控类错误换参数重试；登录失效/参数错误重试无意义
             if attempt + 1 < len(variants) and _is_profile_retryable(e):
                 continue
-            raise _profile_api_error(
-                "主页作品列表", "/aweme/v1/web/aweme/post/", e) from e
+            break
         items = summarize_list(data.get("aweme_list"))
-        return _cache_put(cache_key, {
-            "items": items,
-            "cursor": str(data.get("max_cursor") or "0"),
-            "has_more": bool(data.get("has_more")),
-            "retry_count": attempt}, 60)
+        result = {"items": items,
+                  "cursor": str(data.get("max_cursor") or "0"),
+                  "has_more": bool(data.get("has_more")),
+                  "retry_count": attempt}
+        _user_videos_stale[cache_key] = result
+        return _cache_put(cache_key, result, 60)
+    # v1.4.5：444 等风控重试全失败时用上次成功数据兜底并标注 stale，
+    # 不再整块报错排行空白；从未成功过才抛错
+    stale = _user_videos_stale.get(cache_key)
+    if stale is not None and _is_profile_retryable(last_error):
+        return {**stale, "stale": True,
+                "stale_error": str(last_error or "")}
     raise _profile_api_error("主页作品列表", "/aweme/v1/web/aweme/post/",
                              last_error or ValueError("未知错误"))
 
@@ -2400,7 +2412,7 @@ def remove_failed(aweme_id):
 
 
 # ---------- better-douyin 界面契约（contracts.ts 形状） ----------
-APP_VERSION = "1.4.4"
+APP_VERSION = "1.4.5"
 
 def _is_desktop_backend():
     return os.environ.get("DOUCANG_DESKTOP") == "1" or bool(getattr(sys, "frozen", False))

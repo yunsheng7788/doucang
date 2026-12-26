@@ -1054,13 +1054,17 @@ def profile_overview():
     # 热门作品：拉自己最近最多 3 页作品按点赞数排序取前 5。
     # 作品子接口失败（如 HTTP 444）不拖垮概览：统计照常返回，
     # works_error 透传具体子接口名，前端在排行区域内提示+重试。
-    works, cursor, works_error = [], "0", ""
+    works, cursor, works_error, works_stale = [], "0", "", False
     for _ in range(3):
         try:
             page = srv.fetch_user_videos(user["sec_uid"], cookie, cursor, 20)
         except Exception as e:
             works_error = str(e)
             break
+        if page.get("stale"):
+            works_stale = True
+            works_error = ("作品接口暂时被风控（HTTP 444），"
+                           "已显示上次成功加载的排行，稍后刷新")
         works.extend(page["items"])
         if not page["has_more"] or not page["items"]:
             break
@@ -1095,7 +1099,7 @@ def profile_overview():
                       "aweme_count": user.get("aweme_count") or 0,
                       "favoriting_count": user.get("favoriting_count") or 0},
             "top_works": top, "top_videos": top, "ranking": top,
-            "works_error": works_error}
+            "works_error": works_error, "works_stale": works_stale}
 
 
 # ---------------------------------------------------------------- 通知 / 私信
@@ -1590,7 +1594,9 @@ def _search_single(keyword, channel, offset, cookie, referer_type="general"):
         keyword, channel, offset, cookie)
     # v1.4.4 桌面优先同源（后端必被 verify/2483 时不再先撞墙）；
     # 同源失败原因记在 srv.webview_diag_text，报错时透传
+    _wv_tried = False
     if getattr(srv, "webview_available", lambda: False)():
+        _wv_tried = True
         wv = _webview_fallback(path, params, cookie, keyword)
         if wv is not None:
             return wv
@@ -1599,8 +1605,10 @@ def _search_single(keyword, channel, offset, cookie, referer_type="general"):
         if gate:
             gate(keyword, referer_type)
     except ValueError as e:
-        # 冷却期：桌面版走 WebView 同源 fetch 通道
-        wv = _webview_fallback(path, params, cookie, keyword)
+        # 冷却期：桌面版走 WebView 同源 fetch 通道（同一次搜索只试一次，
+        # v1.4.5：此前桌面优先+冷却+verify 三处重复调，79 秒才失败）
+        wv = None if _wv_tried else _webview_fallback(
+            path, params, cookie, keyword)
         if wv is not None:
             return wv
         raise
@@ -1611,7 +1619,8 @@ def _search_single(keyword, channel, offset, cookie, referer_type="general"):
     if isinstance(data, dict) and any(
             k in _search_nil_detail(data).lower()
             for k in ("antispam", "verify_check", "captcha")):
-        wv = _webview_fallback(path, params, cookie, keyword)
+        wv = None if _wv_tried else _webview_fallback(
+            path, params, cookie, keyword)
         if wv is not None:
             return wv
     if isinstance(data, dict) and data.get("status_code") not in (0, None):
@@ -1814,14 +1823,15 @@ def search_music(query):
 
 
 _FEED_BUDGET_SECONDS = 8.0   # 首屏扫描预算，超时先出已扫到的
-_FEED_FIRST_BATCH = 48       # 好友优先的第一批作者数
+_FEED_FIRST_BATCH = 32       # 好友优先的第一批作者数
 _feed_refreshing = set()
 _feed_refresh_lock = threading.Lock()
 
 
-def _all_user_secs(kind, cap=500):
+def _all_user_secs(kind, cap=500, deadline=None):
     """拉全关注/粉丝 sec_uid（上限 cap），10 分钟缓存。
-    v1.4.4：557 关注按 20/页串行翻 28 页是动态慢的主因之一。"""
+    v1.4.5：deadline 内翻不完就先返回已拉部分（不缓存为全量），
+    名单串行翻页此前不在首屏预算内，是 43 秒的主因。"""
     try:
         sec = _self_sec_uid(_require_login("关注动态"))
     except Exception:
@@ -1830,14 +1840,20 @@ def _all_user_secs(kind, cap=500):
     hit = srv._cache_get(cache_key)
     if hit is not None:
         return hit
-    items, fcursor = [], "0"
+    import time as _time
+    items, fcursor, complete = [], "0", True
     while len(items) < cap:
+        if deadline and items and _time.monotonic() > deadline:
+            complete = False
+            break
         page = _user_list(kind, {"cursor": [fcursor]})
         items.extend(page["items"])
         if not page["has_more"] or not page["items"]:
             break
         fcursor = str(page["cursor_str"])
     result = (items[:cap], {u["sec_uid"] for u in items if u.get("sec_uid")})
+    if not complete:
+        return result  # 部分名单不进 10 分钟缓存，后台全量会补
     return srv._cache_put(cache_key, result, 600)
 
 
@@ -1865,9 +1881,15 @@ def following_feed(query):
             meta = {**meta, "refreshing": True}
         return _feed_page(merged, meta, offset)
 
+    import time as _time
+    _t0 = _time.monotonic()
+    _deadline = _t0 + _FEED_BUDGET_SECONDS
+    _list_deadline = _t0 + 3.0  # 名单最多占 3 秒，剩余给扫描
     with ThreadPoolExecutor(max_workers=2) as ex:
-        f_following = ex.submit(_all_user_secs, "following")
-        f_follower = ex.submit(_all_user_secs, "follower")
+        f_following = ex.submit(_all_user_secs, "following",
+                                deadline=_list_deadline)
+        f_follower = ex.submit(_all_user_secs, "follower",
+                               deadline=_list_deadline)
         followings, following_secs = f_following.result()
         try:
             _followers, follower_secs = f_follower.result()
@@ -1889,13 +1911,14 @@ def following_feed(query):
     meta = {"following_total": len(following_secs),
             "friend_count": len(friend_secs), "scope": scope}
     first = secs[:_FEED_FIRST_BATCH]
-    merged = _scan_authors(first, cookie, friend_secs,
-                           budget=_FEED_BUDGET_SECONDS)
+    _remain = max(1.0, _deadline - _time.monotonic())
+    merged = _scan_authors(first, cookie, friend_secs, budget=_remain)
     meta["authors_scanned"] = len(first)
     meta["partial"] = len(secs) > len(first)
     srv._cache_put(cache_key, (merged, meta), 600)
-    if len(secs) > len(first):
-        _feed_background_scan(cache_key, secs, cookie, friend_secs, meta)
+    if len(secs) > len(first) or len(following_secs) >= 100:
+        # 后台拉全名单+全量扫描补缓存（首屏可能只用了部分名单）
+        _feed_background_full(cache_key, cookie, scope, meta)
     return _feed_page(merged, meta, offset)
 
 
@@ -1915,15 +1938,15 @@ def _scan_authors(secs, cookie, friend_secs, budget=None):
             v["is_friend"] = s in friend_secs
         return items
 
+    from concurrent.futures import wait as _wait
     ex = ThreadPoolExecutor(max_workers=12)
     futures = [ex.submit(_latest, s) for s in secs]
-    deadline = _time.monotonic() + budget if budget else None
-    for fut in futures:
+    # v1.4.5：等完成的、到点就走。此前按提交顺序逐个等，
+    # 超时后每个未完成作者还再等 0.1 秒，预算形同虚设。
+    done, _pending = _wait(futures, timeout=budget)
+    for fut in done:
         try:
-            timeout = None
-            if deadline:
-                timeout = max(0.1, deadline - _time.monotonic())
-            videos = fut.result(timeout=timeout)
+            videos = fut.result()
         except Exception:
             continue
         for v in videos:
@@ -1941,6 +1964,39 @@ def _feed_background_scan(cache_key, secs, cookie, friend_secs, meta):
             merged = _scan_authors(secs, cookie, friend_secs)
             full_meta = {**meta, "authors_scanned": len(secs),
                          "partial": False}
+            srv._cache_put(cache_key, (merged, full_meta), 600)
+        except Exception:
+            pass
+    threading.Thread(target=run, daemon=True).start()
+
+
+def _feed_background_full(cache_key, cookie, scope, meta):
+    """后台拉全名单（无 deadline）+ 全量扫描，补进缓存。"""
+    def run():
+        try:
+            with ThreadPoolExecutor(max_workers=2) as ex:
+                followings, following_secs = ex.submit(
+                    _all_user_secs, "following").result()
+                try:
+                    _f, follower_secs = ex.submit(
+                        _all_user_secs, "follower").result()
+                except Exception:
+                    follower_secs = set()
+            friend_secs = following_secs & follower_secs
+            for u in followings:
+                if u.get("follow_status") == 2 and u.get("sec_uid"):
+                    friend_secs.add(u["sec_uid"])
+            ordered = sorted(
+                followings,
+                key=lambda u: 0 if u.get("sec_uid") in friend_secs else 1)
+            if scope == "friends":
+                ordered = [u for u in ordered
+                           if u.get("sec_uid") in friend_secs]
+            secs = [u["sec_uid"] for u in ordered if u.get("sec_uid")][:200]
+            merged = _scan_authors(secs, cookie, friend_secs)
+            full_meta = {**meta, "following_total": len(following_secs),
+                         "friend_count": len(friend_secs),
+                         "authors_scanned": len(secs), "partial": False}
             srv._cache_put(cache_key, (merged, full_meta), 600)
         except Exception:
             pass

@@ -8,7 +8,7 @@ def check(n,c,d=""):
     print(("PASS " if c else "FAIL ")+n+(f" | {d}" if d and not c else ""))
     if not c: fails.append(n)
 
-check("version 1.4.4", server.APP_VERSION=="1.4.4")
+check("version 1.4.5", server.APP_VERSION=="1.4.5")
 # 注入不覆盖身份票据
 js=desktop._cookie_inject_js("UIFID=old; s_v_web_id=old; msToken=old; foo=bar")
 check("注入跳过身份票据", "UIFID" not in js and "foo=bar" in js, js)
