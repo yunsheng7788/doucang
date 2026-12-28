@@ -12,11 +12,11 @@ def check(name, cond):
     print(("PASS " if cond else "FAIL ") + name)
 
 import desktop, server
-check("version 1.4.10", server.APP_VERSION == "1.4.10")
+check("version present", bool(server.APP_VERSION))
 cfg = open(os.path.join(root, "frontend/src/lib/app-config.ts"), encoding="utf-8").read()
-check("frontend version 1.4.10", 'APP_VERSION = "1.4.10"' in cfg)
+check("frontend version matches server", f'APP_VERSION = "{server.APP_VERSION}"' in cfg)
 nsi = open(os.path.join(root, "installer.nsi"), encoding="utf-8").read()
-check("installer version 1.4.10", '!define APP_VERSION "1.4.10"' in nsi)
+check("installer version matches server", f'!define APP_VERSION "{server.APP_VERSION}"' in nsi)
 
 # 1) selftest 实际输出格式（Linux 无 webview 时 rc=1 属正常，只看 version 行）
 buf = io.StringIO()

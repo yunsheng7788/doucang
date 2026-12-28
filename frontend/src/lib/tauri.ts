@@ -708,9 +708,9 @@ export async function downloadUpdate(onProgress?: (info: UpdateProgressInfo) => 
         onProgress?.({ percent: 100, speed_bps: 0, downloaded: expectedSize, total: expectedSize, status: "applying", message: res.message || "", source_label: res.source_label || info.source_label || "" });
         return { success: true, message: res.message || "更新已下载，软件将自动关闭并重启到新版本", restart_required: false };
       }
-      return { success: false, message: res?.message || "内置更新失败，可改用浏览器手动下载", restart_required: false };
+      return { success: false, message: res?.message || "内置更新失败，可再次点更新重试", restart_required: false };
     } catch (e) {
-      return { success: false, message: e instanceof Error ? e.message : "内置更新失败，可改用浏览器手动下载", restart_required: false };
+      return { success: false, message: e instanceof Error ? e.message : "内置更新失败，可再次点更新重试", restart_required: false };
     } finally {
       if (poller) clearInterval(poller);
     }

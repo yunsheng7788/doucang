@@ -574,16 +574,8 @@ def _aweme_bgm_candidates(aweme, is_image_post=False):
     前端按候选链逐个重试。"""
     music = aweme.get("music") or {}
     out = []
-    # v1.4.7 music.play_url.uri 是音乐资源 id，拼官方 play 接口作首选
-    # （CDN 直链签名易过期 403，play 接口每次 302 到新鲜地址）
-    for _k in ("play_url","play_addr","audio_url"):
-        _node=music.get(_k)
-        if isinstance(_node,dict) and _node.get("uri"):
-            _u="https://www.douyin.com/aweme/v1/play/music/?music_id="+str(music.get("id") or music.get("mid") or _node["uri"])
-            if _u not in out: out.append(_u)
-    if music.get("id") or music.get("mid"):
-        _u="https://www.douyin.com/aweme/v1/play/music/?music_id="+str(music.get("id") or music.get("mid"))
-        if _u not in out: out.append(_u)
+    # v1.4.11 删除臆测的 /aweme/v1/play/music/ 候选（实测全灭，
+    # 返回非音频污染候选链）；新鲜地址走 music/detail 同源接口。
     for key in ("play_url", "play_url_lowbr", "play_addr", "audio_url",
                 "audio_addr", "url", "download_url"):
         for u in _url_list_all(music.get(key)):
@@ -601,6 +593,60 @@ def _aweme_bgm_candidates(aweme, is_image_post=False):
 def _aweme_bgm_url(aweme, is_image_post=False):
     cands = _aweme_bgm_candidates(aweme, is_image_post)
     return cands[0] if cands else ""
+
+def _music_id_of(music):
+    music = music or {}
+    for k in ("id", "mid", "music_id"):
+        if music.get(k):
+            return str(music[k])
+    return ""
+
+def _bgm_candidates_from_music_detail(data):
+    """music/detail 响应形态多变：递归找 music 节点取候选。"""
+    out = []
+    def walk(node, depth=0):
+        if depth > 6 or not isinstance(node, dict):
+            return
+        if any(k in node for k in ("play_url", "play_addr", "audio_url")):
+            for u in _aweme_bgm_candidates({"music": node}):
+                if u not in out:
+                    out.append(u)
+        for v in node.values():
+            if isinstance(v, dict):
+                walk(v, depth + 1)
+            elif isinstance(v, list):
+                for it in v[:20]:
+                    walk(it, depth + 1)
+    walk(data or {})
+    return out
+
+def _probe_bgm_candidates(cands, cookie=""):
+    """服务端逐个 Range 探活，只把真返回音频/视频流的排前面，
+    前端不再对死地址逐个等 error。返回 (排序后, 诊断列表)。"""
+    good, bad, diag = [], [], []
+    for u in cands[:12]:
+        host = urllib.parse.urlparse(u).hostname or ""
+        ok = False; note = ""
+        for hdrs in ({"User-Agent": UA, "Referer": "https://www.douyin.com/",
+                      "Range": "bytes=0-1", "Accept-Encoding": "identity",
+                      **({"Cookie": cookie} if cookie else {})},
+                     {"User-Agent": UA, "Range": "bytes=0-1",
+                      "Accept-Encoding": "identity"}):
+            try:
+                req = urllib.request.Request(u, headers=hdrs)
+                with urllib.request.urlopen(req, timeout=8) as r:
+                    ctype = (r.headers.get("Content-Type") or "").lower()
+                    r.read(2)
+                    if r.status in (200, 206) and not ctype.startswith(
+                            ("text/", "application/json")):
+                        ok = True; note = f"{r.status} {ctype}"
+                        break
+                    note = f"{r.status} {ctype or '无类型'}"
+            except Exception as e:
+                note = f"{type(e).__name__} {getattr(e, 'code', '')}".strip()
+        diag.append(f"{host}:{'通' if ok else '不通'}({note})")
+        (good if ok else bad).append(u)
+    return good + bad, diag
 
 
 def classify_media(aweme, images=None, live_photos=None, cands=None):
@@ -2525,7 +2571,7 @@ def remove_failed(aweme_id):
 
 
 # ---------- better-douyin 界面契约（contracts.ts 形状） ----------
-APP_VERSION = "1.4.10"
+APP_VERSION = "1.4.11"
 
 def _is_desktop_backend():
     return os.environ.get("DOUCANG_DESKTOP") == "1" or bool(getattr(sys, "frozen", False))
@@ -2567,14 +2613,14 @@ def check_latest_release(opener=None):
             except Exception:
                 attempt={}
             # v1.4.7 防闪退循环：同一版本已自检失败过，不再反复弹更新，
-            # 改为提示失败原因+手动下载（设置页手动检查仍可见信息）
+            # 改为提示失败原因（设置页手动检查仍可见信息）
             failed_same=bool(has and attempt.get("version")==latest
                              and attempt.get("status")=="preflight_failed")
             return {"success":True,"has_update":has and not failed_same,"version":latest,
                 "update_failed_same_version":failed_same,
                 "update_failure_detail":attempt.get("detail","") if failed_same else "",
                 "current_version":APP_VERSION,"notes":str(rel.get("body") or ""),
-                "message":(f"v{latest} 上次更新未成功：{attempt.get('detail','')}，可手动下载替换" if failed_same else (f"发现新版本 v{latest}" if has else "已是最新版本")),
+                "message":(f"v{latest} 上次更新未成功：{attempt.get('detail','')}，可在设置里再次点更新重试" if failed_same else (f"发现新版本 v{latest}" if has else "已是最新版本")),
                 "html_url":rel.get("html_url") or "https://github.com/yunsheng7788/doucang/releases/latest",
                 "download_url":(asset or {}).get("browser_download_url") or "",
                 "asset_name":(asset or {}).get("name") or "",
@@ -2728,7 +2774,7 @@ def video_info(item):
         "bgm_candidates": bgm_candidates,
         "cover_url": cover,
         "already_downloaded": item["aweme_id"] in downloaded_aweme_ids(),
-        "music": ({"title": music.get("title") or "", "author": music.get("author") or "",
+        "music": ({"id": _music_id_of(music), "title": music.get("title") or "", "author": music.get("author") or "",
                    "play_url": _first_url(music.get("play_url")) or bgm_url or "",
                    "cover": _first_url(music.get("cover")), "duration": music.get("duration") or 0}
                   if music else None),
@@ -3228,11 +3274,25 @@ class Handler(BaseHTTPRequestHandler):
                 break
             except urllib.error.HTTPError as e:
                 last_http_err = e
-                if e.code not in (403, 404) or _vi == len(variants) - 1:
-                    raise
+                if _vi == len(variants) - 1:
+                    host = urllib.parse.urlparse(url).hostname or ""
+                    self.send_json({"success": False,
+                        "message": f"媒体代理失败：上游 {host} 返回 HTTP {e.code}"}, 502)
+                    return
+            except Exception as e:
+                if _vi == len(variants) - 1:
+                    host = urllib.parse.urlparse(url).hostname or ""
+                    self.send_json({"success": False,
+                        "message": f"媒体代理失败：上游 {host} {type(e).__name__}"}, 502)
+                    return
         try:
             with r:
                 ctype = r.headers.get("Content-Type") or "application/octet-stream"
+                if ctype.lower().startswith(("text/html", "application/json")):
+                    host = urllib.parse.urlparse(url).hostname or ""
+                    self.send_json({"success": False,
+                        "message": f"媒体代理失败：上游 {host} 返回 {ctype} 非媒体"}, 502)
+                    return
                 length = r.headers.get("Content-Length")
                 # 小图片整包读入并缓存（封面/头像），视频仍流式转发不转码
                 if not is_range and ctype.startswith("image/") and \
@@ -3437,27 +3497,40 @@ class Handler(BaseHTTPRequestHandler):
                                        "cursor_str": result["cursor"],
                                        "total_count": len(videos)})
             if path == "/api/app/bgm-refresh":
-                # v1.4.7 BGM 候选全过期时刷新详情重取新地址
+                # v1.4.11 BGM 深查：music/detail 同源取新鲜 mp3 +
+                # 详情候选合并后服务端探活排序，只回真能播的在前
                 aweme_id = (query.get("aweme_id") or [""])[0]
+                music_id = (query.get("music_id") or [""])[0]
                 _ck_cookie = current_cookie(get_config())
                 cands = []
-                # v1.4.10 同源取详情 music：后端详情/CDN 地址被风控过期时，
-                # 已登录窗口 fetch 拿新鲜 music 候选放最前
                 if webview_available():
                     _wv = webview_search(
                         "/aweme/v1/web/aweme/detail/",
                         {**_base_params(_ck_cookie), "aweme_id": aweme_id})
                     _detail = (_wv or {}).get("aweme_detail") or {}
                     if _detail:
+                        music_id = music_id or _music_id_of(
+                            _detail.get("music"))
                         cands = _aweme_bgm_candidates(
                             _detail, bool(_detail.get("images")))
+                    if music_id:
+                        _md = webview_search(
+                            "/aweme/v1/web/music/detail/",
+                            {**_base_params(_ck_cookie),
+                             "music_id": music_id})
+                        for _u in _bgm_candidates_from_music_detail(_md):
+                            if _u not in cands:
+                                cands.insert(0, _u)
                 item = fetch_detail(aweme_id, _ck_cookie)
+                music_id = music_id or str(
+                    (item.get("music") or {}).get("id") or "")
                 for _u in item.get("bgm_candidates") or []:
                     if _u not in cands:
                         cands.append(_u)
+                cands, _diag = _probe_bgm_candidates(cands, _ck_cookie)
                 return self.send_json({"success": True,
                     "bgm_url": cands[0] if cands else (item.get("bgm_url") or ""),
-                    "bgm_candidates": cands})
+                    "bgm_candidates": cands, "bgm_diag": _diag})
             if path == "/api/app/comments":
                 cfg = get_config()
                 result = fetch_comments((query.get("aweme_id") or [""])[0],

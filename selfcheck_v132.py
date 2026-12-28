@@ -64,17 +64,18 @@ def advice_for(error):
     """失败原因 -> 人话建议。"""
     msg = str(error or "")
     low = msg.lower()
+    # verify_check 必须最先判：错误文案常同时含登录/Cookie/2483/参数
+    # 字样，先判登录会误导用户去扫码（v1.4.11 修复）
+    if any(k in low for k in ("antispam", "verify_check", "captcha")) \
+            or "人机" in msg:
+        return ("被抖音人机验证拦下（verify_check，参数没问题、不用重新"
+                "扫码）：到搜索页点「打开验证窗口」完成一次验证后会"
+                "自动重试，再自检；别连续重试加重风控")
     if any(k in msg for k in ("登录", "Cookie", "sec_uid", "sessionid")) \
             or "status_code=8" in msg or "2483" in msg:
         return "未登录或登录已过期：到「设置→账号管理」重新扫码登录后再自检"
     if "参数" in msg or "status_code=5" in msg or "status_code=4" in msg:
         return "接口参数问题（多半是抖音改了参数要求）：复制自检报告发给维护者修"
-    if any(k in low for k in ("antispam", "verify_check", "captcha")) \
-            or "人机" in msg:
-        # 与参数错误明确区分：verify_check 是参数已对、被人机验证拦下
-        return ("被抖音人机验证拦下（verify_check，参数没问题）：到搜索页"
-                "点「打开验证窗口」完成一次验证后会自动重试，再自检；"
-                "别连续重试加重风控")
     if "返回 0" in msg or "search_nil" in low or "未搜到" in msg:
         return ("搜索接口返回 0 条（关键词「抖音」应有结果，疑似搜索参数/解析"
                 "失效或被静默拦截）：复制自检报告发给维护者对照修")
@@ -317,9 +318,17 @@ def run_checks(on_item=None):
     # v1.4.7 搜索用户/视频共用同一同源窗口，必须串行防互相抢占超时
     import threading
     _search_lock = threading.Lock()
+    _search_aborted = set()  # 前一项搜索超时后，后一项不再排队等锁
     def run_guarded(i,k,n,f):
         if k in ("search_user","search_video"):
             with _search_lock:
+                if k in _search_aborted:
+                    starts[i] = time.time()
+                    return {"key": k, "name": n, "ok": False, "detail": "",
+                            "error": "同源搜索通道前一项已超时，本项跳过"
+                                     "（避免占锁拖爆总时长）",
+                            "advice": "到搜索页点「打开验证窗口」完成"
+                                      "验证后单独重试搜索，再自检"}
                 starts.pop(i, None)  # v1.4.8 排队时间不计入单项超时
                 return run_one(i,k,n,f)
         return run_one(i,k,n,f)
@@ -362,6 +371,28 @@ def run_checks(on_item=None):
                         "elapsed_ms": int((time.time() - starts[i]) * 1000)}
                 results[i] = item
                 pending.discard(fut)
+                if key in ("search_user", "search_video"):
+                    # 底层线程仍占锁跑，后一项排队只会拖爆总时长：
+                    # 立即标记跳过，其线程拿到锁后直接返回不执行
+                    for fut2 in list(pending):
+                        i2 = futs[fut2]
+                        k2, n2, _f2 = checks[i2]
+                        if k2 in ("search_user", "search_video") \
+                                and i2 not in starts:
+                            _search_aborted.add(k2)
+                            skip = {"key": k2, "name": n2, "ok": False,
+                                    "detail": "",
+                                    "error": "同源搜索通道前一项已超时，"
+                                             "本项跳过（避免占锁拖爆"
+                                             "总时长）",
+                                    "advice": "到搜索页点「打开验证窗口」"
+                                              "完成验证后单独重试搜索，"
+                                              "再自检",
+                                    "elapsed_ms": 0}
+                            results[i2] = skip
+                            pending.discard(fut2)
+                            if on_item:
+                                on_item(skip)
                 if on_item:
                     on_item(item)
     for fut in pending:  # 总上限到点仍未完成

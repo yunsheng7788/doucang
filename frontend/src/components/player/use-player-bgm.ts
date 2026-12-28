@@ -85,7 +85,7 @@ export function usePlayerBgm({
     if (bgmRefreshedRef.current || !currentVideo?.aweme_id) return false;
     bgmRefreshedRef.current = true;
     try {
-      const resp = await fetch(`/api/app/bgm-refresh?aweme_id=${encodeURIComponent(currentVideo.aweme_id)}`);
+      const resp = await fetch(`/api/app/bgm-refresh?aweme_id=${encodeURIComponent(currentVideo.aweme_id)}&music_id=${encodeURIComponent(currentVideo.music?.id || "")}`);
       const data = await resp.json();
       const urls: string[] = (data?.bgm_candidates?.length ? data.bgm_candidates : [data?.bgm_url]).filter(Boolean);
       if (!urls.length) return false;
@@ -141,7 +141,7 @@ export function usePlayerBgm({
       } else {
         void refreshBgmOnce().then((ok) => {
           if (ok) playBgmRef.current();
-          else setBgmError("BGM 地址全部播不了（CDN 拒绝或已过期），刷新详情后重试");
+          else setBgmError("BGM 地址全部播不了（CDN 拒绝或已过期），已自动刷新仍失败");
         });
       }
     });

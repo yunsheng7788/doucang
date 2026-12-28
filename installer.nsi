@@ -13,7 +13,7 @@ Unicode True
   !define OUT_FILE "DouCang-Setup.exe"
 !endif
 !define APP_NAME "抖藏 DouCang"
-!define APP_VERSION "1.4.10"
+!define APP_VERSION "1.4.11"
 !define PUBLISHER "yunsheng7788"
 !define UNINST_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\DouCang"
 

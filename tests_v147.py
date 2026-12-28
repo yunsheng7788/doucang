@@ -15,7 +15,7 @@ assert "_search_lock" in src
 print("search serial OK")
 import server as srv
 c=srv._aweme_bgm_candidates({"music":{"id":"123","play_url":{"uri":"abc","url_list":["https://x/y.mp3"]}}},True)
-assert c[0].endswith("music_id=123") and "https://x/y.mp3" in c,c
+assert c==["https://x/y.mp3"],c  # v1.4.11 臆测play/music候选已删
 assert "DouCangSingleInstance" in open(os.path.join(os.path.dirname(os.path.abspath(__file__)),"desktop.py")).read()
 print("bgm+single OK")
 _d=open(os.path.join(os.path.dirname(os.path.abspath(__file__)),"desktop.py")).read()

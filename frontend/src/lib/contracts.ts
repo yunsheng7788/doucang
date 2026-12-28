@@ -294,6 +294,7 @@ export interface VideoStatus {
 }
 
 export interface MusicInfo {
+  id?: string;
   title: string;
   author: string;
   play_url: string;

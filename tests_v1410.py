@@ -15,5 +15,5 @@ assert 'def prewarm_search_window' in dsk and '启动预热同源搜索窗' in d
 assert 'prewarm_webview_search' in sc and 'webview_diag_text' in sc  # 预热+超时诊断进报告
 print("prewarm tests OK")
 assert 'prefer_webview=True' in srv and '_via_webview' in srv
-assert '同源取详情 music' in srv
+assert '/aweme/v1/web/music/detail/' in srv  # v1.4.11 BGM 同源取新鲜地址
 print("webview works/bgm tests OK")

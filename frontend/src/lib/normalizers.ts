@@ -689,6 +689,7 @@ export function normalizeVideo(video: unknown): VideoInfo | null {
     cover_url: cover || null,
     music: musicPlayUrl
       ? {
+          id: String(musicSource?.id || musicSource?.mid || musicSource?.music_id || ""),
           title: String(musicSource?.title || source.music_title || ""),
           author: String(musicSource?.author || source.music_author || ""),
           play_url: musicPlayUrl,

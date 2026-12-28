@@ -313,7 +313,7 @@ class Api:
         expected_size/expected_sha256 可选，来自版本接口。"""
         if not getattr(sys, "frozen", False):
             return {"success": False,
-                    "message": "当前不是打包版 exe，无法内置更新，请手动下载替换"}
+                    "message": "当前不是打包版 exe，无法内置更新；请用打包版 DouCang.exe 再点更新"}
         url = str(download_url or "")
         if not url.startswith("https://"):
             return {"success": False, "message": "更新下载地址无效"}
@@ -358,7 +358,7 @@ class Api:
                 pass
             # .part 有意保留：再次点更新会断点续传，不从头下
             return {"success": False,
-                    "message": f"更新下载失败：{e}。可改用浏览器手动下载替换"}
+                    "message": f"更新下载失败：{e}。已保留断点，再次点更新会续传重试"}
         self._set_update_progress(status="applying",
                                   message="校验通过，正在自检新版本…")
         ok, detail = updater_v133.preflight_new_exe(tmp_path, target_version=target_version)
@@ -368,7 +368,7 @@ class Api:
             updater_v133.record_update_attempt(
                 os.path.dirname(exe_path), target_version, "preflight_failed", detail)
             return {"success": False,
-                    "message": f"更新已取消：{detail}。可改用浏览器手动下载替换"}
+                    "message": f"更新已取消：{detail}。当前版本不受影响，可再次点更新重试"}
         updater_v133.record_update_attempt(
             os.path.dirname(exe_path), target_version, "applying", detail)
         self._set_update_progress(status="applying",
@@ -387,7 +387,7 @@ class Api:
                 pass
             return {"success": False,
                     "message": f"更新失败，已保持当前版本：{e}。"
-                               "可改用浏览器手动下载替换"}
+                               "可再次点更新重试"}
         self._set_update_progress(percent=100, status="applying",
                                   message="下载完成，正在重启到新版本…")
 
@@ -542,24 +542,34 @@ class Api:
             raw = win.evaluate_js(
                 "JSON.stringify({href: location.href,"
                 " ready: document.readyState, title: document.title,"
-                " bodyLen: document.body ? document.body.innerText.length : 0})")
+                " bodyLen: document.body ? document.body.innerText.length : 0,"
+                " secsdk: !!(window.byted_acrawler || window.secsdk ||"
+                " document.querySelector('script[src*=\"secsdk\"],script[src*=\"bdms\"]'))})")
             return json.loads(raw) if isinstance(raw, str) else {}
         except Exception:
             return {}
 
     def _wait_page_ready(self, win, timeout=25):
-        """等页面真加载完再 fetch（v1.4.5：v1.4.4 注入后固定睡
-        3 秒就 fetch，Gao 实测 title 为空=页面还没加载完，
-        secsdk 未就绪，fetch 挂满 20 秒超时）。
-        readyState=complete 且 title 非空才算就绪；超时返回最后状态。"""
+        """等页面可用再 fetch（v1.4.11：Gao 实测 ready=complete、
+        bodyLen 数千但 title 恒空，旧判定等满 15 秒必超时。
+        改为不等 title：ready 完成/交互且 (secsdk 存在或正文已渲染)
+        即就绪；无 secsdk 信号时正文渲染后最多再宽限 3 秒装签名钩子，
+        绝不因 title 空卡死。"""
         deadline = time.time() + timeout
         state = {}
+        body_since = None
         while time.time() < deadline:
             state = self._page_state(win)
-            if state.get("ready") == "complete" and state.get("title"):
-                # secsdk 在 load 后异步初始化，再留 1.5 秒
-                time.sleep(1.5)
+            ready = state.get("ready") in ("complete", "interactive")
+            body = int(state.get("bodyLen") or 0)
+            if ready and (state.get("secsdk") or state.get("title")):
+                time.sleep(0.5)
                 return True, self._page_state(win) or state
+            if ready and body > 200:
+                if body_since is None:
+                    body_since = time.time()
+                elif time.time() - body_since >= 3:
+                    return True, state
             time.sleep(0.5)
         return False, state
 
@@ -785,7 +795,7 @@ def main(argv=None):
                 _fatal_message("抖藏更新未完成",
                     "上次内置更新替换失败，已继续使用当前版本。\n"
                     f"原因：{_res.get('error') or '未知'}\n"
-                    "可再次点更新重试，或到 GitHub Releases 手动下载替换。")
+                    "可在设置里再次点更新重试；仍失败把这句原因发维护者。")
         except Exception:
             pass
     os.environ["DOUCANG_DESKTOP"] = "1"
