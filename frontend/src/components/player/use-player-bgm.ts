@@ -50,21 +50,59 @@ export function usePlayerBgm({
   const bgmManuallyPausedRef = useRef(false);
   const bgmRefreshedRef = useRef(false);
   const refreshedCandidatesRef = useRef<string[]>([]);
+  const refreshDiagRef = useRef("");
+  // 代次守卫：切作品/关窗/释放时递增，异步刷新与 play() 回调
+  // 凭代次判断自己是否已过期。旧实现刷新请求在滚轮切走或
+  // 关窗后才返回，会把旧作品的 BGM 地址写进新作品并播出
+  // （串音），关窗后返回还会把音乐重新拉起来（关窗不停）。
+  const bgmGenerationRef = useRef(0);
+  const openRef = useRef(open);
+  openRef.current = open;
+  const awemeIdRef = useRef(currentVideo?.aweme_id || "");
+  awemeIdRef.current = currentVideo?.aweme_id || "";
+  // 同一地址失败时 play() rejection 与 error 事件会先后触发，
+  // 两边都推进候选会一次跳过两个地址；按失败地址去重。
+  const lastFailedSourceRef = useRef("");
+  const candidatesRef = useRef<string[]>([]);
+  candidatesRef.current = bgmProxyCandidates;
+  const proxyUrlRef = useRef(bgmProxyUrl);
+  proxyUrlRef.current = bgmProxyUrl;
+
+  const currentCandidates = useCallback((): string[] => {
+    if (refreshedCandidatesRef.current.length > 0) return refreshedCandidatesRef.current;
+    if (candidatesRef.current.length > 0) return candidatesRef.current;
+    return proxyUrlRef.current ? [proxyUrlRef.current] : [];
+  }, []);
 
   useEffect(() => {
+    // 切作品/换配乐：旧 BGM 立即停并作废在途刷新，不等新
+    // 作品的播放判定 effect（滚轮切换时旧音乐串到新画面）。
+    bgmGenerationRef.current += 1;
+    bgmPlayRequestSeqRef.current += 1;
+    bgmPlayPendingRef.current = false;
     bgmManuallyPausedRef.current = false;
     bgmCandidateIndexRef.current = 0;
     bgmRefreshedRef.current = false;
     refreshedCandidatesRef.current = [];
+    refreshDiagRef.current = "";
+    lastFailedSourceRef.current = "";
+    bgmSourceKeyRef.current = "";
+    const audio = bgmRef.current;
+    if (audio && !audio.paused) audio.pause();
+    setBgmPlaying(false);
     setBgmError("");
-  }, [currentVideo?.aweme_id, musicUrl]);
+  }, [currentVideo?.aweme_id, musicUrl, bgmRef]);
 
   const ensureBgmSource = useCallback(() => {
     const audio = bgmRef.current;
     if (!audio || !bgmProxyUrl) return null;
-    const candidates = refreshedCandidatesRef.current.length > 0 ? refreshedCandidatesRef.current : (bgmProxyCandidates.length > 0 ? bgmProxyCandidates : [bgmProxyUrl]);
+    const candidates = currentCandidates();
+    if (candidates.length === 0) return null;
     const target = candidates[Math.min(bgmCandidateIndexRef.current, candidates.length - 1)];
-    if (bgmSourceKeyRef.current !== target) {
+    // src 被外部释放过（ref 卸载/释放逻辑）时 sourceKey 还记着
+    // 旧目标，只比 key 会误以为已设好、对空元素 play() 必失败
+    // 并把全部候选逐个烧掉。元素实际 src 为空也要重设。
+    if (bgmSourceKeyRef.current !== target || !audio.getAttribute("src")) {
       bgmPlayRequestSeqRef.current += 1;
       bgmPlayPendingRef.current = false;
       bgmSourceKeyRef.current = target;
@@ -77,27 +115,63 @@ export function usePlayerBgm({
     audio.muted = muted || volume === 0;
     applyPlaybackRateToNode(audio, playbackRateRef.current);
     return audio;
-  }, [bgmProxyUrl, bgmProxyCandidates, effectiveVolume, muted, playbackRateRef, volume]);
-
+  }, [bgmProxyUrl, bgmRef, currentCandidates, effectiveVolume, muted, playbackRateRef, volume]);
 
   const refreshBgmOnce = useCallback(async (): Promise<boolean> => {
-    // v1.4.6 候选全过期：刷新详情重取新 BGM 地址再试一轮
-    if (bgmRefreshedRef.current || !currentVideo?.aweme_id) return false;
+    // 候选全过期：刷新详情重取新 BGM 地址再试一轮
+    const awemeId = awemeIdRef.current;
+    if (bgmRefreshedRef.current || !awemeId) return false;
     bgmRefreshedRef.current = true;
+    const generation = bgmGenerationRef.current;
     try {
-      const resp = await fetch(`/api/app/bgm-refresh?aweme_id=${encodeURIComponent(currentVideo.aweme_id)}&music_id=${encodeURIComponent(currentVideo.music?.id || "")}`);
+      const resp = await fetch(`/api/app/bgm-refresh?aweme_id=${encodeURIComponent(awemeId)}&music_id=${encodeURIComponent(currentVideo?.music?.id || "")}`);
       const data = await resp.json();
+      // 返回时已切作品/关窗/释放：结果作废，绝不写进当前作品
+      if (generation !== bgmGenerationRef.current || awemeIdRef.current !== awemeId || !openRef.current) {
+        return false;
+      }
       const urls: string[] = (data?.bgm_candidates?.length ? data.bgm_candidates : [data?.bgm_url]).filter(Boolean);
-      if (!urls.length) return false;
+      if (!data?.success || !urls.length) {
+        refreshDiagRef.current = String(data?.message || (data?.bgm_diag || []).join("；") || "");
+        return false;
+      }
       const { mediaProxyUrl } = await import("@/lib/tauri");
+      if (generation !== bgmGenerationRef.current || awemeIdRef.current !== awemeId || !openRef.current) {
+        return false;
+      }
       refreshedCandidatesRef.current = urls.map((u) => mediaProxyUrl(u, "audio"));
       bgmCandidateIndexRef.current = 0;
       bgmSourceKeyRef.current = "";
+      lastFailedSourceRef.current = "";
       return true;
     } catch { return false; }
-  }, [currentVideo?.aweme_id]);
+  }, [currentVideo?.music?.id]);
+
+  const playBgmRef = useRef<() => void>(() => {});
+
+  const handleBgmFailure = useCallback((failedSource: string) => {
+    // play() rejection 与 error 事件对同一地址只处理一次
+    if (failedSource && lastFailedSourceRef.current === failedSource) return;
+    if (failedSource) lastFailedSourceRef.current = failedSource;
+    const candidates = currentCandidates();
+    if (bgmCandidateIndexRef.current + 1 < candidates.length) {
+      bgmCandidateIndexRef.current += 1;
+      bgmSourceKeyRef.current = "";
+      if (bgmDesiredPlayingRef.current && openRef.current) playBgmRef.current();
+      return;
+    }
+    void refreshBgmOnce().then((ok) => {
+      if (ok) {
+        if (bgmDesiredPlayingRef.current && openRef.current) playBgmRef.current();
+      } else if (openRef.current) {
+        const diag = refreshDiagRef.current;
+        setBgmError(diag || "BGM 地址全部播不了（CDN 拒绝或已过期），已自动刷新仍失败");
+      }
+    });
+  }, [currentCandidates, refreshBgmOnce]);
 
   const playBgm = useCallback(() => {
+    if (!openRef.current) return;
     if (bgmManuallyPausedRef.current) {
       bgmDesiredPlayingRef.current = false;
       return;
@@ -113,11 +187,14 @@ export function usePlayerBgm({
     if (bgmPlayPendingRef.current) return;
 
     const requestSeq = ++bgmPlayRequestSeqRef.current;
+    const generation = bgmGenerationRef.current;
+    const sourceAtPlay = bgmSourceKeyRef.current;
     bgmPlayPendingRef.current = true;
     void audio.play().then(() => {
       if (requestSeq !== bgmPlayRequestSeqRef.current) return;
       bgmPlayPendingRef.current = false;
-      if (!bgmDesiredPlayingRef.current || bgmManuallyPausedRef.current) {
+      if (generation !== bgmGenerationRef.current || !openRef.current
+        || !bgmDesiredPlayingRef.current || bgmManuallyPausedRef.current) {
         audio.pause();
         setBgmPlaying(false);
         return;
@@ -127,27 +204,17 @@ export function usePlayerBgm({
       if (requestSeq !== bgmPlayRequestSeqRef.current) return;
       bgmPlayPendingRef.current = false;
       setBgmPlaying(false);
+      if (generation !== bgmGenerationRef.current || !openRef.current) return;
       const name = err instanceof Error ? err.name : "";
       if (name === "NotAllowedError") {
         setBgmError("BGM 被自动播放策略拦下，点一下画面即可出声");
         return;
       }
+      if (name === "AbortError") return; // 被 pause/load 打断，不是地址问题
       // 当前地址播不了（CDN 403/格式）：换候选链下一个
-      const candidates = refreshedCandidatesRef.current.length > 0 ? refreshedCandidatesRef.current : (bgmProxyCandidates.length > 0 ? bgmProxyCandidates : [bgmProxyUrl]);
-      if (bgmCandidateIndexRef.current + 1 < candidates.length) {
-        bgmCandidateIndexRef.current += 1;
-        bgmSourceKeyRef.current = "";
-        playBgmRef.current();
-      } else {
-        void refreshBgmOnce().then((ok) => {
-          if (ok) playBgmRef.current();
-          else setBgmError("BGM 地址全部播不了（CDN 拒绝或已过期），已自动刷新仍失败");
-        });
-      }
+      handleBgmFailure(sourceAtPlay);
     });
-  }, [ensureBgmSource]);
-
-  const playBgmRef = useRef<() => void>(() => {});
+  }, [ensureBgmSource, handleBgmFailure]);
   playBgmRef.current = playBgm;
 
   const pauseBgm = useCallback(() => {
@@ -158,17 +225,19 @@ export function usePlayerBgm({
     if (!audio) return;
     audio.pause();
     setBgmPlaying(false);
-  }, []);
+  }, [bgmRef]);
 
   const releaseBgm = useCallback(() => {
+    // 作废在途刷新/play 回调，关窗后不许再把音乐拉起来
+    bgmGenerationRef.current += 1;
     bgmDesiredPlayingRef.current = false;
     bgmPlayRequestSeqRef.current += 1;
     bgmPlayPendingRef.current = false;
-    const audio = bgmRef.current;
+    refreshedCandidatesRef.current = [];
     bgmSourceKeyRef.current = "";
-    releaseMediaElement(audio);
+    releaseMediaElement(bgmRef.current);
     setBgmPlaying(false);
-  }, []);
+  }, [bgmRef]);
 
   const toggleBgm = useCallback((event: ReactMouseEvent) => {
     event.stopPropagation();
@@ -218,17 +287,10 @@ export function usePlayerBgm({
 
     const handlePlay = () => { setBgmPlaying(true); setBgmError(""); };
     const handleError = () => {
-      const candidates = refreshedCandidatesRef.current.length > 0 ? refreshedCandidatesRef.current : (bgmProxyCandidates.length > 0 ? bgmProxyCandidates : [bgmProxyUrl]);
-      if (bgmCandidateIndexRef.current + 1 < candidates.length) {
-        bgmCandidateIndexRef.current += 1;
-        bgmSourceKeyRef.current = "";
-        if (bgmDesiredPlayingRef.current) playBgmRef.current();
-      } else if (bgmProxyUrl) {
-        void refreshBgmOnce().then((ok) => {
-          if (ok && bgmDesiredPlayingRef.current) playBgmRef.current();
-          else if (!ok) setBgmError("BGM 地址全部播不了（CDN 拒绝或已过期），刷新详情后重试");
-        });
-      }
+      if (!proxyUrlRef.current || !openRef.current) return;
+      // src 已被释放（关窗/切换）触发的 error 不是地址失败
+      if (!audio.getAttribute("src")) return;
+      handleBgmFailure(bgmSourceKeyRef.current);
     };
     const handlePause = () => setBgmPlaying(false);
     audio.addEventListener("play", handlePlay);
@@ -243,7 +305,7 @@ export function usePlayerBgm({
       audio.removeEventListener("ended", handlePause);
       audio.removeEventListener("emptied", handlePause);
     };
-  }, [bgmProxyUrl, bgmProxyCandidates]);
+  }, [bgmRef, handleBgmFailure]);
 
   return {
     bgmPlaying,

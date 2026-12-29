@@ -54,7 +54,7 @@ check("探活诊断含主机", any("bad.example" in d for d in diag))
 ssrc=open(os.path.join(os.path.dirname(__file__),"server.py"),encoding="utf-8").read()
 check("bgm-refresh走music/detail", "/aweme/v1/web/music/detail/" in ssrc)
 check("媒体代理拒非媒体", "非媒体" in ssrc)
-check("版本1.4.11", server.APP_VERSION=="1.4.11")
+check("版本与前端一致", server.APP_VERSION in open("frontend/src/lib/app-config.ts",encoding="utf-8").read())
 # v1.4.11 内修复：verify_check 建议不误导扫码
 import selfcheck_v132 as sc
 adv=sc.advice_for("verify_check status_code=2483 请先登录 Cookie 参数")

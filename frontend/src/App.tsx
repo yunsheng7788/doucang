@@ -4,12 +4,14 @@ import { Toaster } from "@/components/ui/toast";
 import { ClipboardWatch } from "@/components/common/clipboard-watch";
 import { AppShell } from "@/components/layout/app-shell";
 import { GlobalAlert, GlobalLoader, GlobalVerifyRecovery } from "@/components/layout/global-feedback";
+import { ForcedUpdateGate } from "@/components/layout/forced-update-gate";
+import { CloseChoiceDialog } from "@/components/layout/close-choice-dialog";
 import { ContextMenu } from "@/components/layout/context-menu";
 import { useAlertStore, useAppStore, useLoaderStore, useLogStore, useUpdateStore } from "@/stores/app-store";
 import { useSocket } from "@/lib/socket";
 import { useKeyboard } from "@/hooks/use-keyboard";
 import { useGlobalFriendsIm } from "@/hooks/use-global-friends-im";
-import { checkUpdate, downloadUpdate, getAccounts, getConfig, getFriendChatState, getRecommended, initClient, listenEvent, openExternalUrl, restartApp } from "@/lib/tauri";
+import { getAccounts, getConfig, getFriendChatState, getRecommended, initClient, listenEvent, openExternalUrl, restartApp } from "@/lib/tauri";
 import { refreshAccountState } from "@/lib/account-status";
 import {
   COOKIE_LOGIN_STATUS_EVENT,
@@ -21,11 +23,9 @@ import {
   type CookieInvalidDetail,
   type CookieLoginStatusDetail,
 } from "@/lib/app-events";
-import { normalizeUpdateNotes } from "@/lib/update-notes";
 import { useRecommendedStore } from "@/stores/recommended-store";
 import { readAiAutomationConfig, rememberAutomationKey, runVideoAutomation } from "@/lib/ai-automation";
 import { readString, writeString } from "@/lib/storage";
-import { getAutoCheckUpdate } from "@/lib/preferences";
 import { GITHUB_URL } from "@/lib/app-config";
 
 const BOOTSTRAP_STEP_TIMEOUT_MS = 8_000;
@@ -34,7 +34,6 @@ const BOOTSTRAP_COOKIE_TIMEOUT_MS = 10_000;
 const FREE_NOTICE_STORAGE_KEY = "better-douyin.userAgreement.signed.v1";
 const FREE_NOTICE_VERSION = "2026-08-01-use-boundary-v1";
 const FREE_NOTICE_GITHUB_URL = GITHUB_URL; // 留空：以后在 lib/app-config.ts 填写
-const UPDATE_PROMPT_DISMISSED_VERSION_KEY = "better-douyin.updatePrompt.dismissedVersion.v1";
 
 function feedVideoLogTitle(video: { desc?: string; aweme_id?: string } | null | undefined) {
   return String(video?.desc || video?.aweme_id || "未知作品")
@@ -128,80 +127,6 @@ export default function App() {
       },
     });
   }, [showAlert]);
-
-  const startBackgroundUpdate = useCallback(async () => {
-    if (updateInFlightRef.current) return;
-    updateInFlightRef.current = true;
-    updateReadyPromptShownRef.current = false;
-    const updateStore = useUpdateStore.getState();
-    updateStore.setStatus("downloading");
-    updateStore.resetProgress();
-    updateStore.setMessage("正在下载更新包...");
-
-    useLogStore.getState().addLog("开始后台下载更新", "info");
-    showAlert({
-      title: "正在后台更新",
-      variant: "info",
-      description: (
-        <div>
-          <p>更新会在后台自动下载并安装，你可以继续使用应用。</p>
-          <p className="mt-2 text-text-muted">完成后会提示你重启以使用新版本。</p>
-        </div>
-      ),
-      actionLabel: "知道了",
-    });
-
-    try {
-      const result = await downloadUpdate((p) => useUpdateStore.getState().setProgress({
-        progress: p.percent,
-        speed_bps: p.speed_bps,
-        downloaded: p.downloaded,
-        total: p.total,
-        status: p.status,
-        message: p.message,
-        source_label: p.source_label,
-      }));
-      if (!result.success) {
-        throw new Error(result.message || "更新下载失败");
-      }
-
-      const autoClosing = result.message.includes("自动关闭") || result.message.includes("即将关闭");
-      useLogStore.getState().addLog(result.message || "更新下载完成", "success");
-      useUpdateStore.getState().setProgress({ progress: 100, speed_bps: 0 });
-
-      if (!autoClosing && result.restart_required !== false) {
-        useUpdateStore.getState().setStatus("ready");
-        useUpdateStore.getState().setCanRestart(true);
-        useUpdateStore.getState().setMessage(result.message || "新版本已在后台下载并安装完成，重启后即可使用。");
-        showUpdateReadyPrompt(result.message || "新版本已在后台下载并安装完成，重启后即可使用。");
-      } else if (!autoClosing) {
-        useUpdateStore.getState().setStatus("ready");
-        useUpdateStore.getState().setCanRestart(false);
-        useUpdateStore.getState().setMessage(result.message || "更新包已下载完成，请按提示完成安装。");
-        showAlert({
-          title: "更新已下载",
-          variant: "success",
-          description: result.message || "更新包已下载完成，请按提示完成安装。",
-          actionLabel: "知道了",
-        });
-      }
-    } catch (error) {
-      const message = error instanceof Error ? error.message : "更新下载失败";
-      useLogStore.getState().addLog(message, "error");
-      updateReadyPromptShownRef.current = false;
-      useUpdateStore.getState().setStatus("error");
-      useUpdateStore.getState().setMessage(message);
-      useUpdateStore.getState().setCanRestart(false);
-      showAlert({
-        title: "更新失败",
-        variant: "error",
-        description: message,
-        actionLabel: "知道了",
-      });
-    } finally {
-      updateInFlightRef.current = false;
-    }
-  }, [showAlert, showUpdateReadyPrompt]);
 
   // v1.4.6 账号切换/登录/退出后各页面数据刷新：视图保持挂载会
   // 留旧账号缓存，整页重载最可靠，CK 状态随启动校验同步
@@ -458,70 +383,6 @@ export default function App() {
     let disposed = false;
     let prefetchTimer: number | null = null;
 
-    const checkForUpdatesInBackground = async () => {
-      // 设置-关于更新「启动时自动检查更新」关闭时不自动查（手动检查不受影响）
-      if (!getAutoCheckUpdate()) return;
-      try {
-        const update = await withBootstrapTimeout(
-          checkUpdate(),
-          "检查更新",
-          BOOTSTRAP_NETWORK_TIMEOUT_MS
-        );
-        if (!disposed && update.has_update) {
-          // Skip if the user already dismissed this specific version
-          if (readString(UPDATE_PROMPT_DISMISSED_VERSION_KEY, "\u0000") === update.version) {
-            return;
-          }
-          const updateNotes = normalizeUpdateNotes(update.notes);
-          const updateStore = useUpdateStore.getState();
-          updateStore.setStatus("available");
-          updateStore.setInfo({
-            version: update.version,
-            current_version: update.current_version,
-            notes: updateNotes || undefined,
-            asset_name: update.asset_name,
-            asset_size: update.asset_size,
-            asset_digest: update.asset_digest,
-            download_url: update.download_url,
-            install_mode: update.install_mode,
-            portable: update.portable,
-            source_label: update.source_label,
-          });
-          updateStore.setMessage(`发现新版本 ${update.version || ""}`.trim());
-          showAlert({
-            title: "发现新版本",
-            variant: "info",
-            description: (
-              <div>
-                <p>程序有新版本可用: <span className="font-bold text-text">v{update.version}</span></p>
-                {updateNotes && (
-                  <div className="mt-3 rounded-lg border border-border/50 bg-surface-raised p-3 text-text-secondary">
-                    <div className="mb-2 text-[0.68rem] font-semibold uppercase tracking-[0.12em] text-text-muted">新版本内容</div>
-                    <div className="max-h-[220px] overflow-y-auto whitespace-pre-wrap text-[0.76rem] leading-relaxed">
-                      {updateNotes}
-                    </div>
-                  </div>
-                )}
-                <p className="mt-2 opacity-80">点击立即更新后会在后台自动下载并安装，完成后会提示重启。</p>
-              </div>
-            ),
-            cancelLabel: "取消",
-            actionLabel: "立即更新",
-            onCancel: () => {
-              if (update.version) {
-                writeString(UPDATE_PROMPT_DISMISSED_VERSION_KEY, update.version);
-              }
-            },
-            onAction: () => {
-              void startBackgroundUpdate();
-            },
-          });
-        }
-      } catch {
-        // Silent fail for update check.
-      }
-    };
-
     const bootstrap = async () => {
       showLoader("正在初始化引擎...");
       try {
@@ -582,7 +443,7 @@ export default function App() {
         }
       } finally {
         hideLoader();
-        void checkForUpdatesInBackground();
+        // 强制更新检查由 ForcedUpdateGate 启动必查，不可关闭/忽略
         queueFreeNoticePrompt(7_000);
       }
     };
@@ -599,7 +460,7 @@ export default function App() {
         freeNoticeTimerRef.current = null;
       }
     };
-  }, [showAlert, showLoader, hideLoader, startBackgroundUpdate, queueFreeNoticePrompt]);
+  }, [showAlert, showLoader, hideLoader, queueFreeNoticePrompt]);
 
   useEffect(() => {
     let disposed = false;
@@ -684,6 +545,8 @@ export default function App() {
     <TooltipProvider delayDuration={300}>
       <AppShell />
       <GlobalAlert />
+      <ForcedUpdateGate />
+      <CloseChoiceDialog />
       <GlobalVerifyRecovery />
       <GlobalLoader />
       <Toaster />

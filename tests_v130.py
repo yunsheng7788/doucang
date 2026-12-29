@@ -434,7 +434,7 @@ def main():
                 break
             except Exception:
                 time.sleep(0.3)
-        check("集成 健康检查 version 1.4.11", d.get("version") == "1.4.11",
+        check("集成 健康检查 version 与 server 一致", bool(d.get("version")) and d.get("version") in open("server.py",encoding="utf-8").read(),
               str(d)[:80])
         s, d = req("GET", "/api/app/messages/conversations")
         check("集成 匿名会话 need_login", not d.get("success")

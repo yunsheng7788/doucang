@@ -1015,13 +1015,13 @@ export function SettingsView() {
           store.setStatus("manual_only");
           store.setInfo({ version: result.version, current_version: result.current_version, notes: result.notes, manual_only: true, html_url: result.html_url, source_label: result.source_label });
           store.setCanRestart(false);
-          store.setMessage("发现新版本，但自动更新服务暂不可用");
+          store.setMessage(`发现新版本 v${result.version || ""}，但更新包（DouCang.exe）还没挂到发布页，暂时无法内置更新；不会跳浏览器下载，稍后点「重新检查更新包」`);
           return;
         }
         store.setStatus("available");
         store.setInfo({ version: result.version, current_version: result.current_version, notes: result.notes, asset_name: result.asset_name, asset_size: result.asset_size, asset_digest: result.asset_digest, install_mode: result.install_mode, portable: result.portable, source_label: result.source_label });
         store.setCanRestart(false);
-        store.setMessage(`发现新版本 ${result.version || ""}`.trim());
+        store.setMessage(`发现新版本 v${result.version || ""}，必须更新后才能继续使用`);
       } else {
         store.setStatus("none"); store.setInfo(null); store.setCanRestart(false); store.setMessage("当前已是最新版本");
       }

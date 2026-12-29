@@ -370,6 +370,8 @@ export interface Conversation {
   member_avatars: string[];
   /** 免打扰/屏蔽：未读不计角标、列表灰点（v1.3.4） */
   is_muted: boolean;
+  /** 能否回复：后端已缓存该会话发送 ticket（ticket 本身不下发，v1.4.12） */
+  has_ticket: boolean;
 }
 export type ChatMessageKind = "text" | "image" | "video" | "voice" | "emoji" | "share" | "file" | "other";
 export interface ChatMessageMedia {
@@ -432,6 +434,7 @@ export async function getConversations(): Promise<{ items: Conversation[]; unrea
         .map((a: unknown) => str(a)).filter(Boolean).slice(0, 9),
       // 免打扰：is_muted/muted/mute/is_mute/dnd 任意字段，数字非 0 也算
       is_muted: bool(r.is_muted ?? r.muted ?? r.mute ?? r.is_mute ?? r.dnd ?? r.do_not_disturb),
+      has_ticket: bool(r.has_ticket),
       last_message: str(r.last_message_text) || str(last.text) || str(last.content) ||
         (typeof r.last_message === "string" ? r.last_message : ""),
       last_time: toMs(r.last_time ?? r.update_time ?? last.create_time),
@@ -510,6 +513,29 @@ export async function getMessageHistory(
     cursor: str(data.cursor) || str(data.next_cursor) || str(data.cursor_str),
     hasMore: bool(data.has_more),
     selfUid,
+  };
+}
+
+/** 回复私信（v1.4.12，写操作）：文本含 [微笑] 等抖音表情码。
+ * 图片/视频发送后端暂未开通（上传链未经真机验证），前端不提供入口。 */
+export interface SendMessageResult {
+  client_message_id: string; server_message_id: string; note: string; raw: Rec;
+}
+export async function sendMessage(
+  conv: Conversation, text: string, clientMessageId?: string,
+): Promise<SendMessageResult> {
+  const data = await apiPost("/api/app/messages/send", {
+    conversation_id: conv.conversation_id || conv.id,
+    conversation_short_id: conv.conversation_short_id,
+    conversation_type: conv.conversation_type,
+    text,
+    client_message_id: clientMessageId || undefined,
+  });
+  return {
+    client_message_id: str(data.client_message_id),
+    server_message_id: str(data.server_message_id),
+    note: str(data.note),
+    raw: data,
   };
 }
 

@@ -15,15 +15,13 @@ import { cn, formatBytes } from "@/lib/utils";
 import { removeStorageKey } from "@/lib/storage";
 import {
   DEFAULT_QUALITY_OPTIONS,
-  getAutoCheckUpdate,
   getPlaybackSettings,
   savePlaybackSettings,
-  setAutoCheckUpdate,
   type DefaultQuality,
   type PlaybackSettings,
 } from "@/lib/preferences";
 import { clearCache, getCacheStats, type CacheStats } from "@/lib/v12-api";
-import { saveConfig } from "@/lib/tauri";
+import { getConfig, saveConfig } from "@/lib/tauri";
 import { SettingGroup } from "./settings-components";
 
 function ToggleRow({
@@ -147,41 +145,80 @@ export function PlaybackSettingsGroup() {
   );
 }
 
-// ── 启动自动检查更新 ──
+// ── 强制更新（启动必查，有新版不更新不能用，不可关闭）──
 export function AutoCheckUpdateRow() {
-  const [enabled, setEnabled] = useState(() => getAutoCheckUpdate());
-
-  const change = (value: boolean) => {
-    setEnabled(value);
-    setAutoCheckUpdate(value);
-    // 后端若支持 auto_check_update 配置则同步；不支持也不影响本地开关
-    void saveConfig({ auto_check_update: value }).catch(() => {});
-  };
-
   return (
-    <ToggleRow
-      label="启动时自动检查更新"
-      hint={enabled ? "已开启：启动后后台检查，有新版本会弹窗提示" : "已关闭：只在点「检查新版本」时才检查"}
-      checked={enabled}
-      onChange={change}
-    />
+    <div className="flex min-h-9 w-full items-center justify-between gap-3 rounded-[8px] border border-accent/25 bg-accent/5 px-2.5 py-2">
+      <span className="min-w-0">
+        <span className="block text-[0.76rem] font-semibold text-text">启动强制检查更新</span>
+        <span className="mt-0.5 block text-[0.68rem] leading-relaxed text-text-muted">
+          已强制开启：启动查最新版（跨版本直接升最新），有新版必须更新后才能继续使用
+        </span>
+      </span>
+      <span className="relative h-4.5 w-8.5 shrink-0 rounded-full bg-accent opacity-70" aria-label="强制开启，不可关闭">
+        <span className="absolute left-0 top-0.5 h-3.5 w-3.5 translate-x-4.5 rounded-full bg-white" />
+      </span>
+    </div>
   );
 }
 
-// ── 关闭最小化到托盘（v1.4.8 默认关：关窗直接退出清干净）──
+// ── 关闭行为：每次询问 / 直接退出 / 最小化到托盘（记住选择，可改）──
+type CloseAction = "ask" | "exit" | "tray";
+const CLOSE_ACTION_OPTIONS: { value: CloseAction; label: string; hint: string }[] = [
+  { value: "ask", label: "每次询问", hint: "点关闭弹窗选退出或最小化到托盘" },
+  { value: "exit", label: "直接退出", hint: "点关闭退出软件，清全部进程不留托盘/后台" },
+  { value: "tray", label: "最小化到托盘", hint: "点关闭只隐藏到右下角托盘，托盘右键退出" },
+];
+
 export function TrayMinimizeRow() {
-  const [enabled, setEnabled] = useState(false);
-  const change = (value: boolean) => {
-    setEnabled(value);
-    void saveConfig({ tray_minimize: value } as never).catch(() => {});
+  const [action, setAction] = useState<CloseAction>("ask");
+  const [loaded, setLoaded] = useState(false);
+  useEffect(() => {
+    let disposed = false;
+    void getConfig()
+      .then((cfg) => {
+        if (disposed) return;
+        const value = (cfg as { close_action?: string }).close_action;
+        if (value === "ask" || value === "exit" || value === "tray") {
+          setAction(value);
+        }
+      })
+      .catch(() => {})
+      .finally(() => { if (!disposed) setLoaded(true); });
+    return () => { disposed = true; };
+  }, []);
+  const change = (value: CloseAction) => {
+    setAction(value);
+    void saveConfig({ close_action: value } as never).catch(() => {});
   };
   return (
-    <ToggleRow
-      label="关闭时最小化到托盘"
-      hint={enabled ? "已开启：点关闭只隐藏到右下角托盘，托盘右键退出" : "已关闭：点关闭直接退出，进程清干净"}
-      checked={enabled}
-      onChange={change}
-    />
+    <div className="rounded-[8px] border border-border bg-white/[0.01] px-2.5 py-2">
+      <span className="block text-[0.76rem] font-semibold text-text">关闭窗口时</span>
+      <span className="mt-0.5 block text-[0.68rem] leading-relaxed text-text-muted">
+        {loaded
+          ? CLOSE_ACTION_OPTIONS.find((o) => o.value === action)?.hint
+          : "正在读取当前设置…"}
+      </span>
+      <div className="mt-2 grid grid-cols-3 gap-1.5" role="radiogroup" aria-label="关闭窗口时">
+        {CLOSE_ACTION_OPTIONS.map((option) => (
+          <button
+            key={option.value}
+            type="button"
+            role="radio"
+            aria-checked={action === option.value}
+            onClick={() => change(option.value)}
+            className={cn(
+              "min-h-9 rounded-[8px] border px-2 py-1.5 text-[0.74rem] font-semibold transition-[background-color,border-color]",
+              action === option.value
+                ? "border-accent/40 bg-accent/10 text-text"
+                : "border-border bg-white/[0.01] text-text-muted hover:text-text"
+            )}
+          >
+            {option.label}
+          </button>
+        ))}
+      </div>
+    </div>
   );
 }
 

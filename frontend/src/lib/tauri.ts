@@ -560,7 +560,7 @@ export interface UpdateProgressInfo {
 }
 
 
-type UpdateInfo = { success: boolean; has_update: boolean; version?: string; current_version?: string; notes?: string; message?: string; html_url?: string; download_url?: string; asset_name?: string; asset_size?: number; asset_digest?: string; portable?: boolean; install_mode?: string; manual_only?: boolean; check_source?: string; source_label?: string; desktop?: boolean };
+type UpdateInfo = { success: boolean; has_update: boolean; forced?: boolean; direct_to_latest?: boolean; update_failed_same_version?: boolean; update_failure_detail?: string; version?: string; current_version?: string; notes?: string; message?: string; html_url?: string; download_url?: string; asset_name?: string; asset_size?: number; asset_digest?: string; portable?: boolean; install_mode?: string; manual_only?: boolean; check_source?: string; source_label?: string; desktop?: boolean };
 
 /** 等 pywebview api 注入就绪（注入可能晚于首屏/点击）。
  * 旧版只同步读一次，api 未就绪就静默 fallback 跳浏览器下载——
@@ -621,7 +621,7 @@ export async function checkUpdate(): Promise<UpdateInfo> {
     const asset = (rel.assets || []).find((a: any) => a.name === "DouCang.exe")
       || (rel.assets || []).find((a: any) => /\.exe$/i.test(a.name) && !/setup/i.test(a.name));
     const has = cmpVersion(latest, APP_VERSION) > 0;
-    return { success: true, has_update: has, version: latest, current_version: APP_VERSION,
+    return { success: true, has_update: has, forced: has, direct_to_latest: true, version: latest, current_version: APP_VERSION,
       notes: String(rel.body || ""), message: has ? `发现新版本 v${latest}` : "已是最新版本",
       html_url: rel.html_url || releasesUrl, download_url: asset?.browser_download_url || "",
       asset_name: asset?.name || "", asset_size: asset?.size || 0,
@@ -715,14 +715,11 @@ export async function downloadUpdate(onProgress?: (info: UpdateProgressInfo) => 
       if (poller) clearInterval(poller);
     }
   }
-  if (desktop) {
-    // 桌面版绝不静默跳浏览器：透传具体原因，让用户重试/反馈
-    if (!pyApi) return { success: false, message: "内置更新通道未就绪（桌面接口未注入），请重启抖藏后再点更新", restart_required: false };
-    return { success: false, message: "未拿到新版下载地址，无法内置更新，请稍后重试", restart_required: false };
-  }
-  const url = info.download_url || info.html_url;
-  if (url) { await openExternalUrl(url); return { success: true, message: "已打开下载，下载新 DouCang.exe 替换旧的即可（data 配置不用动）", restart_required: false }; }
-  return { success: false, message: "没有可下载的更新", restart_required: false };
+  // 强制更新：桌面版绝不静默跳浏览器下载，透传具体原因留在软件内重试
+  if (!pyApi) return { success: false, message: desktop
+    ? "内置更新通道未就绪（桌面接口未注入），请重启抖藏后再点更新"
+    : "当前不是桌面版 DouCang.exe，无法内置更新；请用桌面版打开后更新", restart_required: false };
+  return { success: false, message: "未拿到新版下载地址（更新包可能还没挂到发布页），无法内置更新，请稍后重试", restart_required: false };
 }
 
 export async function restartApp(): Promise<void> {

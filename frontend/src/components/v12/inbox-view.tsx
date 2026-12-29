@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
-  AtSign, Bell, BellOff, BellRing, Download, ExternalLink, File, FolderDown, Heart, Loader2,
-  MessageCircle, MessageSquareText, Pause, Play, Radio, RefreshCw, ShieldCheck, Star, User, UserPlus, Users,
+  AtSign, Bell, BellOff, BellRing, Download, ExternalLink, File, FolderDown, Heart, Image as ImageIcon,
+  Loader2, MessageCircle, MessageSquareText, Pause, Play, Radio, RefreshCw, Send, ShieldCheck, Smile,
+  Star, User, UserPlus, Users, Video,
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
@@ -13,11 +14,22 @@ import { pauseAllMediaElements } from "@/lib/media-arbiter";
 import { cn, formatBytes } from "@/lib/utils";
 import {
   exportConversationMedia, fmtAgo, fmtDateTime, getConversations, getExportStatus,
-  getListenStatus, getMessageHistory, getNoticesV12, saveMessageMedia, setMessageListen,
+  getListenStatus, getMessageHistory, getNoticesV12, saveMessageMedia, sendMessage, setMessageListen,
   type ChatMessage, type Conversation, type ExportStatus, type ListenStatus, type NoticeRow,
 } from "@/lib/v12-api";
 import { Avatar, EmptyBox, ErrorBanner, PageHeader, Toggle, toastErr, toastOk } from "./shared";
-import { EmojiText, renderEmojiText } from "@/lib/emoji-text";
+import { DOUYIN_EMOJI, EmojiText, renderEmojiText } from "@/lib/emoji-text";
+
+// 回复框表情面板（v1.4.12）：抖音内置表情以 [表情名] 文本码发送，
+// 与网页版点表情插入输入框一致；另给一排常用 Unicode 表情。
+const PICKER_EMOJI_NAMES = [
+  "微笑", "呲牙", "大笑", "笑哭", "捂脸", "奸笑", "害羞", "可怜",
+  "流泪", "大哭", "惊讶", "发呆", "白眼", "傲慢", "酷", "得意",
+  "亲亲", "爱心", "比心", "点赞", "强", "鼓掌", "抱拳", "握手",
+  "吃瓜", "狗头", "黑脸", "裂开", "无语", "思考", "疑问", "再见",
+  "玫瑰", "蛋糕", "啤酒", "咖啡", "红包", "烟花", "OK", "666",
+];
+const PICKER_UNICODE = ["😂", "🤣", "😍", "🥰", "😭", "😅", "🙏", "👍", "❤️", "🔥", "🎉", "😴"];
 
 function noticeMeta(n: NoticeRow): { icon: React.ElementType; tone: string; label: string } {
   const t = `${n.type} ${n.type_label}`.toLowerCase();
@@ -34,7 +46,7 @@ export function InboxView() {
   const [dmUnreadTotal, setDmUnreadTotal] = useState(0);
   return (
     <div className="mx-auto w-full max-w-[1120px]">
-      <PageHeader icon={BellRing} title="通知与私信" desc="点赞、评论、关注通知与私信会话（私信只读查看，可保存图片/视频/语音）">
+      <PageHeader icon={BellRing} title="通知与私信" desc="点赞、评论、关注通知与私信会话（私信可回复文字/表情，可保存图片/视频/语音）">
         <div className="flex items-center gap-1 rounded-[12px] border border-border bg-surface-solid/70 p-1">
           {([["notices", "通知", Bell], ["messages", "私信", MessageSquareText]] as const).map(([key, label, Icon]) => (
             <button
@@ -563,6 +575,13 @@ function MessagesPanel({ onUnreadTotal }: { onUnreadTotal?: (total: number) => v
   const [saveAsDir, setSaveAsDir] = useState("");
   const [lightbox, setLightbox] = useState<ChatMessage | null>(null);
   const [exportState, setExportState] = useState<ExportState | null>(null);
+  // 回复框（v1.4.12）：草稿/发送中/表情面板/首发确认（写操作先提醒小号测）
+  const [draft, setDraft] = useState("");
+  const [sending, setSending] = useState(false);
+  const [emojiOpen, setEmojiOpen] = useState(false);
+  const [sendAcked, setSendAcked] = useState(false);
+  const [confirmSendOpen, setConfirmSendOpen] = useState(false);
+  const draftRef = useRef<HTMLTextAreaElement | null>(null);
 
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const scrollModeRef = useRef<"bottom" | "prepend" | null>(null);
@@ -603,6 +622,8 @@ function MessagesPanel({ onUnreadTotal }: { onUnreadTotal?: (total: number) => v
 
   const openConv = async (conv: Conversation) => {
     pauseAllMediaElements(); // 切换会话停掉正在播放的视频/语音
+    setDraft("");
+    setEmojiOpen(false);
     setSelected(conv);
     setMessages([]);
     setCursor("");
@@ -641,6 +662,68 @@ function MessagesPanel({ onUnreadTotal }: { onUnreadTotal?: (total: number) => v
     } finally {
       setLoadingEarlier(false);
     }
+  };
+
+  const insertDraft = (snippet: string) => {
+    const el = draftRef.current;
+    if (!el) { setDraft((d) => d + snippet); return; }
+    const start = el.selectionStart ?? draft.length;
+    const end = el.selectionEnd ?? draft.length;
+    const next = draft.slice(0, start) + snippet + draft.slice(end);
+    setDraft(next);
+    requestAnimationFrame(() => {
+      el.focus();
+      const pos = start + snippet.length;
+      el.setSelectionRange(pos, pos);
+    });
+  };
+
+  const doSend = async () => {
+    if (!selected || sending) return;
+    const text = draft;
+    if (!text.trim()) return;
+    if (text.length > 1000) { toastErr(new Error("消息太长，抖音文本私信上限 1000 字，请分段发送")); return; }
+    const conv = selected;
+    const clientId = `local-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+    const optimistic: ChatMessage = {
+      id: clientId, server_message_id: "", index: "", message_type: "7", type: "7",
+      kind: "text", text: renderEmojiText(text), sender_uid: "", sender_sec_uid: "",
+      sender_nickname: "", sender_avatar: "", emoji_images: null, is_self: true,
+      create_time: Date.now(), media: null, aweme_id: "", aweme_url: "", raw: {},
+    };
+    setSending(true);
+    scrollModeRef.current = "bottom";
+    setMessages((cur) => [...cur, optimistic]);
+    try {
+      const res = await sendMessage(conv, text, clientId);
+      setDraft("");
+      setEmojiOpen(false);
+      if (res.note) toastOk(`已发送（${res.note}）`);
+      // 回读历史对账：服务端消息替换乐观消息，已加载的更早页保留
+      try {
+        const page = await getMessageHistory(conv);
+        scrollModeRef.current = "bottom";
+        setMessages((cur) => {
+          const freshIds = new Set(page.messages.map((m) => `${m.id}-${m.index}`));
+          const older = cur.filter((m) => m.id !== clientId && !freshIds.has(`${m.id}-${m.index}`));
+          return [...older, ...page.messages];
+        });
+        setCursor(page.cursor);
+        setHasMore(page.hasMore);
+      } catch { /* 回读失败不算发送失败，乐观消息先留着 */ }
+      void load();
+    } catch (e) {
+      setMessages((cur) => cur.filter((m) => m.id !== clientId));
+      toastErr(e, "发送失败");
+    } finally {
+      setSending(false);
+    }
+  };
+
+  const requestSend = () => {
+    if (!draft.trim() || sending) return;
+    if (!sendAcked) { setConfirmSendOpen(true); return; }
+    void doSend();
   };
 
   const rememberDir = (dir: string) => {
@@ -736,7 +819,7 @@ function MessagesPanel({ onUnreadTotal }: { onUnreadTotal?: (total: number) => v
           ))}
         </div>
         <span className="text-[0.8rem] text-text-muted">
-          {convs.length > 0 ? `共 ${convs.length} 个会话（单聊 ${singleCount} · 群聊 ${groupCount}）${unreadTotal > 0 ? ` · 未屏蔽未读 ${unreadTotal}` : ""}${unreadMutedTotal > 0 ? ` · 已屏蔽未读 ${unreadMutedTotal}（不计角标）` : ""} · 只读查看，可保存媒体` : "只读查看，不发送消息，可保存媒体"}
+          {convs.length > 0 ? `共 ${convs.length} 个会话（单聊 ${singleCount} · 群聊 ${groupCount}）${unreadTotal > 0 ? ` · 未屏蔽未读 ${unreadTotal}` : ""}${unreadMutedTotal > 0 ? ` · 已屏蔽未读 ${unreadMutedTotal}（不计角标）` : ""} · 可回复文字/表情，可保存媒体` : "可回复文字/表情，可保存媒体"}
         </span>
         <Button variant="outline" size="sm" onClick={() => void load()} disabled={loading}>
           <RefreshCw className={loading ? "h-3.5 w-3.5 animate-spin" : "h-3.5 w-3.5"} /> 刷新会话
@@ -801,7 +884,7 @@ function MessagesPanel({ onUnreadTotal }: { onUnreadTotal?: (total: number) => v
           <div className="flex min-h-[420px] flex-col rounded-[18px] border border-border bg-surface-solid/70 shadow-[var(--shadow-sm)]">
             {!selected ? (
               <div className="flex flex-1 items-center justify-center px-6 text-center text-[0.82rem] text-text-muted">
-                选择左侧会话查看对话记录（只读，可保存图片/视频/语音）
+                选择左侧会话查看对话记录并回复（可保存图片/视频/语音）
               </div>
             ) : (
               <>
@@ -816,8 +899,8 @@ function MessagesPanel({ onUnreadTotal }: { onUnreadTotal?: (total: number) => v
                     </div>
                     <div className="text-[0.68rem] text-text-muted">
                       {selected.is_group
-                        ? `群聊对话${selected.member_count > 2 ? ` · ${selected.member_count} 位成员` : ""} · 只读查看 · 历史范围以接口实际返回为准`
-                        : "单聊对话 · 只读查看 · 历史范围以接口实际返回为准"}
+                        ? `群聊对话${selected.member_count > 2 ? ` · ${selected.member_count} 位成员` : ""} · 历史范围以接口实际返回为准`
+                        : "单聊对话 · 历史范围以接口实际返回为准"}
                     </div>
                   </div>
                   <input
@@ -888,11 +971,110 @@ function MessagesPanel({ onUnreadTotal }: { onUnreadTotal?: (total: number) => v
                     </>
                   )}
                 </div>
+                {/* 回复框（v1.4.12）：文字+表情真发；图片/视频上传链未经
+                    真机验证，禁用并说明，不做假按钮 */}
+                <div className="border-t border-border/60 px-4 py-3">
+                  {emojiOpen && (
+                    <div className="mb-2 rounded-[12px] border border-border bg-background-soft p-2">
+                      <div className="grid grid-cols-8 gap-1">
+                        {PICKER_EMOJI_NAMES.map((name) => (
+                          <button key={name} type="button" title={`[${name}]`}
+                            onClick={() => insertDraft(`[${name}]`)}
+                            className="flex h-9 items-center justify-center rounded-[8px] text-[1.15rem] transition-colors hover:bg-surface-raised cursor-pointer">
+                            {DOUYIN_EMOJI[name] || "😊"}
+                          </button>
+                        ))}
+                      </div>
+                      <div className="mt-1 flex flex-wrap gap-1 border-t border-border/50 pt-1.5">
+                        {PICKER_UNICODE.map((e) => (
+                          <button key={e} type="button" title={e}
+                            onClick={() => insertDraft(e)}
+                            className="flex h-8 w-8 items-center justify-center rounded-[8px] text-[1.05rem] transition-colors hover:bg-surface-raised cursor-pointer">
+                            {e}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+                  <div className="flex items-end gap-2">
+                    <div className="flex shrink-0 flex-col gap-1">
+                      <button type="button" title="表情"
+                        onClick={() => setEmojiOpen((v) => !v)}
+                        className={cn("flex h-9 w-9 items-center justify-center rounded-[10px] border border-border transition-colors cursor-pointer",
+                          emojiOpen ? "bg-accent-soft text-accent" : "text-text-muted hover:text-text")}>
+                        <Smile className="h-4.5 w-4.5" />
+                      </button>
+                      <div className="flex gap-1">
+                        <button type="button" disabled
+                          title="图片发送暂未开通：抖音媒体上传链未经真机验证，不做假按钮，请在抖音 App/网页版发图片"
+                          className="flex h-8 w-[17px] items-center justify-center rounded-[8px] border border-border text-text-muted opacity-40 cursor-not-allowed">
+                          <ImageIcon className="h-3.5 w-3.5" />
+                        </button>
+                        <button type="button" disabled
+                          title="视频发送暂未开通：抖音媒体上传链未经真机验证，不做假按钮，请在抖音 App/网页版发视频"
+                          className="flex h-8 w-[17px] items-center justify-center rounded-[8px] border border-border text-text-muted opacity-40 cursor-not-allowed">
+                          <Video className="h-3.5 w-3.5" />
+                        </button>
+                      </div>
+                    </div>
+                    <textarea
+                      ref={draftRef} value={draft} rows={2}
+                      onChange={(e) => setDraft(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
+                          e.preventDefault();
+                          requestSend();
+                        }
+                      }}
+                      placeholder={selected.has_ticket
+                        ? `回复${selected.is_group ? "群聊" : ""}…（Enter 发送，Shift+Enter 换行）`
+                        : "这个会话暂无发送凭据，请先点「刷新会话」再打开回复"}
+                      disabled={sending || !selected.has_ticket}
+                      className="min-h-[64px] flex-1 resize-y rounded-[12px] border border-border bg-background-soft px-3 py-2 text-[0.85rem] leading-relaxed text-text outline-none focus:border-accent disabled:opacity-50"
+                    />
+                    <Button size="sm" className="h-9 shrink-0"
+                      disabled={sending || !draft.trim() || !selected.has_ticket}
+                      onClick={requestSend}>
+                      {sending ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Send className="h-3.5 w-3.5" />}
+                      {sending ? "发送中…" : "发送"}
+                    </Button>
+                  </div>
+                  <div className="mt-1.5 flex flex-wrap items-center justify-between gap-2 text-[0.66rem] text-text-muted">
+                    <span>图片/视频发送暂未开通（抖音上传链未经真机验证，不做假按钮），请在抖音 App/网页版发；文字与表情可直接回复。</span>
+                    <span className={cn("tabular-nums", draft.length > 1000 && "font-bold text-danger")}>
+                      {draft.length}/1000
+                    </span>
+                  </div>
+                </div>
               </>
             )}
           </div>
         </div>
       )}
+
+      {/* 首发确认（v1.4.12）：发送是写操作，本次打开软件只提醒一次 */}
+      <Dialog open={confirmSendOpen} onOpenChange={setConfirmSendOpen}>
+        <DialogContent className="max-w-md">
+          <DialogHeader>
+            <DialogTitle>发送私信确认</DialogTitle>
+            <DialogDescription>
+              这会以你当前登录的抖音账号真实发出一条私信。发送功能刚上线、
+              尚未真机验证，建议先用小号给自己发一条测试，确认对方能收到、
+              没有风控提示，再正常使用。不要连点发送。
+            </DialogDescription>
+          </DialogHeader>
+          <DialogFooter>
+            <Button variant="ghost" size="sm" onClick={() => setConfirmSendOpen(false)}>取消</Button>
+            <Button size="sm" onClick={() => {
+              setConfirmSendOpen(false);
+              setSendAcked(true);
+              void doSend();
+            }}>
+              <Send className="h-3.5 w-3.5" /> 确认发送
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
 
       {/* 另存为：桌面端无目录选择桥接，用可编辑路径（留空=下载目录） */}
       <Dialog open={Boolean(saveAsMsg)} onOpenChange={(open) => { if (!open) setSaveAsMsg(null); }}>

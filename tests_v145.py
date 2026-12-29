@@ -7,7 +7,7 @@ fails=[]
 def check(n,c,d=""):
     print(("PASS " if c else "FAIL ")+n+(f" | {d}" if d and not c else ""))
     if not c: fails.append(n)
-check("version 1.4.11", server.APP_VERSION=="1.4.11")
+check("version 与前端一致", server.APP_VERSION in open("frontend/src/lib/app-config.ts",encoding="utf-8").read())
 src=open("desktop.py").read()
 check("等页面就绪再fetch", "_wait_page_ready" in src and 'state.get("title")' in src)
 check("原生sessionid判定", "_native_cookie_names" in src)

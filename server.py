@@ -385,7 +385,13 @@ def candidates_from_aweme(aweme):
             "gear": br.get("gear_name") or "",
             "quality_type": br.get("quality_type") or 0,
             "data_size": pa.get("data_size") or 0,
-            "is_h265": bool(br.get("is_h265")),
+            # is_h265 缺失/为字符串时靠 gear_name 兜底判定：
+            # bytevc1/hevc 档就是 H265，误判成 H264 会被选作
+            # 在线播放流，WebView2 解不了画面只出声（黑屏有声）
+            "is_h265": bool(br.get("is_h265")) and str(
+                br.get("is_h265")).lower() not in ("0", "false")
+                or any(k in str(br.get("gear_name") or "").lower()
+                       for k in ("bytevc", "h265", "hevc")),
         })
     if not out:
         for key in ("play_addr_h264", "play_addr", "download_addr", "dash_addr"):
@@ -620,33 +626,109 @@ def _bgm_candidates_from_music_detail(data):
     walk(data or {})
     return out
 
-def _probe_bgm_candidates(cands, cookie=""):
-    """服务端逐个 Range 探活，只把真返回音频/视频流的排前面，
-    前端不再对死地址逐个等 error。返回 (排序后, 诊断列表)。"""
+def _probe_bgm_candidates_detailed(cands, cookie=""):
+    """服务端逐个探活，返回 (通的, 不通的, 诊断列表)。
+
+    探活的请求形状必须与 media_proxy 实际转发一致，否则探活判死、
+    代理却能播（或反之）：代理依次试 带Cookie+Referer /
+    无Cookie带Referer / 裸请求 三种头，且客户端不带 Range 时
+    代理也不带 Range。旧探活只试两种头且恒带 Range，CDN 拒
+    Range/拒 Cookie 时把能播的地址也判死。"""
     good, bad, diag = [], [], []
+    base_variants = [
+        {"User-Agent": UA, "Referer": "https://www.douyin.com/",
+         "Accept-Encoding": "identity",
+         **({"Cookie": cookie} if cookie else {})},
+        {"User-Agent": UA, "Referer": "https://www.douyin.com/",
+         "Accept-Encoding": "identity"},
+        {"User-Agent": UA, "Accept-Encoding": "identity"},
+    ]
     for u in cands[:12]:
         host = urllib.parse.urlparse(u).hostname or ""
         ok = False; note = ""
-        for hdrs in ({"User-Agent": UA, "Referer": "https://www.douyin.com/",
-                      "Range": "bytes=0-1", "Accept-Encoding": "identity",
-                      **({"Cookie": cookie} if cookie else {})},
-                     {"User-Agent": UA, "Range": "bytes=0-1",
-                      "Accept-Encoding": "identity"}):
-            try:
-                req = urllib.request.Request(u, headers=hdrs)
-                with urllib.request.urlopen(req, timeout=8) as r:
-                    ctype = (r.headers.get("Content-Type") or "").lower()
-                    r.read(2)
-                    if r.status in (200, 206) and not ctype.startswith(
-                            ("text/", "application/json")):
-                        ok = True; note = f"{r.status} {ctype}"
-                        break
-                    note = f"{r.status} {ctype or '无类型'}"
-            except Exception as e:
-                note = f"{type(e).__name__} {getattr(e, 'code', '')}".strip()
+        # 先 Range 探（与 audio 元素经代理的请求一致），全灭再
+        # 无 Range 探一轮（代理无 Range 时的形状）
+        for use_range in (True, False):
+            if ok:
+                break
+            for base in base_variants:
+                hdrs = dict(base)
+                if use_range:
+                    hdrs["Range"] = "bytes=0-1"
+                try:
+                    req = urllib.request.Request(u, headers=hdrs)
+                    with urllib.request.urlopen(req, timeout=8) as r:
+                        ctype = (r.headers.get("Content-Type") or "").lower()
+                        r.read(2)
+                        if r.status in (200, 206) and not ctype.startswith(
+                                ("text/", "application/json")):
+                            ok = True; note = f"{r.status} {ctype}"
+                            break
+                        note = f"{r.status} {ctype or '无类型'}"
+                except Exception as e:
+                    note = f"{type(e).__name__} {getattr(e, 'code', '')}".strip()
         diag.append(f"{host}:{'通' if ok else '不通'}({note})")
         (good if ok else bad).append(u)
+    return good, bad, diag
+
+
+def _probe_bgm_candidates(cands, cookie=""):
+    """兼容旧调用：返回 (通的在前+不通的, 诊断列表)。"""
+    good, bad, diag = _probe_bgm_candidates_detailed(cands, cookie)
     return good + bad, diag
+
+
+def refresh_bgm_candidates(aweme_id, music_id="", cookie=""):
+    """BGM 刷新：同源详情 + music/detail 取新鲜地址，探活后只回
+    真能播的。任一来源失败不拖垮其他来源（旧实现同源已拿到
+    候选后仍无条件 fetch_detail，详情被风控抛错就整单失败，
+    前端只看到「刷新失败」）；全探不通时 success=False 并带
+    诊断，不再把死地址原样回给前端逐个重试一遍。"""
+    cands, errors = [], []
+    if webview_available():
+        try:
+            _wv = webview_search(
+                "/aweme/v1/web/aweme/detail/",
+                {**_base_params(cookie), "aweme_id": aweme_id})
+            _detail = (_wv or {}).get("aweme_detail") or {}
+            if _detail:
+                music_id = music_id or _music_id_of(_detail.get("music"))
+                cands = _aweme_bgm_candidates(
+                    _detail, bool(_detail.get("images")))
+        except Exception as e:
+            errors.append(f"同源详情 {type(e).__name__}")
+        if music_id:
+            try:
+                _md = webview_search(
+                    "/aweme/v1/web/music/detail/",
+                    {**_base_params(cookie), "music_id": music_id})
+                fresh = [u for u in _bgm_candidates_from_music_detail(_md)
+                         if u not in cands]
+                cands = fresh + cands
+            except Exception as e:
+                errors.append(f"music/detail {type(e).__name__}")
+    if not cands:
+        # 同源没拿到才走后端详情/分享页兜底；抛错只记诊断
+        try:
+            item = fetch_detail(aweme_id, cookie)
+            for _u in item.get("bgm_candidates") or []:
+                if _u not in cands:
+                    cands.append(_u)
+            if not cands and item.get("bgm_url"):
+                cands.append(item["bgm_url"])
+        except Exception as e:
+            errors.append(f"详情兜底 {e}")
+    good, _bad, diag = _probe_bgm_candidates_detailed(cands, cookie)
+    if good:
+        return {"success": True, "bgm_url": good[0],
+                "bgm_candidates": good, "bgm_diag": diag,
+                "bgm_errors": errors}
+    return {"success": False, "bgm_url": "", "bgm_candidates": [],
+            "bgm_diag": diag, "bgm_errors": errors,
+            "message": "BGM 刷新后仍无可播地址（"
+                       + ("；".join(diag) or "没取到配乐地址")
+                       + ("；" + "；".join(errors) if errors else "")
+                       + "）"}
 
 
 def classify_media(aweme, images=None, live_photos=None, cands=None):
@@ -1934,7 +2016,8 @@ def fetch_user_videos(sec_uid, cookie, cursor="0", count=20, _force=False, prefe
             def _bg():
                 try:
                     fetch_user_videos(sec_uid, cookie, cursor, count,
-                                      _force=True)
+                                      _force=True,
+                                      prefer_webview=prefer_webview)
                 except Exception:
                     pass
                 finally:
@@ -1957,7 +2040,12 @@ def fetch_user_videos(sec_uid, cookie, cursor="0", count=20, _force=False, prefe
         if not data or data.get("status_code") not in (0, None):
             return None
         items = summarize_list(data.get("aweme_list"))
-        if not items and cursor not in ("0", 0):
+        if not items:
+            # 空列表不算成功：风控/参数形状不对时同源接口常回
+            # status_code=0 + 空 aweme_list，旧实现把首屏空列表
+            # 当成功缓存 300 秒且永不回退后端请求，主页作品
+            # 整块空白。回退 api_get 变体；真没作品的账号由
+            # api_get 路径回空列表（那才是可信的空）。
             return None
         result = {"items": items,
                   "cursor": str(data.get("max_cursor") or "0"),
@@ -2571,7 +2659,7 @@ def remove_failed(aweme_id):
 
 
 # ---------- better-douyin 界面契约（contracts.ts 形状） ----------
-APP_VERSION = "1.4.11"
+APP_VERSION = "1.4.12"
 
 def _is_desktop_backend():
     return os.environ.get("DOUCANG_DESKTOP") == "1" or bool(getattr(sys, "frozen", False))
@@ -2582,10 +2670,30 @@ def _cmp_version(a, b):
     pa += [0]*(3-len(pa)); pb += [0]*(3-len(pb))
     return (pa>pb)-(pa<pb)
 
+CLOSE_ACTIONS = ("ask", "exit", "tray")
+
+def normalize_close_action(cfg):
+    """关闭窗口行为：ask=每次弹窗选 / exit=直接退出清干净 /
+    tray=最小化到托盘。旧版只有 tray_minimize 布尔：True 迁移为
+    tray；False/未设置迁移为 ask（新版首次关闭弹窗选并记住，
+    设置里可改回任意一种）。非法值一律 ask，不猜。"""
+    cfg = cfg or {}
+    action = str(cfg.get("close_action") or "").strip().lower()
+    if action in CLOSE_ACTIONS:
+        return action
+    if cfg.get("tray_minimize"):
+        return "tray"
+    return "ask"
+
 def check_latest_release(opener=None):
-    """后端查最新 Release：直连 GitHub API 失败自动换国内镜像查，
-    避免 WebView 前端 fetch 被网络/CORS 拦下后误判为只能手动下载。
-    返回与前端 checkUpdate 相同形状；全失败 success=False 透传原因。"""
+    """后端查最新 Release（/releases/latest，旧版跨多个版本也
+    直接升到最新一版，不逐版升级）：直连 GitHub API 失败自动换
+    国内镜像查，避免 WebView 前端 fetch 被网络/CORS 拦下后误判
+    为只能手动下载。强制更新：只要有新版 has_update/forced 恒为
+    True（含同版上次更新失败——失败原因透传供弹窗展示并手动
+    重试，不再压掉提示放行旧版，也不会自动重试成循环）。
+    返回与前端 checkUpdate 相同形状；全失败 success=False 透传原因
+    （查不到新版信息时不锁死软件，前端稍后自动重查）。"""
     api="https://api.github.com/repos/yunsheng7788/doucang/releases/latest"
     sources=[("GitHub Release",api),
              ("国内镜像 gh-proxy.org","https://gh-proxy.org/"+api),
@@ -2612,15 +2720,17 @@ def check_latest_release(opener=None):
                 attempt=_up.read_update_attempt(_base)
             except Exception:
                 attempt={}
-            # v1.4.7 防闪退循环：同一版本已自检失败过，不再反复弹更新，
-            # 改为提示失败原因（设置页手动检查仍可见信息）
+            # 强制更新：同版上次自检失败也不放行旧版，has_update
+            # 保持 True，失败原因透传弹窗；重试只由用户点按钮触发，
+            # 不自动重试，不会闪退循环
             failed_same=bool(has and attempt.get("version")==latest
                              and attempt.get("status")=="preflight_failed")
-            return {"success":True,"has_update":has and not failed_same,"version":latest,
+            return {"success":True,"has_update":has,"forced":has,
+                "direct_to_latest":True,"version":latest,
                 "update_failed_same_version":failed_same,
                 "update_failure_detail":attempt.get("detail","") if failed_same else "",
                 "current_version":APP_VERSION,"notes":str(rel.get("body") or ""),
-                "message":(f"v{latest} 上次更新未成功：{attempt.get('detail','')}，可在设置里再次点更新重试" if failed_same else (f"发现新版本 v{latest}" if has else "已是最新版本")),
+                "message":(f"v{latest} 上次更新未成功：{attempt.get('detail','')}，请点「立即更新」重试" if failed_same else (f"发现新版本 v{latest}，必须更新后才能继续使用" if has else "已是最新版本")),
                 "html_url":rel.get("html_url") or "https://github.com/yunsheng7788/doucang/releases/latest",
                 "download_url":(asset or {}).get("browser_download_url") or "",
                 "asset_name":(asset or {}).get("name") or "",
@@ -2631,7 +2741,8 @@ def check_latest_release(opener=None):
                 "source_label":label,"desktop":_is_desktop_backend()}
         except Exception as e:
             errors.append(f"{label}：{e}")
-    return {"success":False,"has_update":False,"version":APP_VERSION,
+    return {"success":False,"has_update":False,"forced":False,
+        "direct_to_latest":True,"version":APP_VERSION,
         "current_version":APP_VERSION,"download_url":"","manual_only":True,
         "desktop":_is_desktop_backend(),
         "message":"检查更新失败（"+"；".join(errors)+"），请稍后重试",
@@ -2842,6 +2953,11 @@ def app_config():
         "save_cover": bool(cfg.get("save_cover")),
         "save_caption": bool(cfg.get("save_caption")),
         "clipboard_watch": bool(cfg.get("clipboard_watch")),
+        # 关闭行为 ask/exit/tray（旧 tray_minimize 迁移见
+        # normalize_close_action）；tray_minimize 保留给旧前端读
+        "close_action": normalize_close_action(cfg),
+        "tray_minimize": normalize_close_action(cfg) == "tray",
+        "auto_check_update": True,  # 强制更新：启动必查，不可关
         "cookie": current_cookie(cfg), "cookie_set": bool(current_cookie(cfg)),
         "accounts": public_accounts(cfg),
         "current_sec_uid": current_sec_uid(cfg),
@@ -2887,9 +3003,21 @@ def save_app_config(body):
     if dl:
         cfg["download_dir"] = str(dl).strip()
     for k in ("filename_template", "max_concurrent", "download_quality", "proxy", "theme",
-              "save_cover", "save_caption", "clipboard_watch", "tray_minimize", "auto_check_update"):
+              "save_cover", "save_caption", "clipboard_watch"):
         if k in body:
             cfg[k] = body[k]
+    # 关闭行为：close_action 为准并同步旧 tray_minimize；只传旧
+    # tray_minimize 的旧前端映射为 tray/ask。非法值不落盘。
+    if "close_action" in body:
+        action = str(body.get("close_action") or "").strip().lower()
+        if action in CLOSE_ACTIONS:
+            cfg["close_action"] = action
+            cfg["tray_minimize"] = action == "tray"
+    elif "tray_minimize" in body:
+        cfg["tray_minimize"] = bool(body["tray_minimize"])
+        cfg["close_action"] = "tray" if body["tray_minimize"] else "ask"
+    # auto_check_update 已强制开启，旧前端传 False 也不落盘关闭
+    cfg["auto_check_update"] = True
     if body.get("current_sec_uid"):
         cfg["current_sec_uid"] = body["current_sec_uid"]
         _sync_legacy(cfg)
@@ -3497,40 +3625,13 @@ class Handler(BaseHTTPRequestHandler):
                                        "cursor_str": result["cursor"],
                                        "total_count": len(videos)})
             if path == "/api/app/bgm-refresh":
-                # v1.4.11 BGM 深查：music/detail 同源取新鲜 mp3 +
-                # 详情候选合并后服务端探活排序，只回真能播的在前
-                aweme_id = (query.get("aweme_id") or [""])[0]
-                music_id = (query.get("music_id") or [""])[0]
-                _ck_cookie = current_cookie(get_config())
-                cands = []
-                if webview_available():
-                    _wv = webview_search(
-                        "/aweme/v1/web/aweme/detail/",
-                        {**_base_params(_ck_cookie), "aweme_id": aweme_id})
-                    _detail = (_wv or {}).get("aweme_detail") or {}
-                    if _detail:
-                        music_id = music_id or _music_id_of(
-                            _detail.get("music"))
-                        cands = _aweme_bgm_candidates(
-                            _detail, bool(_detail.get("images")))
-                    if music_id:
-                        _md = webview_search(
-                            "/aweme/v1/web/music/detail/",
-                            {**_base_params(_ck_cookie),
-                             "music_id": music_id})
-                        for _u in _bgm_candidates_from_music_detail(_md):
-                            if _u not in cands:
-                                cands.insert(0, _u)
-                item = fetch_detail(aweme_id, _ck_cookie)
-                music_id = music_id or str(
-                    (item.get("music") or {}).get("id") or "")
-                for _u in item.get("bgm_candidates") or []:
-                    if _u not in cands:
-                        cands.append(_u)
-                cands, _diag = _probe_bgm_candidates(cands, _ck_cookie)
-                return self.send_json({"success": True,
-                    "bgm_url": cands[0] if cands else (item.get("bgm_url") or ""),
-                    "bgm_candidates": cands, "bgm_diag": _diag})
+                # BGM 深查：同源详情 + music/detail 取新鲜地址，
+                # 探活后只回真能播的；任一来源失败不拖垮整单
+                # （见 refresh_bgm_candidates）
+                return self.send_json(refresh_bgm_candidates(
+                    (query.get("aweme_id") or [""])[0],
+                    (query.get("music_id") or [""])[0],
+                    current_cookie(get_config())))
             if path == "/api/app/comments":
                 cfg = get_config()
                 result = fetch_comments((query.get("aweme_id") or [""])[0],

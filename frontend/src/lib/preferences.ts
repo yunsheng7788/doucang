@@ -105,7 +105,12 @@ export function pickDefaultQualityKey(
   if (preference === "auto" || options.length === 0) return "auto";
   const real = options.filter((option) => !option.isAuto);
   if (real.length === 0) return "auto";
-  const byHeightDesc = [...real].sort(
+  // 默认档避开 H265：WebView2 对 H265 支持依赖系统解码器，
+  // 选中常黑屏有声。有 H264 时只在 H264 里挑；用户在画质
+  // 菜单手动选 H265 不受影响。
+  const h264 = real.filter((option) => option.codec !== "H.265");
+  const pool = h264.length > 0 ? h264 : real;
+  const byHeightDesc = [...pool].sort(
     (a, b) => (b.height || 0) - (a.height || 0) || b.bitRate - a.bitRate
   );
   if (preference === "highest") return byHeightDesc[0].key;

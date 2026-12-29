@@ -270,8 +270,14 @@ export function FullscreenPlayer({
   const mediaMusicUrl = getVideoBgmUrl(currentVideo, currentMedia);
   const musicUrl = hasMultipleMedia ? workMusicUrl || mediaMusicUrl : mediaMusicUrl;
   const bgmProxyUrl = musicUrl ? mediaProxyUrl(musicUrl, "audio") : "";
-  const bgmProxyCandidates = getVideoBgmCandidates(currentVideo).map(
-    (u) => mediaProxyUrl(u, "audio"));
+  // 候选数组必须 memo：每渲染新建数组会让 usePlayerBgm 的
+  // ensure/play/判定 effect 每渲染重跑（进度条每帧渲染），
+  // 与 audio 元素释放叠加把候选逐个烧掉、BGM 恒无声。
+  const bgmProxyCandidates = useMemo(
+    () => getVideoBgmCandidates(currentVideo).map(
+      (u) => mediaProxyUrl(u, "audio")),
+    [currentVideo]
+  );
   const effectiveVolume = muted ? 0 : volume;
   // 独立 BGM 只用于图片/实况（无原声）与 DASH 纯视频流；
   // 普通视频自带原声，再叠 BGM 就是双重声音（hasMultipleMedia 不能作为触发条件）。
@@ -348,6 +354,19 @@ export function FullscreenPlayer({
     videoRef.current = node;
   }, []);
 
+  // audio 的 ref 回调必须稳定：内联箭头每渲染换身份，React 19
+  // 会先以 null 调用旧 ref 再 attach 新 ref，旧回调里的释放
+  // 逻辑于是每渲染把 BGM 的 src 剥掉一次——地址全被判播不了、
+  // 刷新也救不回来（BGM 无声根因）。稳定后 null 只在卸载时来。
+  const setBgmElementRef = useCallback((node: HTMLAudioElement | null) => {
+    if (!node) {
+      releaseMediaElement(bgmRef.current);
+      (bgmRef as MutableRefObject<HTMLAudioElement | null>).current = null;
+      return;
+    }
+    (bgmRef as MutableRefObject<HTMLAudioElement | null>).current = node;
+  }, []);
+
   const goToVideo = useCallback((index: number) => {
     if (index < 0 || index >= videos.length) return;
     mediaAdvanceSeqRef.current += 1;
@@ -356,6 +375,9 @@ export function FullscreenPlayer({
     clearLoadTimers();
     stopVideoProgressLoop();
     releaseMediaElement(videoRef.current);
+    // 滚轮切作品同步停旧 BGM，不等新作品判定 effect，
+    // 否则旧配乐会串到新画面上（新作品无 BGM 时尤其明显）
+    releaseMediaElement(bgmRef.current);
     setCurrentIndex(index);
     setMediaTransition({ index: 0, direction: 0 });
     setCurrentTime(0);
@@ -1041,12 +1063,12 @@ export function FullscreenPlayer({
     mediaSwitchingRef.current = false;
   }, [clearLoadTimers]);
 
-  const handleMediaFailure = useCallback(async () => {
+  const handleMediaFailure = useCallback(async (blackScreen = false) => {
     clearLoadTimers();
     stopVideoProgressLoop();
     mediaSwitchingRef.current = false;
 
-    const mediaErrorCode = videoRef.current?.error?.code || 0;
+    const mediaErrorCode = blackScreen ? 3 : (videoRef.current?.error?.code || 0);
     const errorNames: Record<number, string> = {
       1: "播放被中断", 2: "网络错误（代理/CDN 拉取失败）",
       3: "解码失败（编码不兼容，已自动降档）", 4: "地址不可用或格式不支持",
@@ -1054,10 +1076,13 @@ export function FullscreenPlayer({
     // 降级链：候选地址（H264 高→低、备用线路）逐个换，换完再刷新详情
     if (currentMedia?.type === "video" && currentVideo?.aweme_id) {
       triedUrlsRef.current.add(currentPlaybackUrl);
+      // H264 档排最前：黑屏有声多为 H265 视频轨解不了，
+      // 降级先换编码再换线路，别在 H265 候选里打转
       const candidates = Array.from(new Set([
+        ...qualityOptions.filter((o) => !o.isAuto && o.codec === "H.264").map((o) => o.url),
+        currentVideo.video?.play_addr_h264 || "",
         ...(currentVideo.video?.play_addr_candidates || []),
         ...qualityOptions.filter((o) => !o.isAuto).map((o) => o.url),
-        currentVideo.video?.play_addr_h264 || "",
         currentVideo.video?.play_addr_lowbr || "",
       ].filter(Boolean)));
       const next = candidates.find((u) => !triedUrlsRef.current.has(u));
@@ -1071,7 +1096,7 @@ export function FullscreenPlayer({
         return;
       }
     }
-    const canAutoRetry =
+    const canAutoRetry = !blackScreen &&
       (typeof navigator === "undefined" || navigator.onLine !== false) &&
       (mediaErrorCode === 0 || mediaErrorCode === 2 || mediaErrorCode === 4) &&
       autoRetryCountRef.current < PLAYER_VIDEO_MAX_AUTO_RETRIES;
@@ -1092,6 +1117,22 @@ export function FullscreenPlayer({
     setShowLoadStatus(true);
   }, [clearLoadTimers, currentMedia?.type, currentPlaybackUrl, currentVideo,
       qualityOptions, refreshCurrentVideoDetail, retryCurrentMedia, stopVideoProgressLoop]);
+  // 黑屏有声检测：H265/bytevc 视频轨在 WebView2 解不了时
+  // 音频照播、readyState 照常推进、不触发 error，旧代码把
+  // loadeddata/canplay 直接当就绪，永不降级。判据是元数据
+  // 已到但 videoWidth=0（无可显示画面）；同一地址只判一次，
+  // 判中走降级链换 H264。返回 true 表示已按黑屏处理。
+  const blackScreenCheckedRef = useRef("");
+  const checkBlackScreen = useCallback((node: HTMLVideoElement): boolean => {
+    if (!currentMedia || !isVideoLikeMedia(currentMedia)) return false;
+    if (node.readyState < HTMLMediaElement.HAVE_METADATA) return false;
+    if (node.videoWidth > 0 && node.videoHeight > 0) return false;
+    const key = `${currentVideo?.aweme_id || ""}::${currentPlaybackUrl}`;
+    if (blackScreenCheckedRef.current === key) return true;
+    blackScreenCheckedRef.current = key;
+    void handleMediaFailure(true);
+    return true;
+  }, [currentMedia, currentPlaybackUrl, currentVideo?.aweme_id, handleMediaFailure]);
   const handleImageLoad = useCallback(() => {
     markMediaReady();
     releaseMediaSwitchSoon();
@@ -1610,6 +1651,7 @@ export function FullscreenPlayer({
             onLoadedData={(event) => {
               applyPlaybackRateToNode(event.currentTarget, playbackRateRef.current);
               syncVideoProgress(event.currentTarget);
+              if (checkBlackScreen(event.currentTarget)) return;
               markMediaReady();
               resumeVideoIfDesired(event.currentTarget);
             }}
@@ -1620,12 +1662,15 @@ export function FullscreenPlayer({
               applyPlaybackRateToNode(event.currentTarget, playbackRateRef.current);
               restorePendingQualitySeek(event.currentTarget);
               syncVideoProgress(event.currentTarget);
+              if (checkBlackScreen(event.currentTarget)) return;
               markMediaReady();
               releaseMediaSwitchSoon();
               resumeVideoIfDesired(event.currentTarget);
             }}
             onTimeUpdate={(event) => {
               syncVideoProgress(event.currentTarget);
+              if (event.currentTarget.currentTime > 0
+                && checkBlackScreen(event.currentTarget)) return;
               if (loadState !== "ready" && event.currentTarget.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA) {
                 markMediaReady();
               }
@@ -1649,6 +1694,7 @@ export function FullscreenPlayer({
               }
               playingRef.current = true;
               syncVideoProgress(event.currentTarget);
+              if (checkBlackScreen(event.currentTarget)) return;
               if (loadState !== "ready") {
                 markMediaReady();
               }
@@ -1820,16 +1866,7 @@ export function FullscreenPlayer({
             </div>
           </div>
           <audio
-            ref={(node) => {
-              // 卸载时 ref.current 在 effect cleanup 前已被置空，
-              // 必须在 ref 回调里释放，否则 BGM 脱离 DOM 后继续播放。
-              if (!node) {
-                releaseMediaElement(bgmRef.current);
-                (bgmRef as MutableRefObject<HTMLAudioElement | null>).current = null;
-                return;
-              }
-              (bgmRef as MutableRefObject<HTMLAudioElement | null>).current = node;
-            }}
+            ref={setBgmElementRef}
             className="hidden"
             onLoadedMetadata={(event) => applyPlaybackRateToNode(event.currentTarget, playbackRateRef.current)}
             onCanPlay={(event) => applyPlaybackRateToNode(event.currentTarget, playbackRateRef.current)}

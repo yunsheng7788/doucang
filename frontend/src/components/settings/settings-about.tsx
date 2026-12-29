@@ -236,11 +236,11 @@ export function SettingsAboutTab({
             {updateStatus === "manual_only" && (
               <Button
                 variant="default"
-                onClick={() => void openExternalUrl(updateInfo?.html_url || GITHUB_URL)}
+                onClick={handleCheckUpdate}
                 className="flex-1 h-9 rounded-[8px] text-[0.76rem] gap-1 cursor-pointer"
               >
                 <RefreshCw className="w-3.5 h-3.5" />
-                打开 Release 页面
+                重新检查更新包
               </Button>
             )}
 

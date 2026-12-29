@@ -28,8 +28,12 @@ export interface AppConfig {
   save_cover?: boolean;
   save_caption?: boolean;
   clipboard_watch?: boolean;
-  /** 启动自动检查更新（后端若支持则同步，前端以 localStorage 为准） */
+  /** 强制更新：启动必查，有新版不更新不能用，恒为 true 不可关 */
   auto_check_update?: boolean;
+  /** 关闭窗口行为：ask 每次弹窗选 / exit 直接退出清干净 / tray 最小化到托盘 */
+  close_action?: "ask" | "exit" | "tray";
+  /** 旧字段兼容：close_action === "tray" 时为 true */
+  tray_minimize?: boolean;
   proxy: string | null;
   ssl_verify?: boolean;
   cookie: string;

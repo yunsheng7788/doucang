@@ -236,10 +236,25 @@ def _cookie_inject_js(cookie_str, include_session=False):
     return "\n".join(lines)
 
 
+def decide_close_action(cfg, quitting=False):
+    """点窗口关闭时怎么办（纯函数可测）：返回 exit/tray/ask。
+    已在退出流程（托盘退出/更新重启）直接 exit 不再弹窗；
+    其余按配置 close_action（旧 tray_minimize 由 server 迁移）。"""
+    if quitting:
+        return "exit"
+    return server.normalize_close_action(cfg)
+
+
 class Api:
     """暴露给前端 window.pywebview.api 的桌面能力。"""
 
     def __init__(self):
+        # main() 注入的关闭/退出处理（见 bind_close_handlers）；
+        # 未注入（源码调试/测试）时 quit_app 退化为直接退出进程
+        self._quit_handler = None
+        self._minimize_handler = None
+        self._stop_tray_handler = None
+        self._close_prompt_done = None
         self._login_window = None
         self._login_cancelled = False
         self._verify_window = None
@@ -255,6 +270,60 @@ class Api:
         """前端确认 pywebview api 已就绪且内置更新通道可用。"""
         return {"success": True, "desktop": True,
                 "frozen": bool(getattr(sys, "frozen", False))}
+
+    def bind_close_handlers(self, quit_handler=None, minimize_handler=None,
+                            stop_tray_handler=None, prompt_done=None):
+        """main() 注入窗口/托盘/后端清理逻辑（Api 本身不持有窗口）。"""
+        self._quit_handler = quit_handler
+        self._minimize_handler = minimize_handler
+        self._stop_tray_handler = stop_tray_handler
+        self._close_prompt_done = prompt_done
+
+    def quit_app(self):
+        """彻底退出：停托盘、销毁全部窗口（含隐藏搜索窗）、停后端、
+        退出进程，不留托盘图标不留后台。强制更新弹窗的「退出软件」
+        与托盘「退出」共用此路。延迟一拍执行，让本次 JS 调用先返回。"""
+        def _run():
+            time.sleep(0.2)
+            if self._quit_handler is not None:
+                self._quit_handler()
+            else:
+                os._exit(0)
+        threading.Thread(target=_run, daemon=True).start()
+        return {"success": True, "message": "正在退出…"}
+
+    def minimize_to_tray(self):
+        """隐藏主窗口到系统托盘；托盘不可用时返回失败原因，
+        绝不把窗口藏到找不回来的地方。"""
+        if self._minimize_handler is None:
+            return {"success": False,
+                    "message": "系统托盘不可用，无法最小化到托盘"}
+        ok, detail = self._minimize_handler()
+        return {"success": bool(ok), "message": detail or ""}
+
+    def resolve_close_choice(self, action, remember=False):
+        """关闭弹窗的选择回传：action=exit/tray/cancel。
+        remember=True 时先把选择落盘（close_action，设置里可改）
+        再执行，退出前落盘保证下次生效；cancel 只关弹窗不退出。"""
+        action = str(action or "").strip().lower()
+        if action not in ("exit", "tray", "cancel"):
+            return {"success": False, "message": f"未知关闭选择：{action}"}
+        if self._close_prompt_done is not None:
+            try:
+                self._close_prompt_done()
+            except Exception:
+                pass
+        if action == "cancel":
+            return {"success": True, "message": "已取消关闭"}
+        if remember:
+            try:
+                server.save_app_config({"close_action": action})
+            except Exception as exc:
+                return {"success": False,
+                        "message": f"保存关闭选择失败：{exc}"}
+        if action == "tray":
+            return self.minimize_to_tray()
+        return self.quit_app()
 
     def get_update_progress(self):
         """更新进度：percent/downloaded/total/speed_bps/status/message/
@@ -394,6 +463,8 @@ class Api:
         def _exit_soon():
             time.sleep(0.8)
             try:
+                if self._stop_tray_handler is not None:
+                    self._stop_tray_handler()
                 for w in list(webview.windows):
                     try:
                         w.destroy()
@@ -860,25 +931,99 @@ def main(argv=None):
     _win = webview.create_window("抖藏 DouCang", f"http://127.0.0.1:{PORT}",
                           width=1180, height=800, min_size=(900, 600),
                           js_api=api)
-    # v1.4.8 系统托盘；关窗默认直接退出清干净，托盘最小化为设置可选（默认关）
-    _quit = {"flag": False}
-    def _tray_quit(icon=None, item=None):
-        _quit["flag"] = True
-        try:
-            if icon: icon.stop()
-        except Exception: pass
-        try: _win.destroy()
-        except Exception: pass
-    def _on_closing():
-        try: _min = server.get_config().get("tray_minimize", False)
-        except Exception: _min = False
-        if _min and not _quit["flag"]:
-            try: _win.hide()
+    # 关闭选择：ask 弹窗选退出/最小化到托盘（可记住，设置可改），
+    # exit 直接退出清干净，tray 最小化到托盘。旧 tray_minimize
+    # 配置由 server.normalize_close_action 迁移。
+    _state = {"quitting": False, "icon": None, "tray_ready": False,
+              "prompting": False}
+    def _stop_tray():
+        _state["tray_ready"] = False
+        icon = _state.get("icon")
+        if icon is not None:
+            try: icon.stop()
             except Exception: pass
+    def _force_quit():
+        """退出清所有：停托盘、销毁全部窗口（含隐藏搜索/登录窗，
+        否则 webview.start 不返回、进程残留）、停后端、退出进程，
+        任务管理器不留进程、右下角不留托盘图标。"""
+        if _state["quitting"]:
+            return
+        _state["quitting"] = True
+        _stop_tray()
+        try:
+            for w in list(webview.windows):
+                try: w.destroy()
+                except Exception: pass
+        except Exception: pass
+        def _finish():
+            try: httpd.shutdown()
+            except Exception: pass
+            # 等 WebView2 子进程随窗口销毁退出，再退主进程
+            time.sleep(0.4)
+            os._exit(0)
+        threading.Thread(target=_finish, daemon=True).start()
+        # httpd.shutdown 万一挂住也不能留后台：兜底强退
+        threading.Timer(3.0, lambda: os._exit(0)).start()
+    def _tray_quit(icon=None, item=None):
+        _force_quit()
+    def _minimize_to_tray():
+        # 托盘还没起好就等一小会；始终不可用则报原因不藏窗口
+        for _ in range(30):
+            if _state["tray_ready"]:
+                break
+            time.sleep(0.1)
+        if not _state["tray_ready"]:
+            return False, "系统托盘不可用（托盘组件未启动），无法最小化到托盘，请选择退出软件"
+        try:
+            _win.hide()
+            return True, "已最小化到托盘，点托盘图标可恢复窗口"
+        except Exception as exc:
+            return False, f"最小化到托盘失败：{exc}"
+    def _prompt_close_choice():
+        """通知前端弹关闭选择框。前端没就绪（启动中/页面异常）
+        重试数秒，仍不行直接退出，绝不让窗口关不掉。"""
+        if _state["prompting"] or _state["quitting"]:
+            return
+        _state["prompting"] = True
+        def _dispatch():
+            js = ("window.__doucangCloseReady"
+                  " ? (window.dispatchEvent(new CustomEvent("
+                  "'doucang-close-request')), 'ok') : 'not-ready'")
+            for _ in range(20):
+                if _state["quitting"] or not _state["prompting"]:
+                    return
+                try:
+                    if _win.evaluate_js(js) == "ok":
+                        return
+                except Exception:
+                    pass
+                time.sleep(0.5)
+            _state["prompting"] = False
+            _force_quit()  # 前端无响应：退出清干净，不留关不掉的窗口
+        threading.Thread(target=_dispatch, daemon=True).start()
+    def _on_closing():
+        try:
+            action = decide_close_action(server.get_config(),
+                                         quitting=_state["quitting"])
+        except Exception:
+            action = "ask"
+        if action == "tray":
+            threading.Thread(target=lambda: (
+                _minimize_to_tray()[0] or _prompt_close_choice()),
+                daemon=True).start()
             return False  # 取消关闭，最小化到托盘
-        return True
+        if action == "exit":
+            threading.Thread(target=_force_quit, daemon=True).start()
+            return False  # 由 _force_quit 销毁全部窗口后退出
+        _prompt_close_choice()
+        return False  # 取消关闭，等用户在弹窗里选
     try: _win.events.closing += _on_closing
     except Exception: pass
+    api.bind_close_handlers(
+        quit_handler=_force_quit,
+        minimize_handler=_minimize_to_tray,
+        stop_tray_handler=_stop_tray,
+        prompt_done=lambda: _state.update(prompting=False))
     def _tray_thread():
         try:
             import pystray
@@ -890,8 +1035,11 @@ def main(argv=None):
             _icon = pystray.Icon("DouCang", _img, "抖藏 DouCang",
                 menu=pystray.Menu(pystray.MenuItem("显示窗口",_show,default=True),
                                   pystray.MenuItem("退出",_tray_quit)))
+            _state["icon"] = _icon
+            _state["tray_ready"] = True
             _icon.run()
-        except Exception: pass
+        except Exception:
+            _state["tray_ready"] = False
     threading.Thread(target=_tray_thread, daemon=True).start()
     # 图标随打包内嵌在 _MEIPASS/assets（--add-data），源码版在同目录
     icon_root = getattr(sys, "_MEIPASS", None) or os.path.dirname(
@@ -915,12 +1063,11 @@ def main(argv=None):
             webview.start(private_mode=False, storage_path=storage)
         except TypeError:
             webview.start()
-    # v1.4.7 关闭清干净：停后端、强制退出进程树，任务管理器不留进程
+    # 关闭清干净：停托盘、停后端、退出进程，任务管理器不留进程
+    _stop_tray()
     try: httpd.shutdown()
     except Exception: pass
-    if getattr(sys, "frozen", False):
-        os._exit(0)
-    return 0
+    os._exit(0)
 
 
 if __name__ == "__main__":

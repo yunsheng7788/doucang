@@ -43,6 +43,10 @@ _FALLBACK_UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
 _IM_BASE = "https://imapi.douyin.com"
 _CMD_CONVERSATIONS = 2043
 _CMD_HISTORY = 301
+_CMD_SEND = 100          # 发送消息（v1.4.12 回复框）
+_MSG_TYPE_TEXT = 7       # 文本（含 [微笑] 等抖音表情码，与网页版一致）
+_SEND_TEXT_MAX = 1000    # 抖音文本消息长度上限
+_SEND_MIN_INTERVAL = 0.8  # 发送最小间隔（秒），防连点/风控
 _EXPORT_MAX_MESSAGES = 2000
 _EXPORT_MAX_PAGES = 40
 _EXPORT_PAGE_SIZE = 50
@@ -312,7 +316,12 @@ def build_envelope(command, body, inbox_type):
     return out
 
 
-def _im_post(path, command, body, inbox_type, cookie):
+def _im_post_full(path, command, body, inbox_type, cookie):
+    """同 _im_post，但返回 (error_code, error_msg, data)。
+
+    只读接口沿用 _im_post 的宽容判定；发送是写操作，必须拿到
+    error_code 本身严格判定成败，不能「有 data 就算成功」。
+    """
     payload = build_envelope(command, body, inbox_type)
     headers = {
         "User-Agent": _ua(),
@@ -340,11 +349,19 @@ def _im_post(path, command, body, inbox_type, cookie):
     if not raw:
         raise ValueError("私信接口返回空响应，可能登录已失效或被风控，"
                          "请重新扫码登录后再试")
-    return _unwrap_envelope(raw, command)
+    return _unwrap_envelope_full(raw, command)
 
 
-def _unwrap_envelope(raw, command):
-    """响应 envelope：3=error_code,4=error_msg,6=body{command: 数据}。"""
+def _im_post(path, command, body, inbox_type, cookie):
+    return _im_post_full(path, command, body, inbox_type, cookie)[2]
+
+
+def _unwrap_envelope_full(raw, command):
+    """响应 envelope：3=error_code,4=error_msg,6=body{command: 数据}。
+
+    返回 (code, msg, data)；code 非 0 且无 data 时抛错（只读口径），
+    code 非 0 但有 data 时原样交回调用方判定（发送走严格口径）。
+    """
     env = pb_parse(raw)
     code = pb_int(env, 3, 0)
     msg = pb_str(env, 4)
@@ -357,7 +374,11 @@ def _unwrap_envelope(raw, command):
     if not data and not body:
         raise ValueError("私信接口响应里没有数据，可能登录已失效，"
                          "请重新扫码登录后再试")
-    return data
+    return code or 0, msg, data
+
+
+def _unwrap_envelope(raw, command):
+    return _unwrap_envelope_full(raw, command)[2]
 
 
 # ---------------------------------------------------------------- 自己账号信息（uid/sec_uid，缓存）
@@ -937,6 +958,24 @@ def _group_avatar(core):
     return urls[0] if urls else ""
 
 
+# 发送 ticket 缓存：会话 core 字段 4 是该会话的发送 ticket（v1.4.12）。
+# 只存后端内存、绝不下发前端/不写日志（防截图与日志泄露）；每次拉
+# 会话列表刷新。前端只拿到 has_ticket 布尔。
+_ticket_cache = {}
+_ticket_lock = threading.Lock()
+
+
+def _cache_ticket(conv_id, ticket):
+    if conv_id and ticket:
+        with _ticket_lock:
+            _ticket_cache[str(conv_id)] = str(ticket)
+
+
+def _ticket_for(conv_id):
+    with _ticket_lock:
+        return _ticket_cache.get(str(conv_id or ""), "")
+
+
 def parse_conversations(data, self_uid="", self_sec_uid=""):
     """data = envelope body 内 2043 字段的解析 dict。"""
     items = []
@@ -945,6 +984,8 @@ def parse_conversations(data, self_uid="", self_sec_uid=""):
         if not core:
             continue
         conv_id = pb_str(core, 1)
+        ticket = pb_str(core, 4)
+        _cache_ticket(conv_id, ticket)
         short_id = pb_int(core, 2, 0)
         conv_type_raw = pb_one(core, 3)  # 缺失时为 None，判定不能假装是 1
         conv_type = conv_type_raw if isinstance(conv_type_raw, int) \
@@ -1027,6 +1068,8 @@ def parse_conversations(data, self_uid="", self_sec_uid=""):
                 for i in (1, 2, 3, 4, 6, 7, 8)},
             "peer_sec_uid": peer.get("sec_uid", ""),
             "peer_uid": peer.get("uid", ""),
+            # 能否回复（有发送 ticket）；ticket 本身只在后端缓存
+            "has_ticket": bool(ticket),
             "last_message": message_summary(last) if last else "",
             "last_time": last["create_time"] if last else 0,
             "unread_count": unread,
@@ -1928,6 +1971,126 @@ def listen_set(body):
     return _listen_status()
 
 
+# ---------------------------------------------------------------- 发送消息（v1.4.12 回复框）
+# 协议事实（自写实现，未抄无许可证代码）：cmd=100，请求体字段
+# 1=conversation_id 2=conversation_type 3=conversation_short_id
+# 4=content(JSON 字符串) 5=ext(键值对，可空) 6=message_type
+# 7=ticket(会话 core 字段 4) 8=client_message_id(uuid)。
+# 文本 message_type=7，content={"type":0,"text":...,"aweType":700,
+# "richTextInfos":[]}；抖音内置表情就是文本里的 [微笑] 表情码，
+# 与网页版点表情插入输入框的行为一致，不另走表情消息类型。
+# 未做（不做假按钮）：图片(27)/视频(30)/文件/语音/贴纸表情(5)发送
+# 需要先走 upload/config 拿 STS、TOS 上传、Commit 拿 uri/skey，
+# 图片本体还带 skey 加密；这条上传链未经真机验证，盲写大概率发
+# 出对方打不开的幽灵消息，故 send_media 明确报错、前端禁用并说明。
+_send_lock = threading.Lock()
+_send_last_at = [0.0]
+
+
+def build_send_body(conversation_id, conversation_type,
+                    conversation_short_id, content, message_type,
+                    ticket, client_message_id):
+    """cmd 100 发送请求体（字段号为协议事实，代码自写）。"""
+    body = b""
+    body += pb_field_str(1, str(conversation_id))
+    body += pb_field_varint(2, _to_int(conversation_type, 1) or 1)
+    body += pb_field_varint(3, _to_int(conversation_short_id))
+    body += pb_field_str(4, content)
+    body += pb_field_varint(6, int(message_type))
+    if ticket:
+        body += pb_field_str(7, str(ticket))
+    body += pb_field_str(8, str(client_message_id))
+    return body
+
+
+def text_content(text):
+    """文本消息 content JSON（aweType 700，与接收侧解析对齐）。"""
+    return json.dumps(
+        {"type": 0, "text": text, "aweType": 700, "richTextInfos": []},
+        ensure_ascii=False, separators=(",", ":"))
+
+
+def _parse_send_response(data, self_uid="", self_sec_uid=""):
+    """发送响应防御式解析：尽量提取服务端消息 id/index。
+
+    响应结构未经真机确认，只认「看起来像一条消息」的子结构
+    （含 conversation_id 或 server id 字段），提取不到就返回空，
+    前端靠刷新历史确认送达，不假装拿到回执。
+    """
+    candidates = [data] + [pb_msg(data, n) for n in (1, 2, 3)]
+    for cand in candidates:
+        if not cand:
+            continue
+        msg = parse_message(cand, self_uid, self_sec_uid)
+        if msg["server_message_id"] or msg["index"]:
+            return msg
+    return None
+
+
+def send_message(body):
+    """POST /api/app/messages/send：回复文本/表情码（写操作）。
+
+    body: conversation_id/conversation_type/conversation_short_id/text
+    可选 client_message_id（前端生成做幂等/去重，缺省后端生成）。
+    成功判定严格：envelope error_code 必须为 0，否则透传服务端
+    错误并提示不要连点重试（防风控/重复发送）。
+    """
+    cookie = _require_login("发送私信")
+    conv_id = str(body.get("conversation_id") or "").strip()
+    if not conv_id:
+        raise ValueError("缺少 conversation_id，请先打开一个会话再回复")
+    text = str(body.get("text") or "")
+    if not text.strip():
+        raise ValueError("消息内容不能为空")
+    if len(text) > _SEND_TEXT_MAX:
+        raise ValueError(f"消息太长（{len(text)} 字），抖音文本私信"
+                         f"上限 {_SEND_TEXT_MAX} 字，请分段发送")
+    ticket = _ticket_for(conv_id)
+    if not ticket:
+        raise ValueError("这个会话还没有发送凭据（ticket）：请先点"
+                         "「刷新会话」重新拉取会话列表，再打开会话回复")
+    with _send_lock:
+        wait = _SEND_MIN_INTERVAL - (time.time() - _send_last_at[0])
+        if wait > 0:
+            raise ValueError("发送太频繁，请稍等一秒再发（防风控）")
+        _send_last_at[0] = time.time()
+    client_id = str(body.get("client_message_id") or "").strip() \
+        or str(uuid.uuid4())
+    payload = build_send_body(
+        conv_id, body.get("conversation_type"),
+        body.get("conversation_short_id"), text_content(text),
+        _MSG_TYPE_TEXT, ticket, client_id)
+    code, msg, data = _im_post_full(
+        "/v1/message/send", _CMD_SEND, payload, inbox_type=0,
+        cookie=cookie)
+    if code != 0:
+        raise ValueError(
+            f"发送被抖音拒绝（错误 {code}：{msg or '未知原因'}）。"
+            "不要连点重试；若提示登录/验证问题，请重新扫码登录，"
+            "或先在抖音网页版手动发一条确认账号状态")
+    self_uid, self_sec = _self_info(cookie)
+    sent = _parse_send_response(data, self_uid, self_sec)
+    return {"success": True, "client_message_id": client_id,
+            "server_message_id": (sent or {}).get("server_message_id", ""),
+            "index": (sent or {}).get("index", 0),
+            "message": sent,
+            "note": "" if sent else "服务端已受理，但回执里没解析到"
+                    "消息 id；以刷新后的历史记录为准"}
+
+
+def send_media(body):
+    """图片/视频发送：明确未开通，不做假按钮（见本节头注释）。"""
+    kind = str(body.get("kind") or "image")
+    label = {"image": "图片", "video": "视频", "file": "文件",
+             "voice": "语音", "emoji": "贴纸表情"}.get(kind, "媒体")
+    raise ValueError(
+        f"{label}发送暂未开通：抖音媒体私信要先走上传链"
+        "（upload/config 拿 STS → TOS 上传 → Commit 拿 uri/skey，"
+        "图片还带 skey 加密），这条链未经真机验证，盲发容易变成"
+        "对方打不开的幽灵消息。先用文字/表情回复；"
+        f"{label}请在抖音 App 或网页版发送")
+
+
 # ---------------------------------------------------------------- 路由分发
 _GET_ROUTES = {
     "/api/app/messages/conversations": lambda q: conversations(),
@@ -1940,6 +2103,8 @@ _POST_ROUTES = {
     "/api/app/messages/save-media": save_media,
     "/api/app/messages/export": export_start,
     "/api/app/messages/listen": listen_set,
+    "/api/app/messages/send": send_message,
+    "/api/app/messages/send-media": send_media,
 }
 
 
